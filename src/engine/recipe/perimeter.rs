@@ -11,6 +11,56 @@ pub(crate) struct Perimeter<'a> {
     pub image_multiz: bool,
 }
 
+pub(crate) fn parse_commit_options<'a>(
+    cx: &BridgeCx,
+    interior: &'a BTreeMap<TypeId, TileClass>,
+    data: &LevelData,
+    options: Val,
+) -> Result<(Option<Perimeter<'a>>, bool), String> {
+    let (_, mut fields) = planet::record_with_options(
+        cx, options, [], &["ring", "classes", "image_multiz", "ordinary_air"],
+    )?;
+    let air_option = fields.remove("ordinary_air");
+    let ordinary_air = air_option
+        .map(|v| planet::uint(v, "ordinary_air", 0, 1))
+        .transpose()?.unwrap_or(0) != 0;
+    if fields.is_empty() && air_option.is_some() {
+        return Ok((None, ordinary_air));
+    }
+    let ring = fields.remove("ring").ok_or("missing perimeter ring")?;
+    let classes = fields.remove("classes").ok_or("missing perimeter classes")?;
+    let multiz = fields.remove("image_multiz").ok_or("missing image_multiz")?;
+    let mut exterior = BTreeMap::new();
+    for (key, value) in api::assoc_items(cx, classes)? {
+        let id = planet::class(cx, key, 10, "perimeter turf")?;
+        exterior.insert(id, planet::v2::tile_class(cx, id, value)?);
+    }
+    let ring = api::list_items(cx, ring)?;
+    let count = 2 * (usize::from(data.width) + usize::from(data.height)) + 4;
+    if ring.len() != count {
+        return Err(format!("expected {count} perimeter cells"));
+    }
+    let ring = ring
+        .into_iter()
+        .map(|v| {
+            if v.tag == 0 {
+                return Ok(None);
+            }
+            let id = planet::class(cx, v, 10, "perimeter turf")?;
+            if !exterior.contains_key(&id) {
+                return Err("perimeter references an undeclared turf".to_owned());
+            }
+            Ok(Some(id))
+        })
+        .collect::<Result<_, _>>()?;
+    Ok((Some(Perimeter {
+        interior,
+        exterior,
+        ring,
+        image_multiz: planet::uint(multiz, "image_multiz", 0, 1)? != 0,
+    }), ordinary_air))
+}
+
 impl Details {
     pub(crate) fn commit_options(
         &self,
@@ -19,48 +69,7 @@ impl Details {
         data: &LevelData,
         options: Val,
     ) -> Result<(Option<Perimeter<'_>>, bool), String> {
-        let (_, mut fields) = planet::record_with_options(
-            cx, options, [], &["ring", "classes", "image_multiz", "ordinary_air"],
-        )?;
-        let air_option = fields.remove("ordinary_air");
-        let ordinary_air = air_option
-            .map(|v| planet::uint(v, "ordinary_air", 0, 1))
-            .transpose()?.unwrap_or(0) != 0;
-        if fields.is_empty() && air_option.is_some() {
-            return Ok((None, ordinary_air));
-        }
-        let ring = fields.remove("ring").ok_or("missing perimeter ring")?;
-        let classes = fields.remove("classes").ok_or("missing perimeter classes")?;
-        let multiz = fields.remove("image_multiz").ok_or("missing image_multiz")?;
-        let mut exterior = BTreeMap::new();
-        for (key, value) in api::assoc_items(cx, classes)? {
-            let id = planet::class(cx, key, 10, "perimeter turf")?;
-            exterior.insert(id, planet::v2::tile_class(cx, id, value)?);
-        }
-        let ring = api::list_items(cx, ring)?;
-        let count = 2 * (usize::from(data.width) + usize::from(data.height)) + 4;
-        if ring.len() != count {
-            return Err(format!("expected {count} perimeter cells"));
-        }
-        let ring = ring
-            .into_iter()
-            .map(|v| {
-                if v.tag == 0 {
-                    return Ok(None);
-                }
-                let id = planet::class(cx, v, 10, "perimeter turf")?;
-                if !exterior.contains_key(&id) {
-                    return Err("perimeter references an undeclared turf".to_owned());
-                }
-                Ok(Some(id))
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((Some(Perimeter {
-            interior: &self.definition.levels[depth].classes,
-            exterior,
-            ring,
-            image_multiz: planet::uint(multiz, "image_multiz", 0, 1)? != 0,
-        }), ordinary_air))
+        parse_commit_options(cx, &self.definition.levels[depth].classes, data, options)
     }
 }
 

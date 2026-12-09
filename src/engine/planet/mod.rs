@@ -9,6 +9,7 @@ pub(crate) mod noise;
 pub(crate) mod preview;
 pub(crate) mod ruins;
 pub(crate) mod spec;
+pub(crate) mod table;
 
 use super::jobs::GenCx;
 pub(crate) use bridge::Registry;

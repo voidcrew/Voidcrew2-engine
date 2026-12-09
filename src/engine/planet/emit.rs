@@ -164,6 +164,39 @@ impl Grid {
         }
     }
 
+    pub(crate) fn from_table(
+        level: LevelResult,
+        classes: BTreeMap<TypeId, TileClass>,
+        no_ruin: &[bool],
+    ) -> Self {
+        let len = level.turf.len();
+        Self {
+            flags: level
+                .turf
+                .iter()
+                .enumerate()
+                .map(|(i, id)| classes[id].turf_flags | if no_ruin.get(i) == Some(&true) { NO_RUINS } else { 0 })
+                .collect(),
+            amount: level
+                .turf
+                .iter()
+                .map(|id| classes[id].mineral_amount)
+                .collect(),
+            floor: level
+                .turf
+                .iter()
+                .map(|id| classes[id].mineral_floor)
+                .collect(),
+            level,
+            classes,
+            ruins: vec![false; len],
+            river: vec![false; len],
+            berth: Vec::new(),
+            landings: vec![],
+            mineral: vec![None; len],
+        }
+    }
+
     /// A wall-only roll can still need a biome floor to excavate a landing.
     pub(crate) fn prepare_landings<'a>(&mut self, spec: impl Into<ClassicView<'a>>) {
         let spec = spec.into();

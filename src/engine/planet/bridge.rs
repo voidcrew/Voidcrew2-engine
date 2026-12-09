@@ -292,6 +292,7 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
     const ENTRIES: &[BridgeEntry] = &[
         entry("rd_planet_define", 1, define),
         entry("rd_planet_submit", 2, submit),
+        entry("rd_planet_table_submit", 1, super::table::submit),
         entry("rd_planet_image_current", 3, v2::image_current),
         entry("rd_planet_eager_vertical", 3, v2::eager_vertical),
         entry("rd_planet_info", 1, info),
@@ -314,6 +315,7 @@ mod tests {
             [
                 "rd_planet_define",
                 "rd_planet_submit",
+                "rd_planet_table_submit",
                 "rd_planet_image_current",
                 "rd_planet_eager_vertical",
                 "rd_planet_info",
