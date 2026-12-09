@@ -162,9 +162,26 @@ pub(super) fn plan(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     )
 }
 
+/// A tile inside `r` only needs neighbor wake-up callbacks when an adjacent tile
+/// exists outside `r`. Physical world edges (`1` / `max_x` / `max_y`) have no
+/// exterior neighbors, so whole-level planets need no border fallback holders.
+fn is_light_interior(r: Rect, x: u16, y: u16, z: u16, max_x: u16, max_y: u16) -> bool {
+    let high_x = r.x + r.w - 1;
+    let high_y = r.y + r.h - 1;
+    z == r.z
+        && x >= r.x
+        && y >= r.y
+        && x <= high_x
+        && y <= high_y
+        && (r.x == 1 || x > r.x)
+        && (high_x == max_x || x < high_x)
+        && (r.y == 1 || y > r.y)
+        && (high_y == max_y || y < high_y)
+}
+
 /// A cursor batch can cross many cave runs. Validate the complete live batch before
-/// installing any mask. A border, custom policy, or special turf keeps the original
-/// DM runs and their callback order for the entire batch.
+/// installing any mask. An internal border, custom policy, or special turf keeps
+/// the original DM runs and their callback order for the entire batch.
 pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let vm = cx.vm;
     let r = crate::engine::level::bridge::rect(cx, a)?;
@@ -177,6 +194,7 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let Some(tiles) = vm.world.tiles.as_deref() else {
         return fallback();
     };
+    let (max_x, max_y, _) = tiles.dims();
     let mut methods = HashMap::new();
     let mut area_modes = HashMap::new();
     let mut ids = Vec::with_capacity(batch.len());
@@ -186,7 +204,7 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         }
         let id = tile.data;
         let (x, y, z) = tile_xyz(id);
-        if z != r.z || x <= r.x || y <= r.y || x >= r.x + r.w - 1 || y >= r.y + r.h - 1 {
+        if !is_light_interior(r, x, y, z, max_x, max_y) {
             return fallback();
         }
         let Some(owner) = tiles.area_of(id) else {
@@ -633,5 +651,26 @@ mod tests {
             assert!(!lights.dirty.has((18, 1, 1)));
             assert!(lights.dirty.has((20, 1, 1)));
         });
+    }
+
+    #[test]
+    fn world_edge_borders_are_light_interior_while_internal_footprint_borders_are_not() {
+        let whole = Rect { z: 3, x: 1, y: 1, w: 255, h: 255 };
+        for (x, y) in [(1, 1), (255, 1), (1, 255), (255, 255), (1, 100), (255, 100), (100, 1), (100, 255), (100, 100)] {
+            assert!(is_light_interior(whole, x, y, 3, 255, 255), "whole-level ({x},{y}) should be light_interior");
+        }
+        assert!(!is_light_interior(whole, 100, 100, 2, 255, 255));
+
+        let packed = Rect { z: 3, x: 3, y: 3, w: 123, h: 123 };
+        for (x, y) in [(3, 3), (3, 50), (125, 50), (50, 3), (50, 125), (125, 125), (2, 50), (126, 50)] {
+            assert!(!is_light_interior(packed, x, y, 3, 255, 255), "packed border ({x},{y}) must fall back");
+        }
+        assert!(is_light_interior(packed, 4, 4, 3, 255, 255));
+        assert!(is_light_interior(packed, 124, 124, 3, 255, 255));
+
+        let flush_west = Rect { z: 3, x: 1, y: 3, w: 125, h: 123 };
+        assert!(is_light_interior(flush_west, 1, 50, 3, 255, 255));
+        assert!(!is_light_interior(flush_west, 1, 3, 3, 255, 255));
+        assert!(!is_light_interior(flush_west, 125, 50, 3, 255, 255));
     }
 }
