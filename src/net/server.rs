@@ -2595,6 +2595,10 @@ pub struct Server {
     /// A link may still hold a definition: publish once more after the last one goes.
     particles_live: bool,
     pending_tiles: super::wire::PendingTiles,
+    /// Movables on z-levels with no active viewer; materialized into `world.objects`
+    /// when a client views that z-level (or reaches it through `vis_contents`).
+    pending_objects: HashMap<u16, HashSet<u32>>,
+    pending_object_z: HashMap<u32, u16>,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<PendingLatency>>,
     last_log_flush: Option<Instant>,
@@ -3501,6 +3505,8 @@ impl Server {
             particles_seen: None,
             particles_live: false,
             pending_tiles: Default::default(),
+            pending_objects: HashMap::new(),
+            pending_object_z: HashMap::new(),
             animations: Default::default(),
             terrain_animations: Default::default(),
             pending_latency: HashMap::new(),
@@ -3619,6 +3625,22 @@ impl Server {
     /// are already on the wire.
     pub fn flush_vis_contents(&mut self, vm: &Vm<'_>) {
         let _wire = crate::serve_samples::WireStage::Visibility.time();
+        if self.clients.is_empty() && self.capture_dir.is_none() {
+            let _ = vm.take_vis_dirty();
+            self.vis_dirty.clear();
+            if !self.vis.holders.is_empty() {
+                self.vis = Default::default();
+            }
+            if !self.vis_objects.is_empty()
+                && let Some(world) = self.world.as_mut()
+            {
+                for (_, old) in self.vis_objects.drain() {
+                    world.release_appearance(old.appid);
+                }
+            }
+            self.vis_scanned = false;
+            return;
+        }
         let Some(world) = self.world.as_ref() else { return };
         let mut changed = vm.take_vis_dirty();
         if !self.vis_scanned {
@@ -3640,6 +3662,7 @@ impl Server {
             }
             self.flush_vm_object_deltas(vm);
         }
+        self.resolve_pending_vis_zs(vm);
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
@@ -3786,6 +3809,8 @@ impl Server {
     /// in place; a full snapshot should only be installed once at boot.
     pub fn set_world(&mut self, mut world: WireWorld) {
         self.pending_tiles = Default::default();
+        self.pending_objects.clear();
+        self.pending_object_z.clear();
         self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
@@ -4698,7 +4723,7 @@ impl Server {
             .filter(|(_, conn, _)| !self.images.held.contains_key(conn))
             .map(|&(_, conn, client)| (conn, client))
             .collect();
-        if vm_events.is_empty() && fresh.is_empty() && !purged {
+        if (vm_events.is_empty() && fresh.is_empty() && !purged) || (ready.is_empty() && !purged) {
             return;
         }
         let conn_of: HashMap<u32, u64> = ready.iter().map(|&(_, conn, client)| (client, conn)).collect();
@@ -5057,6 +5082,9 @@ impl Server {
     ) -> HashMap<u64, Vec<(u64, super::images::WireImage)>> {
         use crate::runtime::ImageEvent;
         let mut frames = HashMap::new();
+        if events.is_empty() || self.images.held.is_empty() {
+            return frames;
+        }
         let prepared = self.prepare_recorded_looks(vm, events.iter().filter_map(|event| match event {
             ImageEvent::Update { image, fields, .. } => Some((*image, fields.as_ref())),
             _ => None,
@@ -5244,6 +5272,7 @@ impl Server {
         let Some((x, y, z)) = target.pos else { return false };
         let viewport = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
         self.resolve_tiles(vm, (x, y, z), viewport);
+        self.resolve_pending_object(vm, target.eye);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx].map;
         let eye = eye_state_for_vm(vm, target.mob, world.view_mode).map(|mut eye| {
@@ -5735,10 +5764,12 @@ impl Server {
                 return;
             }
         }
-        match &mutation {
-            MapMutation::Visual(id) | MapMutation::Created(id) | MapMutation::Deleted(id)
-                | MapMutation::Moved { id, .. } => { self.vis_dirty.insert(*id); }
-            _ => {}
+        if !self.clients.is_empty() || !self.vis_objects.is_empty() {
+            match &mutation {
+                MapMutation::Visual(id) | MapMutation::Created(id) | MapMutation::Deleted(id)
+                    | MapMutation::Moved { id, .. } => { self.vis_dirty.insert(*id); }
+                _ => {}
+            }
         }
         match mutation {
             MapMutation::Visual(object) => self.apply_visual_mutation(vm, object),
@@ -5809,7 +5840,112 @@ impl Server {
         }
     }
 
+    fn z_has_viewer(&self, z: u16) -> bool {
+        self.capture_dir.is_some() || self.clients.iter().any(|c| c.may_view_z(z))
+    }
+
+    fn defer_pending_object(&mut self, object: u32, z: u16) {
+        if let Some(old_z) = self.pending_object_z.insert(object, z)
+            && old_z != z
+            && let Some(set) = self.pending_objects.get_mut(&old_z)
+        {
+            set.remove(&object);
+            if set.is_empty() {
+                self.pending_objects.remove(&old_z);
+            }
+        }
+        self.pending_objects.entry(z).or_default().insert(object);
+    }
+
+    fn drop_pending_object(&mut self, object: u32) -> bool {
+        if let Some(old_z) = self.pending_object_z.remove(&object) {
+            if let Some(set) = self.pending_objects.get_mut(&old_z) {
+                set.remove(&object);
+                if set.is_empty() {
+                    self.pending_objects.remove(&old_z);
+                }
+            }
+            return true;
+        }
+        false
+    }
+
+    fn resolve_pending_objects_for_z(&mut self, vm: &Vm<'_>, z: u16) {
+        let Some(set) = self.pending_objects.remove(&z) else { return };
+        let mut ids: Vec<u32> = set.into_iter().collect();
+        for &id in &ids {
+            self.pending_object_z.remove(&id);
+        }
+        ids.sort_unstable();
+        self.declare_vm_resources(vm);
+        let mut retry = Vec::new();
+        for id in ids {
+            let missed = vm.icon_store.missed_ordinals();
+            self.place_movable_now(vm, id);
+            if vm.icon_store.missed_ordinals() != missed {
+                retry.push(id);
+            }
+        }
+        if !retry.is_empty() {
+            self.declare_vm_resources(vm);
+            for id in retry {
+                self.refresh_movable(vm, id);
+            }
+        }
+    }
+
+    fn resolve_pending_object(&mut self, vm: &Vm<'_>, object: u32) {
+        if !self.drop_pending_object(object) {
+            return;
+        }
+        self.declare_vm_resources(vm);
+        let missed = vm.icon_store.missed_ordinals();
+        self.place_movable_now(vm, object);
+        if vm.icon_store.missed_ordinals() != missed {
+            self.declare_vm_resources(vm);
+            self.refresh_movable(vm, object);
+        }
+    }
+
+    fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>) {
+        if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
+            return;
+        }
+        let mut needed_zs = Vec::new();
+        for holder in self.vis.holders.values() {
+            if let VisPlace::Turf(_, _, z) = holder.place
+                && self.pending_objects.contains_key(&z)
+                && !needed_zs.contains(&z)
+            {
+                needed_zs.push(z);
+            }
+            for item in &holder.items {
+                match *item {
+                    VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
+                        if !needed_zs.contains(&z) {
+                            needed_zs.push(z);
+                        }
+                    }
+                    VisEntry::Movable(id) => {
+                        if let Some(&z) = self.pending_object_z.get(&id)
+                            && !needed_zs.contains(&z)
+                        {
+                            needed_zs.push(z);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        needed_zs.sort_unstable();
+        for z in needed_zs {
+            self.resolve_pending_objects_for_z(vm, z);
+        }
+    }
+
     fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
+        self.resolve_pending_objects_for_z(vm, z);
+        self.resolve_pending_vis_zs(vm);
         if !self.pending_tiles.any() { return; }
         let Some(world) = self.world.as_ref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
@@ -6085,6 +6221,12 @@ impl Server {
     /// A visual var changed on a movable: rebuild its appearance and queue the
     /// record for the connections that see it.
     fn refresh_movable(&mut self, vm: &Vm<'_>, object: u32) {
+        if self.pending_object_z.contains_key(&object)
+            && !self.image_child_looks.current.contains_key(&object)
+            && !self.clients.iter().any(|c| c.image_children.contains_key(&object))
+        {
+            return;
+        }
         let config = Arc::clone(&self.config);
         let Some(world) = self.world.as_mut() else { return };
         let Some(current) = world.objects.get(object).cloned() else {
@@ -6157,16 +6299,17 @@ impl Server {
     /// Put a movable where the VM says it is: on a turf it is (or becomes) a
     /// map record; inside a container or in nullspace it leaves the map.
     fn place_movable(&mut self, vm: &Vm<'_>, object: u32) {
-        let Some(kind) = live_object_kind(vm, object) else { return };
-        if kind != 0x08 && kind != 0x09 {
+        let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else {
+            self.drop_pending_object(object);
             return;
-        }
-        let config = Arc::clone(&self.config);
-        let Some(world) = self.world.as_mut() else { return };
+        };
+        let Some(player_id) = self.world.as_ref().map(|w| w.player.object_id) else { return };
         let coords = vm_movable_wire_coords(vm, object);
-        if object == world.player.object_id {
+        if object == player_id {
             // The boot preview mob only exists as a self record.
-            if let Some((x, y, z)) = coords {
+            if let Some((x, y, z)) = coords
+                && let Some(world) = self.world.as_mut()
+            {
                 world.player.x = x;
                 world.player.y = y;
                 world.player.z = z;
@@ -6174,12 +6317,44 @@ impl Server {
             return;
         }
         let Some((x, y, z)) = coords else {
-            if let Some(old) = world.objects.remove(object) {
+            self.drop_pending_object(object);
+            if let Some(world) = self.world.as_mut()
+                && let Some(old) = world.objects.remove(object)
+            {
                 world.release_appearance(old.appid);
-                self.changed_objects.push(object);
+                if !self.clients.is_empty() {
+                    self.changed_objects.push(object);
+                }
             }
             return;
         };
+        let already_placed = self.world.as_ref().is_some_and(|w| w.objects.get(object).is_some());
+        if !already_placed && !self.z_has_viewer(z) {
+            self.defer_pending_object(object, z);
+            return;
+        }
+        self.drop_pending_object(object);
+        self.place_movable_at(vm, object, kind, x, y, z);
+    }
+
+    fn place_movable_now(&mut self, vm: &Vm<'_>, object: u32) {
+        let Some(kind @ (0x08 | 0x09)) = live_object_kind(vm, object) else { return };
+        let Some(player_id) = self.world.as_ref().map(|w| w.player.object_id) else { return };
+        let Some((x, y, z)) = vm_movable_wire_coords(vm, object) else { return };
+        if object == player_id {
+            if let Some(world) = self.world.as_mut() {
+                world.player.x = x;
+                world.player.y = y;
+                world.player.z = z;
+            }
+            return;
+        }
+        self.place_movable_at(vm, object, kind, x, y, z);
+    }
+
+    fn place_movable_at(&mut self, vm: &Vm<'_>, object: u32, kind: u8, x: u16, y: u16, z: u16) {
+        let config = Arc::clone(&self.config);
+        let Some(world) = self.world.as_mut() else { return };
         let dir = vm_dir(vm, object).unwrap_or(2);
         let pixel = super::wire::pixel_offsets(vm, object);
         if let Some(current) = world.objects.get(object) {
@@ -6218,14 +6393,29 @@ impl Server {
     }
 
     fn apply_deleted_mutation(&mut self, object: u32) {
-        let Some(world) = self.world.as_mut() else { return };
-        if let Some(old) = world.objects.remove(object) {
-            world.release_appearance(old.appid);
+        if self.drop_pending_object(object) {
+            self.image_child_looks.remove(object);
+            if let Some(world) = self.world.as_mut() {
+                world.visual_appids.remove(&object);
+            }
+            if !self.clients.is_empty() {
+                self.deleted_objects.push(object);
+            }
+            return;
         }
+        let Some(world) = self.world.as_mut() else { return };
+        let had_object = if let Some(old) = world.objects.remove(object) {
+            world.release_appearance(old.appid);
+            true
+        } else {
+            false
+        };
         world.refs.release(object);
         world.visual_appids.remove(&object);
         self.image_child_looks.remove(object);
-        self.deleted_objects.push(object);
+        if had_object || !self.clients.is_empty() {
+            self.deleted_objects.push(object);
+        }
     }
 
     fn apply_moved_mutation(
@@ -6282,8 +6472,8 @@ impl Server {
         let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
         let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, id);
         // A full-cache teleport marks its destination as already sent. Resolve
-        // lazy terrain before either the serial send or its worker snapshot.
-        if self.pending_tiles.any() {
+        // lazy terrain and unviewed-z movables before either the serial send or its worker snapshot.
+        if self.pending_tiles.any() || !self.pending_objects.is_empty() {
             for i in 0..self.clients.len() {
                 let c = &self.clients[i];
                 if c.sent_refresh && c.self_mob == Some(id)
@@ -6365,7 +6555,9 @@ impl Server {
         let send_time = now;
         let config = Arc::clone(&self.config);
         let prepare_span = crate::slow_tick::span("anim_prepare_looks");
-        let prepared = self.prepare_recorded_looks(vm, updates.iter().flat_map(|update| {
+        let prepared = self.prepare_recorded_looks(vm, updates.iter()
+            .filter(|update| update.cause != crate::runtime::animate::UpdateCause::Pruned)
+            .flat_map(|update| {
             let object = update.object;
             update.steps.iter().flat_map(move |step| {
                 [(step.from.as_deref(), step.from_filters.as_deref()),
