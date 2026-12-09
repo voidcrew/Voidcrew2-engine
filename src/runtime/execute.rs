@@ -5023,7 +5023,15 @@ impl<'a> Vm<'a> {
                         continue;
                     }
                     self.ensure_overlay_list(f, &var);
-                    let a = get_var(f, &var);
+                    let static_app_field = matches!(var, Var::Field(_))
+                        && f.cache.get().tag == super::appearance::APPEARANCE;
+                    let a = if let Var::Field(id) = var
+                        && f.cache.get().tag == super::appearance::APPEARANCE
+                    {
+                        self.appearance_field_owned(f, f.cache.get(), id)
+                    } else {
+                        get_var(f, &var)
+                    };
                     if matches!(op, 0x45 | 0x46 | 0x4a | 0x4b | 0x4c)
                         && a.tag == 0x28
                         && (f.world.vars_proxies.borrow().contains_key(&a.data)
@@ -5217,7 +5225,12 @@ impl<'a> Vm<'a> {
                             _ => Val::num(super::pure::bit_op(">>", x, y, true)),
                         }
                     };
-                    self.assign(f, var, r, depth)?;
+                    // In-place list compound ops on a static appearance's temporary
+                    // copy list (e.g. `app:overlays += x`) mutate and discard the copy
+                    // without assigning back to the immutable appearance (dd.exe).
+                    if !(static_app_field && a.tag == 0x28 && r == a) {
+                        self.assign(f, var, r, depth)?;
+                    }
                 }
                 0x22 => {
                     // rand() is [0, 1); rand(H) is int(r * (H + 1)), 0 through H.
@@ -8100,7 +8113,7 @@ impl<'a> Vm<'a> {
                 if let Some(class) = heap.allocated_class(receiver.data)
                     && heap.own(receiver.data, id).is_none()
                     && !vars_known(f, class as usize, id)
-                    && !(self.is_image_family(class) && self.is_image_visual_var(id))
+                    && !(self.is_image_family(class) && (self.is_image_visual_var(id) || self.is_image_appearance_var(id)))
                 {
                     let name = self.string_of(id);
                     // Verb construction uses the first compiled spelling of "verbs".
