@@ -19,6 +19,9 @@ pub(crate) struct ExecCtx {
     pub(super) open_tries: Cell<usize>,
     pub(super) pending_throw: Cell<Option<Val>>,
     pub(super) host_roots: RefCell<Vec<Val>>,
+    /// Counted operand roots held across reentrant callbacks (e.g. `operator[]=`
+    /// and uncaught `world/Error` during indexed writes). Visible to `refcount()`.
+    pub(super) counted_roots: RefCell<Vec<Val>>,
     pub(super) in_error_handler: Cell<bool>,
     /// The obstacle from Cross that the built-in Move will bump.
     pub(super) move_obstacle: Cell<Option<Val>>,
@@ -47,6 +50,7 @@ pub(crate) struct ExecCtx {
     /// First return following a Byondapi await also ends the caller.
     pub(super) extra_return: Cell<bool>,
     pub(super) appearance_write: Cell<bool>,
+    pub(super) appearance_ref_used: Cell<bool>,
     pub(super) animate_write: Cell<bool>,
     pub(super) animate_call: Cell<u64>,
     /// Suspended ancestors for the sampling profiler.
@@ -101,6 +105,7 @@ impl ExecCtx {
             open_tries: Default::default(),
             pending_throw: Default::default(),
             host_roots: Default::default(),
+            counted_roots: Default::default(),
             in_error_handler: Default::default(),
             move_obstacle: Default::default(),
             trace: Default::default(),
@@ -118,6 +123,7 @@ impl ExecCtx {
             nowait: Default::default(),
             extra_return: Default::default(),
             appearance_write: Default::default(),
+            appearance_ref_used: Default::default(),
             animate_write: Default::default(),
             animate_call: Default::default(),
             parents: Default::default(),

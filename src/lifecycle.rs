@@ -344,6 +344,9 @@ fn send_topic_reply(vm: &Vm<'_>, server: &mut Server, connection: u64, value: Va
 pub fn shutdown_serve(vm: &Vm<'_>, server: &mut Server) {
     eprintln!("[net] world shutdown");
     vm.run_world_del();
+    for (_, client) in server.active_vm_clients() {
+        vm.client_gone(client);
+    }
     crate::flush_outbound(server, vm);
     server.close_all();
 }

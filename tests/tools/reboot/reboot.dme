@@ -1,0 +1,55 @@
+/world
+	name = "RustDream reboot regression"
+	sleep_offline = FALSE
+	maxx = 1
+	maxy = 1
+	maxz = 1
+
+var/global/reboot_generation = 0
+
+/proc/reboot_mark(message)
+	text2file("[reboot_generation]:[message]", "reboot.txt")
+
+/world/New()
+	..()
+	reboot_generation = text2num(file2text("generation.txt")) + 1
+	fdel("generation.txt")
+	text2file("[reboot_generation]", "generation.txt")
+	reboot_mark("New")
+	if(params["long_shutdown"])
+		spawn(2)
+			del(world)
+		return
+	if(reboot_generation == 1)
+		spawn(2)
+			reboot_mark("caller-before")
+			var/result = Reboot(0)
+			reboot_mark("caller-after [result]")
+			if(params["repeat"])
+				Reboot(1)
+				reboot_mark("caller-repeat-after")
+			if(params["no_parent"])
+				spawn(2)
+					del(world)
+	else
+		spawn(2)
+			del(world)
+
+/world/Reboot(reason)
+	reboot_mark("Reboot-before [reason]")
+	. = 7
+	if(params["no_parent"])
+		return
+	. = ..()
+	reboot_mark("Reboot-after [isnull(.)]")
+
+/world/OpenPort(port)
+	reboot_mark("OpenPort")
+	return ..()
+
+/world/Del()
+	reboot_mark("Del-before")
+	sleep((reboot_generation == 1 && (params["long_del"] || params["long_shutdown"])) ? 400 : 2)
+	reboot_mark("Del-awake")
+	..()
+	reboot_mark("Del-after")

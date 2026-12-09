@@ -783,7 +783,9 @@ impl<'a> Vm<'a> {
         if let Some(proc) = self.class_method(class as usize, "Del") {
             // usr is a mob or null in DM, never the client (the kick path's
             // dd.exe oracle runs client/Del with usr null).
+            let suspended = self.exec.suspended.replace(false);
             let _ = self.call_as(proc, Vec::new(), 0, object, Val::null());
+            self.exec.suspended.set(suspended);
         }
         self.detach_client(object, 0);
         self.forget_client_images(client);

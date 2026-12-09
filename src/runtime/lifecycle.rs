@@ -24,6 +24,12 @@ pub(crate) struct WorldLifecycle {
     reboot: Cell<bool>,
     /// `world/Del` already ran for this shutdown.
     del_ran: Cell<bool>,
+    /// `world/Del` returned (or had no override).
+    del_complete: Cell<bool>,
+    /// Hook id for a sleeping `world/Del`.
+    del_hook: Cell<Option<u32>>,
+    /// Shutdown gives a sleeping `world/Del` up to 30 seconds; reboot waits for it.
+    del_deadline: Cell<Option<std::time::Instant>>,
     /// The network serve loop ends the world itself (it closes links first).
     serve_loop: Cell<bool>,
     next_hook: Cell<u32>,
@@ -107,40 +113,46 @@ impl Vm<'_> {
         self.lifecycle.shutdown.get()
     }
 
+    pub(crate) fn request_reboot(&self) {
+        if !self.lifecycle.shutdown.replace(true) {
+            self.lifecycle.reboot.set(true);
+            self.run_world_del();
+        }
+    }
+
     pub(crate) fn reboot_pending(&self) -> bool { self.lifecycle.reboot.get() }
 
-    /// Shutdown gives a sleeping Del up to thirty seconds to finish. Track its
-    /// outermost continuation so a second sleep, or a sleep in a callee, counts
-    /// against the same deadline.
+    /// Start `world/Del` once. A sleeping `world/Del` is hooked and tracked
+    /// asynchronously by `shutdown_ready()` instead of blocking the serve loop.
     pub(crate) fn run_world_del(&self) {
         if self.lifecycle.del_ran.replace(true) { return; }
-        let Some(proc) = self.world_proc("Del") else { return };
+        self.lifecycle.del_deadline.set(Some(std::time::Instant::now()
+            + std::time::Duration::from_secs(30)));
+        let Some(proc) = self.world_proc("Del") else {
+            self.lifecycle.del_complete.set(true);
+            return;
+        };
         let suspended = self.exec.suspended.replace(false);
         if let Err(error) = self.call_as(proc, Vec::new(), 0, WORLD, Val::null()) {
             eprintln!("world/Del error: {error}");
         }
-        if self.exec.suspended.get() && let Some(hook) = self.hook_suspended_call() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            loop {
-                self.byondapi_pump();
-                self.engine.jobs.pump(self);
-                let next = self.pending.borrow().iter().enumerate().find_map(|(i, task)| {
-                    (task.frames.last().and_then(|f| f.hook) == Some(hook)).then_some((i, task.wake))
-                });
-                let Some((index, wake)) = next else { break };
-                if std::time::Instant::now() >= deadline { break; }
-                if wake <= self.now.get() {
-                    let task = self.pending.borrow_mut().remove(index);
-                    self.resume_chain(task.frames);
-                } else {
-                    let tick = std::time::Duration::from_secs_f64((f64::from(self.world.tick_lag.get()) / 10.0).clamp(0.001, 30.0));
-                    std::thread::sleep(tick.min(deadline.saturating_duration_since(std::time::Instant::now())));
-                    self.advance_clock();
-                }
-            }
-            self.lifecycle.hook_results.borrow_mut().retain(|(id, _, _)| *id != hook);
+        if self.exec.suspended.get() {
+            let hook = self.hook_suspended_call();
+            self.lifecycle.del_hook.set(hook);
+            self.lifecycle.del_complete.set(hook.is_none());
+        } else {
+            self.lifecycle.del_complete.set(true);
         }
         self.exec.suspended.set(suspended);
+    }
+
+    pub(crate) fn shutdown_ready(&self) -> bool {
+        if !self.shutdown_pending() {
+            return false;
+        }
+        self.run_world_del();
+        self.lifecycle.del_complete.get() || (!self.reboot_pending() && self.lifecycle.del_deadline.get()
+            .is_some_and(|deadline| std::time::Instant::now() >= deadline))
     }
 
     pub(crate) fn serving_clients(&self) -> bool {
@@ -152,13 +164,15 @@ impl Vm<'_> {
         self.lifecycle.serve_loop.set(true);
     }
 
-    /// Headless runs end the process once the shutdown's `world/Del` ran.
+    /// Headless runs end the process once the shutdown's `world/Del` finishes.
     /// The serve loop handles its own shutdown (it closes the links first).
     pub(crate) fn finish_headless_shutdown(&self) {
         if !self.shutdown_pending() || self.reboot_pending() || self.lifecycle.serve_loop.get() {
             return;
         }
-        self.run_world_del();
+        if !self.shutdown_ready() {
+            return;
+        }
         crate::engine::report::end_of_run(self); // vc: engine::report
         // process::exit skips destructors: close the databases first.
         if let Some(profile) = &self.round_profile { profile.finish(self); }
@@ -190,7 +204,20 @@ impl Vm<'_> {
     }
 
     pub(crate) fn deliver_hook(&self, id: u32, value: Val, error: Option<String>) {
-        self.lifecycle.hook_results.borrow_mut().push_back((id, value, error));
+        if self.lifecycle.del_hook.get() == Some(id) {
+            self.lifecycle.del_complete.set(true);
+        } else {
+            self.lifecycle.hook_results.borrow_mut().push_back((id, value, error));
+        }
+    }
+
+    pub(crate) fn open_port_after_load(&self) {
+        let Some(port) = self.lifecycle.port.get() else { return };
+        let Some(proc) = self.world_proc("OpenPort") else { return };
+        let port = port.local_addr().map_or(0, |address| address.port());
+        let saved = self.exec.suspended.replace(false);
+        let _ = self.call_as(proc, vec![Val::num(f32::from(port))], 0, WORLD, Val::null());
+        self.exec.suspended.set(saved);
     }
 
     /// Hooked calls that returned since the previous call.
@@ -255,13 +282,7 @@ impl Vm<'_> {
                 Some(Ok(Val::null()))
             }
             "Reboot" => {
-                self.lifecycle.reboot.set(true);
-                self.request_shutdown();
-                // The proc invoking native Reboot never returns to its caller.
-                self.pending.borrow_mut().push(TaskState {
-                    frames: Vec::new(), wake: u64::MAX, winget: None, prompt: None,
-                });
-                self.exec.suspended.set(true);
+                self.request_reboot();
                 Some(Ok(Val::null()))
             }
             "IsBanned" => {
@@ -468,5 +489,28 @@ mod tests {
         // A non-text message shows nothing; an empty list refuses silently.
         assert_eq!(verdict(&[("message", num(5.0))]), BanVerdict::Deny(None));
         assert_eq!(verdict(&[]), BanVerdict::Deny(None));
+    }
+
+    #[test]
+    fn world_reboot_does_not_suspend_caller_and_waits_for_del_hook() {
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(WORLD, 0);
+            assert_eq!(vm.world_builtin("Reboot", WORLD, &[], &f), Some(Ok(Val::null())));
+            assert!(!vm.exec.suspended.get());
+            assert!(vm.reboot_pending());
+            assert!(vm.shutdown_pending());
+            // Without a /world/Del override, shutdown_ready is immediately true.
+            assert!(vm.shutdown_ready());
+            // Simulate a hooked sleeping world/Del: shutdown_ready stays false until delivered.
+            vm.lifecycle.del_complete.set(false);
+            vm.lifecycle.del_hook.set(Some(42));
+            vm.lifecycle.del_deadline.set(Some(std::time::Instant::now() - std::time::Duration::from_secs(1)));
+            // Reboot waits past the 30s shutdown deadline until Del actually finishes.
+            assert!(!vm.shutdown_ready());
+            vm.deliver_hook(42, Val::null(), None);
+            assert!(vm.shutdown_ready());
+            // Hook delivery for world/Del does not pollute ordinary hook_results.
+            assert_eq!(vm.hook_result_count(), 0);
+        });
     }
 }

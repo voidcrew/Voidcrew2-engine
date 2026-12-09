@@ -167,6 +167,7 @@ impl<'a> Vm<'a> {
             iters: Vec::new(),
             saved_iters: Vec::new(),
             tries: Vec::new(),
+            error_reported: false,
             dbg_file: super::errors::NO_FILE,
             dbg_line: 0,
             loop_slice: LoopSlice::new(false, self.world.ticker.loop_budget),

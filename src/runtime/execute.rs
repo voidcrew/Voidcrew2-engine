@@ -780,7 +780,9 @@ impl<'a> Vm<'a> {
                 if capture {
                     crate::profiler::error();
                 }
-                self.capture_error_origin(f, e);
+                if !f.error_reported {
+                    self.capture_error_origin(f, e);
+                }
             }
             let other = match out {
                 Err(e) if !f.tries.is_empty() && !extra => {
@@ -1488,10 +1490,24 @@ impl<'a> Vm<'a> {
             if !TICK && text_dispatch == super::refcount::TextDispatch::Pending {
                 self.settle_text_dispatch(f, stack);
             }
-            let _operands = if !TICK && text_dispatch != super::refcount::TextDispatch::TickCollector && !stack.is_empty() {
+            let _operands = if !TICK && text_dispatch != super::refcount::TextDispatch::TickCollector {
+                if stack.is_empty() {
+                    None
+                } else {
+                    let operands = callback_operands(op, words.get(pc + 1), stack);
+                    if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
+                }
+            } else {
+                None
+            };
+            let _appearance_operands = if (TICK || text_dispatch == super::refcount::TextDispatch::TickCollector)
+                && self.exec.appearance_ref_used.get() && !stack.is_empty()
+            {
                 let operands = callback_operands(op, words.get(pc + 1), stack);
-                if operands.is_empty() { None } else { self.save_dispatch_operands(operands) }
-            } else { None };
+                if operands.is_empty() { None } else { self.save_appearance_operands(operands) }
+            } else {
+                None
+            };
             #[cfg(feature = "vm-counters")]
             crate::vm_counters::instruction(op);
             #[cfg(feature = "opcode-sampling")]
@@ -2551,6 +2567,9 @@ impl<'a> Vm<'a> {
                             f.flag = false;
                         } else if let Some(result) = self.world_builtin(name, f.src, &argv, f) {
                             out = result?;
+                            if name == "Reboot" && f.src == WORLD {
+                                return Ok(Outcome::Done(f.dot));
+                            }
                             if self.exec.suspended.get() {
                                 self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
                                 return Ok(Outcome::Yielded);
@@ -3949,14 +3968,13 @@ impl<'a> Vm<'a> {
                     pc = target;
                 }
                 0x7b => {
-                    f.set_aug_operand(Val::null());
                     let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
-                    // A ListGet replaces the augmented operand scratch, even for
-                    // a different list. The result belongs to the operand stack.
-                    if super::refcount::counted::tracked(f.aug_rhs) {
-                        super::refcount::counted::candidate(&f.world.ref_counts, f.aug_rhs);
-                        f.aug_rhs = Val::null();
+                    // ListGet replaces the frame's scratch-B register with `idx`.
+                    if super::refcount::counted::tracked(idx) {
+                        f.set_aug_operand(idx);
+                    } else if super::refcount::counted::tracked(f.aug_rhs) {
+                        f.set_aug_operand(Val::null());
                     }
                     self.check_gc_read(f, lst);
                     let proxy = if lst.tag == 0x28 { f.world.vars_proxies.borrow().get(&lst.data).copied() } else { None };
@@ -4053,64 +4071,29 @@ impl<'a> Vm<'a> {
                     stack.push(out);
                 }
                 0x7c => {
-                    f.set_aug_operand(Val::null());
-                    let idx0 = *stack.last().unwrap_or(&Val::null());
-                    if idx0.tag == 0x20 {
+                    let idx = stack.pop().unwrap_or(Val::null());
+                    if idx.tag == 0x20 {
                         self.typekey_sets.set(self.typekey_sets.get() + 1);
                     }
-                    let idx = stack.pop().unwrap_or(Val::null());
                     let lst = stack.pop().unwrap_or(Val::null());
                     let value = stack.pop().unwrap_or(Val::null());
-                    if lst.tag == 0x28 && f.world.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
-                        self.global_index_write(f, idx, value)?;
-                        continue;
+                    // ListSet replaces the frame's scratch-B register with `idx`.
+                    if super::refcount::counted::tracked(idx) {
+                        f.set_aug_operand(idx);
+                    } else if super::refcount::counted::tracked(f.aug_rhs) {
+                        f.set_aug_operand(Val::null());
                     }
-                    if self.call_operator_args(f, lst, "[]=", &[idx, value], depth)?.is_some() {
-                        continue;
-                    }
-                    if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
-                        || (lst.tag == 0x28 && f.world.contents.borrow().atom_of_view(lst.data).is_some())
-                    {
-                        return Err("cannot write to indexed value in this type of list".into());
-                    }
-                    if lst.tag == 0x06 {
-                        return Err(text_index_write_error(idx).into());
-                    }
-                    self.overlay_index_write(lst)?;
-                    list_index_in_bounds(f, lst, idx)?;
-                    // Only a filter value can introduce a previously unseen attached
-                    // list. Every other write asks the ownership cache, so ordinary
-                    // list writes never scan the whole object table.
-                    let owner = if value.tag == 0x29 && self.is_filter(value) {
-                        self.filter_list_owner(f, lst)
-                    } else {
-                        self.known_filter_list_owner(lst)
-                    };
-                    if let Some(owner) = owner
-                        && self.filter_list_index_set(f, owner, lst, idx, value)?
-                    {
-                        continue;
-                    }
-                    if lst.tag == 0x28 {
-                        let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
-                        if let Some(proxy) = proxy_opt {
-                            if idx.tag == 0x06 {
-                                self.vars_write_field(f, proxy, idx.data, value, depth)?;
-                            } else if idx.tag == 0x2a {
-                                return Err("cannot write to indexed value in this type of list".into());
-                            } else {
-                                return Err("bad index".into());
-                            }
-                        } else {
-                            f.lists().index_set(lst.data, idx, value);
+                    if let Err(err) = self.exec_list_set(f, stack, lst, idx, value, depth) {
+                        if !f.error_reported && self.exec.open_tries.get() == 0 && f.proc_index < self.procs.len() {
+                            self.capture_error_origin(f, &err);
+                            f.error_reported = true;
+                            let _active = super::refcount::ActiveFrame::enter(&self.exec, f);
+                            let _val_root = super::refcount::CountedRoots::enter_one(
+                                &self.exec, &self.world.ref_counts, value,
+                            );
+                            self.report_frame_error(self.exec.cur_proc.get(), f, &err);
                         }
-                    } else if self.builtin_types.borrow().get(&lst.data)
-                        .is_some_and(|t| t.path == "/savefile")
-                    {
-                        // `F["key"] = v` compiles to ListSet, so the savefile write
-                        // belongs here alongside ListGet's read.
-                        let key = self.render_val(&idx);
-                        self.savefile_write(f, lst.data, &key, value, depth)?;
+                        return Err(err);
                     }
                 }
                 // rgb(r, g, b, a) the compiler couldn't fold.
@@ -6314,6 +6297,86 @@ impl<'a> Vm<'a> {
         Ok(Outcome::Done(f.dot))
     }
 
+    fn exec_list_set(
+        &self,
+        f: &mut Frame,
+        stack: &[Val],
+        lst: Val,
+        idx: Val,
+        value: Val,
+        depth: usize,
+    ) -> Result<(), String> {
+        if lst.tag == 0x28 && f.world.vars_proxies.borrow().get(&lst.data).copied() == Some(VarProxy::Global) {
+            self.global_index_write(f, idx, value)?;
+            return Ok(());
+        }
+        if lst.tag == 0x29 {
+            let called = {
+                let _val_root = super::refcount::CountedRoots::enter_one(
+                    &self.exec, &self.world.ref_counts, value,
+                );
+                self.call_operator_args(f, lst, "[]=", &[idx, value], depth)?
+            };
+            if called.is_some() {
+                self.settle_zero_queue_in_frame(f, stack);
+                return Ok(());
+            }
+        }
+        if lst == WORLD_CONTENTS || is_typepath_list_default(lst) || self.vis_view(lst).is_some()
+            || (lst.tag == 0x28 && f.world.contents.borrow().atom_of_view(lst.data).is_some())
+        {
+            return Err("cannot write to indexed value in this type of list".into());
+        }
+        if lst.tag == 0x06 {
+            return Err(text_index_write_error(idx).into());
+        }
+        self.overlay_index_write(lst)?;
+        list_index_in_bounds(f, lst, idx)?;
+        // Only a filter value can introduce a previously unseen attached
+        // list. Every other write asks the ownership cache, so ordinary
+        // list writes never scan the whole object table.
+        let owner = if value.tag == 0x29 && self.is_filter(value) {
+            self.filter_list_owner(f, lst)
+        } else {
+            self.known_filter_list_owner(lst)
+        };
+        if let Some(owner) = owner
+            && self.filter_list_index_set(f, owner, lst, idx, value)?
+        {
+            return Ok(());
+        }
+        if lst.tag == 0x28 {
+            let proxy_opt = f.world.vars_proxies.borrow().get(&lst.data).copied();
+            if let Some(proxy) = proxy_opt {
+                if idx.tag == 0x06 {
+                    self.vars_write_field(f, proxy, idx.data, value, depth)?;
+                } else if idx.tag == 0x2a {
+                    return Err("cannot write to indexed value in this type of list".into());
+                } else {
+                    return Err("bad index".into());
+                }
+            } else {
+                f.lists().index_set(lst.data, idx, value);
+            }
+        } else if lst.tag == 0x29
+            && self.builtin_types.borrow().get(&lst.data)
+                .is_some_and(|t| t.path == "/savefile")
+        {
+            // `F["key"] = v` compiles to ListSet, so the savefile write
+            // belongs here alongside ListGet's read.
+            let key = self.render_val(&idx);
+            self.savefile_write(f, lst.data, &key, value, depth)?;
+        } else if lst.tag == 0 || (lst.tag == 0x29 && !f.heap().exists(lst.data)) {
+            return Err(if idx.tag == 0x2a {
+                "cannot write to indexed value in this type of list"
+            } else {
+                "bad index"
+            }
+            .into());
+        }
+        Ok(())
+    }
+
     /// Resolve a type-path value to its class id. Tag 0x3B with data 0 is the
     /// built-in `/client` path and has no encoded class id.
     fn type_class_id(&self, value: Val) -> Option<usize> {
@@ -7039,6 +7102,9 @@ impl<'a> Vm<'a> {
     /// `get_armor_by_type()` passes one unwrapped). `runtime/textref.rs`.
     fn locate_text(&self, f: &Frame, stack: &[Val], text: &str, container: Val) -> Val {
         let target = self.locate_text_ref(text, true).0;
+        if target.tag == super::appearance::APPEARANCE {
+            return if self.appearance_ref_is_live(f, stack, target) { target } else { Val::null() };
+        }
         self.observe_appearance_lifetime(f, stack, target, container)
     }
 
