@@ -619,16 +619,28 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
             }
         }
     }
-    // 5. Non-bespoke SSmaterials.materials (keyed by typepath 0x20)
-    if let Some(ssmat) = global_val("SSmaterials")
-        && let Some(mats) = field_val(ssmat, "materials")
-        && mats.tag == LIST
-        && list_store.is_live(mats.data)
-    {
-        lists.insert(mats.data);
-        for (k, v) in list_store.values_of(mats.data) {
-            if k.tag == 0x20 && v.tag == OBJ {
-                objs.insert(v.data);
+    // 5. Non-bespoke SSmaterials.materials (keyed by typepath 0x20) & SSmaterials.material_combos
+    if let Some(ssmat) = global_val("SSmaterials") {
+        if let Some(mats) = field_val(ssmat, "materials")
+            && mats.tag == LIST
+            && list_store.is_live(mats.data)
+        {
+            lists.insert(mats.data);
+            for (k, v) in list_store.values_of(mats.data) {
+                if k.tag == 0x20 && v.tag == OBJ {
+                    objs.insert(v.data);
+                }
+            }
+        }
+        if let Some(combos) = field_val(ssmat, "material_combos")
+            && combos.tag == LIST
+            && list_store.is_live(combos.data)
+        {
+            lists.insert(combos.data);
+            for (_, v) in list_store.values_of(combos.data) {
+                if v.tag == LIST && v.data != NONE && list_store.is_live(v.data) {
+                    lists.insert(v.data);
+                }
             }
         }
     }
@@ -697,6 +709,18 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
     {
         lists.insert(hns.data);
         for (_, v) in list_store.values_of(hns.data) {
+            if v.tag == OBJ {
+                objs.insert(v.data);
+            }
+        }
+    }
+    // 10. /datum/component/fantasy.affixListing -> lazy static table of /datum/fantasy_affix singletons
+    if let Some(al) = global_val("affixListing")
+        && al.tag == LIST
+        && list_store.is_live(al.data)
+    {
+        lists.insert(al.data);
+        for v in list_store.with_positions(al.data, <[Val]>::to_vec) {
             if v.tag == OBJ {
                 objs.insert(v.data);
             }
@@ -934,6 +958,8 @@ fn reach(
         .into_iter()
         .chain(cx.vm.string_ids("_signal_procs"))
         .chain(cx.vm.string_ids("_datum_components"))
+        .chain(cx.vm.string_ids("vis_contents"))
+        .chain(cx.vm.string_ids("vis_locs"))
         .collect();
     let mut sig_q: VecDeque<(Node, u32, Node)> = VecDeque::new();
     let mut fields = Vec::new();
@@ -1320,6 +1346,56 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
         }
     }
 
+    // 4b. g:SSmaterials / f:material_combos / k:<combo_key> -> cached material combination list
+    if gname == "SSmaterials"
+        && steps.len() == 3
+        && step_field_name(1).as_deref() == Some("material_combos")
+        && step_tag(2) == Some("k")
+        && let Node::List(lid) = n
+    {
+        let id_fid = cx.vm.string_ids("id").first().copied();
+        let mut entries = Vec::new();
+        let mut ok = true;
+        for (mk, mv) in lists.values_of(lid) {
+            if mk.tag != OBJ || mv.tag != NUM {
+                ok = false;
+                break;
+            }
+            let Some(mclass) = heap.class_of(mk.data) else {
+                ok = false;
+                break;
+            };
+            let mat_id = id_fid
+                .and_then(|fid| heap.get(mk.data, fid))
+                .filter(|v| v.tag == 0x06)
+                .map(|v| cx.vm.string_of(v.data));
+            entries.push(json!([class_name(cx, mclass), mat_id, f64::from(mv.as_f32())]));
+        }
+        if ok && !entries.is_empty() {
+            let key_val = steps[2].as_array()?.get(1)?;
+            let key_str = match key_val.as_array() {
+                Some(a) if a.first().and_then(Value::as_str) == Some("k") => {
+                    a.get(2).and_then(Value::as_u64).map(|id| cx.vm.string_of(id as u32))
+                }
+                Some(a) if a.first().and_then(Value::as_str) == Some("s") => {
+                    a.get(2).and_then(Value::as_u64).and_then(|i| cap.strings.get(i as usize).cloned())
+                }
+                _ => None,
+            }
+            .unwrap_or_else(|| format!("combo_{lid}"));
+            return Some(json!({
+                "kind": "material_combo",
+                "key": key_str,
+                "entries": entries,
+            }));
+        }
+    }
+
+    // 4c. g:affixListing / i:<idx> -> /datum/component/fantasy lazy affix singletons
+    if gname == "affixListing" && steps.len() == 2 && step_tag(1) == Some("i") {
+        return Some(json!({"kind": "fantasy_affixes"}));
+    }
+
     // 5. g:shared_particles / k:<key_str> / i:0 / i:<pool_idx> -> /obj/effect/abstract/shared_particle_holder
     if gname == "shared_particles" && step_tag(1) == Some("k") {
         let key_val = steps[1].as_array()?.get(1)?;
@@ -1586,12 +1662,20 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         (HashSet::new(), HashSet::new())
     };
     let no_follow = text_list(cx, &spec, "no_follow");
+    let strip_fields: Vec<(String, String)> = text_list(cx, &spec, "strip_fields")
+        .into_iter()
+        .filter_map(|s| {
+            let (c, f) = s.split_once('.')?;
+            Some((c.to_owned(), f.to_owned()))
+        })
+        .collect();
     let mut w = walk_with_options(
         cx,
         &area,
         marks,
         &WalkOptions {
             no_follow: &no_follow,
+            strip_fields: &strip_fields,
             noop_turfs: &noop_turfs,
             singleton_objs: &singleton_objs,
             singleton_lists: &singleton_lists,
@@ -1603,13 +1687,6 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let first = &area.0[0];
     let origin = (i64::from(first.x0), i64::from(first.y0), i64::from(first.z));
 
-    let strip_fields: Vec<(String, String)> = text_list(cx, &spec, "strip_fields")
-        .into_iter()
-        .filter_map(|s| {
-            let (c, f) = s.split_once('.')?;
-            Some((c.to_owned(), f.to_owned()))
-        })
-        .collect();
     let no_follow_ids: HashSet<u32> = no_follow.iter().flat_map(|n| cx.vm.string_ids(n)).collect();
     let from = reach(cx, &area, origin, border_radius, &w.owned, &w.owned_lists, &anchors);
     let (mut taken_objects, mut taken_lists) = (0u64, 0u64);
@@ -2042,6 +2119,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let light_power_id = cx.vm.string_ids("light_power").first().copied();
         let light_color_id = cx.vm.string_ids("light_color").first().copied();
         let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
+        let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
+        let excited_id = cx.vm.string_ids("excited").first().copied();
+        let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
         let mut noop_new_listeners: HashSet<(u32, u32)> = HashSet::new();
         let mut sorted_noops: Vec<u32> = noop_turfs.iter().copied().collect();
         sorted_noops.sort_unstable();
@@ -2172,7 +2252,10 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     || cur_lpower != p.light_power
                     || cur_lcolor != p.light_color
             });
-            let new_light_val = if light_changed {
+            // Only carry raw light fields when ambient bleed was explicitly turned OFF (`!cur_lon`),
+            // e.g. under `area_overrides` (`ninjashrine`/`abductor_crash`). When `cur_lon` is truthy,
+            // leave light_on untouched so `rd_wake_ruin_edge_light()` registers the emitter natively.
+            let new_light_val = if light_changed && !cur_lon.truthy() {
                 json!([
                     cap.value(cur_lon),
                     cap.value(cur_lrange),
@@ -2183,12 +2266,34 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             } else {
                 Value::Null
             };
+            let pre_tflags = pre.map_or(0, |p| p.turf_flags);
+            let cur_tflags = turf_flags_id
+                .and_then(|fid| heap.get(tid, fid))
+                .filter(|v| v.tag == NUM)
+                .map_or(0, |v| v.as_f32() as u32);
+            let added_tflags = cur_tflags & !pre_tflags;
+            let new_tflags_val = if added_tflags != 0 { json!(added_tflags) } else { Value::Null };
+            let pre_excited = pre.is_some_and(|p| p.excited);
+            let cur_excited = excited_id
+                .and_then(|fid| heap.get(tid, fid))
+                .is_some_and(|v| v.truthy());
+            let new_excited_val = if cur_excited && !pre_excited { json!(true) } else { Value::Null };
+            let pre_er = pre.map_or(0.0, |p| p.explosive_resistance);
+            let cur_er = exp_res_id
+                .and_then(|fid| heap.get(tid, fid))
+                .filter(|v| v.tag == NUM)
+                .map_or(0.0, |v| v.as_f32());
+            let delta_er = cur_er - pre_er;
+            let new_er_val = if delta_er.abs() > 1e-6 { json!(f64::from(delta_er)) } else { Value::Null };
             if (!new_ov.is_empty()
                 || !new_managed.is_null()
                 || !new_baseturfs.is_null()
                 || !new_dyn.is_null()
                 || !new_traits_val.is_null()
-                || !new_light_val.is_null())
+                || !new_light_val.is_null()
+                || !new_tflags_val.is_null()
+                || !new_excited_val.is_null()
+                || !new_er_val.is_null())
                 && let Some((plane, dx, dy)) = area.relative(tid)
             {
                 noop_deltas.push(json!([
@@ -2201,6 +2306,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     new_dyn,
                     new_traits_val,
                     new_light_val,
+                    new_tflags_val,
+                    new_excited_val,
+                    new_er_val,
                 ]));
             }
         }
@@ -2253,7 +2361,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             .collect();
         drop(globals_ref);
         for (slot, v) in candidates {
-            let mut budget = 2048;
+            let mut budget = 16384;
             if v.tag == LIST {
                 if let Some(encoded) = encode_pure_list(&mut cap, v.data, 4, &mut budget) {
                     init_static_globals.push(json!([slot, ["PL", encoded]]));
@@ -3371,6 +3479,31 @@ fn validate_and_resolve(
                         coa_handled.insert(i);
                     }
                 }
+                Some("material_combo") => {
+                    if let Some(key) = coa["key"].as_str() {
+                        summary
+                            .missing_material_combos
+                            .entry(key.to_owned())
+                            .or_insert_with(|| json!({"key": key, "entries": coa["entries"]}));
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
+                        if !allow_dm_coa_pending && rules.strict {
+                            summary.refuse(format!("missing_material_combo: {key}"));
+                        }
+                        coa_handled.insert(i);
+                    }
+                }
+                Some("fantasy_affixes") => {
+                    summary.missing_fantasy_affixes = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_fantasy_affixes");
+                    }
+                    coa_handled.insert(i);
+                }
                 Some("shared_particle") => {
                     if let Some(key) = coa["key"].as_str() {
                         let need_pool = coa["pool_idx"].as_u64().unwrap_or(0) + 1;
@@ -4221,6 +4354,9 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let light_power_id = cx.vm.string_ids("light_power").first().copied();
         let light_color_id = cx.vm.string_ids("light_color").first().copied();
         let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
+        let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
+        let excited_id = cx.vm.string_ids("excited").first().copied();
+        let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
         for row in rows("noop_deltas") {
             let plane = row[0].as_u64().unwrap_or(0) as usize;
             let dx = row[1].as_i64().unwrap_or(0) as i32;
@@ -4356,6 +4492,24 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     }
                     heap.set(tid, fid, lv);
                 }
+            }
+            if let Some(add_flags) = row.get(9).and_then(Value::as_u64)
+                && add_flags != 0
+                && let Some(fid) = turf_flags_id
+            {
+                let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0, |v| v.as_f32() as u32);
+                heap.set(tid, fid, Val::num((cur | (add_flags as u32)) as f32));
+            }
+            if row.get(10).and_then(Value::as_bool) == Some(true)
+                && let Some(fid) = excited_id
+            {
+                heap.set(tid, fid, Val::num(1.0));
+            }
+            if let Some(delta_er) = row.get(11).and_then(Value::as_f64)
+                && let Some(fid) = exp_res_id
+            {
+                let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0.0, |v| v.as_f32());
+                heap.set(tid, fid, Val::num(cur + delta_er as f32));
             }
         }
     }
@@ -4578,7 +4732,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 reg_done += 1;
                 tally[0] += 1;
             }
-            Some(cur) if cur.tag != 0 => {
+            Some(cur) if cur.tag != 0 && action != Some(RuleAction::Overwrite) => {
                 reg_conflict += 1;
                 tally[2] += 1;
             }

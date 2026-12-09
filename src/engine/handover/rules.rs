@@ -34,6 +34,8 @@ pub(super) enum RuleAction {
     AppendUnique,
     /// Set field / assoc key / global only if currently null or equal (refuse on conflict).
     SetIfEmpty,
+    /// Overwrite an existing field unconditionally (e.g. noop turf's shared air replaced by materialized gas mix).
+    Overwrite,
     /// Idempotent pure cache write: insert if absent, keep existing silently if already present.
     KeepIfPresent,
     /// Field write where both old and new may be lists: append into existing list, or set if null.
@@ -56,6 +58,7 @@ impl RuleAction {
             "append" => Ok(Self::Append),
             "append_unique" => Ok(Self::AppendUnique),
             "set_if_empty" => Ok(Self::SetIfEmpty),
+            "overwrite" => Ok(Self::Overwrite),
             "keep_if_present" | "set_if_missing" => Ok(Self::KeepIfPresent),
             "set_or_merge_list" => Ok(Self::SetOrMergeList),
             "merge_assoc_list" => Ok(Self::MergeAssocList),
@@ -231,6 +234,8 @@ pub(super) struct ValidationSummary {
     pub(super) missing_areas: BTreeSet<String>,
     pub(super) missing_shared_particles: BTreeMap<String, Value>,
     pub(super) missing_materials: BTreeSet<String>,
+    pub(super) missing_material_combos: BTreeMap<String, Value>,
+    pub(super) missing_fantasy_affixes: bool,
     pub(super) missing_human_npc_singletons: BTreeSet<String>,
     pub(super) missing_elements: Vec<Value>,
     pub(super) auto_static_globals: u64,
@@ -250,6 +255,8 @@ impl ValidationSummary {
         !self.missing_areas.is_empty()
             || !self.missing_shared_particles.is_empty()
             || !self.missing_materials.is_empty()
+            || !self.missing_material_combos.is_empty()
+            || self.missing_fantasy_affixes
             || !self.missing_human_npc_singletons.is_empty()
             || !self.missing_elements.is_empty()
     }
@@ -267,6 +274,8 @@ impl ValidationSummary {
                 "areas": self.missing_areas.iter().cloned().collect::<Vec<_>>(),
                 "shared_particles": self.missing_shared_particles.values().cloned().collect::<Vec<_>>(),
                 "materials": self.missing_materials.iter().cloned().collect::<Vec<_>>(),
+                "material_combos": self.missing_material_combos.values().cloned().collect::<Vec<_>>(),
+                "fantasy_affixes": self.missing_fantasy_affixes,
                 "human_npc_singletons": self.missing_human_npc_singletons.iter().cloned().collect::<Vec<_>>(),
                 "elements": self.missing_elements,
                 "auto_static_globals": self.auto_static_globals,

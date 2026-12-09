@@ -47,6 +47,9 @@ pub(super) struct PreTurfState {
     pub(super) light_range: Val,
     pub(super) light_power: Val,
     pub(super) light_color: Val,
+    pub(super) turf_flags: u32,
+    pub(super) excited: bool,
+    pub(super) explosive_resistance: f32,
     pub(super) listen_pairs: HashSet<(String, u32)>,
 }
 
@@ -184,6 +187,7 @@ pub(super) fn text_list(cx: &BridgeCx, fields: &[(String, Val)], name: &str) -> 
 
 pub(super) struct WalkOptions<'a> {
     pub(super) no_follow: &'a [String],
+    pub(super) strip_fields: &'a [(String, String)],
     pub(super) noop_turfs: &'a HashSet<u32>,
     pub(super) singleton_objs: &'a HashSet<u32>,
     pub(super) singleton_lists: &'a HashSet<u32>,
@@ -197,6 +201,7 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
         marks,
         &WalkOptions {
             no_follow,
+            strip_fields: &[],
             noop_turfs: &empty,
             singleton_objs: &empty,
             singleton_lists: &empty,
@@ -230,6 +235,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
         list_items: 0,
     };
     let is_new_obj = |id: u32| heap.allocated_created_seq(id).is_some_and(|c| c >= marks.obj_created);
+    let air_field_id = cx.vm.string_ids("air").first().copied();
     let mut work = Vec::new();
     {
         let contents = cx.frame.world.contents.borrow();
@@ -244,6 +250,17 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                                     w.order.push(child);
                                     stack.push(child);
                                 }
+                            }
+                            if let Some(afid) = air_field_id
+                                && let Some(av) = heap.own(id, afid)
+                                && av.tag == OBJ
+                                && !is_tile(av.data)
+                                && is_new_obj(av.data)
+                                && !opts.singleton_objs.contains(&av.data)
+                                && w.owned.insert(av.data)
+                            {
+                                w.order.push(av.data);
+                                work.push(Node::Obj(av.data));
                             }
                         } else if w.rect_level.insert(id) {
                             w.order.push(id);
@@ -262,7 +279,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
             }
         }
     }
-    w.owned = w.rect_level.clone();
+    w.owned.extend(w.rect_level.iter().copied());
     for &id in w.order.iter().rev() {
         work.push(Node::Obj(id));
     }
@@ -365,7 +382,18 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     // A datum that is not an atom of the level can sit on an intrusive list
                     // shared with unrelated datums. The caller names those fields.
                     let atom = w.rect_level.contains(&id);
+                    let cname_opt = (!opts.strip_fields.is_empty()).then(|| class_name(cx, class));
                     for &(field, v) in &fields {
+                        if let Some(cname) = cname_opt.as_deref() {
+                            let fname = cx.vm.string_of(field);
+                            if opts
+                                .strip_fields
+                                .iter()
+                                .any(|(sc, sf)| sf == &fname && rules::class_matches(cname, sc))
+                            {
+                                continue;
+                            }
+                        }
                         edge(&mut w, &mut work, class, field, v, atom || !skip.contains(&field));
                     }
                 }
@@ -399,9 +427,20 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
             if fields.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
                 continue;
             }
+            let cname_opt = (!opts.strip_fields.is_empty()).then(|| class_name(cx, class));
             let points_in = fields.iter().any(|&(field, v)| {
                 if skip.contains(&field) {
                     return false;
+                }
+                if let Some(cname) = cname_opt.as_deref() {
+                    let fname = cx.vm.string_of(field);
+                    if opts
+                        .strip_fields
+                        .iter()
+                        .any(|(sc, sf)| sf == &fname && rules::class_matches(cname, sc))
+                    {
+                        return false;
+                    }
                 }
                 if owned_value(&w, v) {
                     return true;
@@ -863,6 +902,9 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let light_range_id = cx.vm.string_ids("light_range").first().copied();
             let light_power_id = cx.vm.string_ids("light_power").first().copied();
             let light_color_id = cx.vm.string_ids("light_color").first().copied();
+            let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
+            let excited_id = cx.vm.string_ids("excited").first().copied();
+            let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
             let listen_ids = cx.vm.string_ids("_listen_lookup");
             for rect in &area.0 {
                 for y in rect.y0..=rect.y1 {
@@ -901,6 +943,17 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         let light_range = light_range_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
                         let light_power = light_power_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
                         let light_color = light_color_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
+                        let turf_flags = turf_flags_id
+                            .and_then(|fid| heap.get(tid, fid))
+                            .filter(|v| v.tag == 0x2a)
+                            .map_or(0, |v| v.as_f32() as u32);
+                        let excited = excited_id
+                            .and_then(|fid| heap.get(tid, fid))
+                            .is_some_and(|v| v.truthy());
+                        let explosive_resistance = exp_res_id
+                            .and_then(|fid| heap.get(tid, fid))
+                            .filter(|v| v.tag == 0x2a)
+                            .map_or(0.0, |v| v.as_f32());
                         let mut listen_pairs = HashSet::new();
                         for &fid in &listen_ids {
                             if let Some(v) = heap.own(tid, fid)
@@ -937,6 +990,9 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 light_range,
                                 light_power,
                                 light_color,
+                                turf_flags,
+                                excited,
+                                explosive_resistance,
                                 listen_pairs,
                             },
                         );
@@ -1595,28 +1651,37 @@ mod tests {
             let ground_area = setup_tile_world(vm, 8, 8, 1);
             let dyn_lum_id = vm.alloc_name("dynamic_lumcount");
             let traits_id = vm.alloc_name("_status_traits");
+            let turf_flags_id = vm.alloc_name("turf_flags");
+            let excited_id = vm.alloc_name("excited");
             let next_id = vm.alloc_name("next");
             let link_id = vm.alloc_name("link");
+            let stripped_list_id = vm.alloc_name("stripped_areas");
             let default_turf = vm.world.default_turf as usize;
-            Rc::get_mut(&mut vm.world).unwrap().class_var_order[default_turf].extend([dyn_lum_id, traits_id]);
+            Rc::get_mut(&mut vm.world).unwrap().class_var_order[default_turf]
+                .extend([dyn_lum_id, traits_id, turf_flags_id, excited_id]);
 
             let f = vm.standalone_frame(Val::null(), 0);
             let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
             let rect_b = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])]);
+            let t2 = tile_id(2, 2, 1);
+            vm.heap().set(t2, turf_flags_id, Val::num(96.0));
             mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
 
             // Simulate a ruin datum on noop tile (2,2,1) whose `next` links to an unrelated
-            // background datum that must NOT be pulled in by `taken_objects`.
-            let t2 = tile_id(2, 2, 1);
+            // background datum and whose `stripped_areas` holds an outside list that must be skipped by walk.
             let ruin_obj = vm.heap().alloc(4, &[]);
             set_loc(&f, ruin_obj, Val::object(t2));
             let ruin_timer = vm.heap().alloc(4, &[]);
             let bg_timer = vm.heap().alloc(4, &[]);
+            let stripped_lst = vm.lists().create(vec![Val::object(bg_timer)], false);
             vm.heap().set(ruin_obj, link_id, Val::object(ruin_timer));
             vm.heap().set(ruin_timer, next_id, Val::object(bg_timer));
+            vm.heap().set(ruin_timer, stripped_list_id, Val { tag: LIST, data: stripped_lst });
 
-            // Mutate noop turf's dynamic_lumcount and _status_traits after mark.
+            // Mutate noop turf's dynamic_lumcount, _status_traits, turf_flags, and excited after mark.
             vm.heap().set(t2, dyn_lum_id, Val::num(0.5));
+            vm.heap().set(t2, turf_flags_id, Val::num(112.0));
+            vm.heap().set(t2, excited_id, Val::num(1.0));
             let tmap = vm.lists().create(Vec::new(), false);
             let rref = Val { tag: 0x06, data: vm.alloc_string(vm.ref_text(Val::object(ruin_obj))) };
             let srcs = vm.lists().create(vec![rref], false);
@@ -1627,21 +1692,24 @@ mod tests {
             let tmp = std::env::temp_dir().join(format!("wp256_ho_v7_{}.capture", std::process::id()));
             let tmp_str = tmp.to_string_lossy().into_owned();
             let c4_next = format!("{}.next", vm.class_paths[4]);
+            let c4_stripped = format!("{}.stripped_areas", vm.class_paths[4]);
             let cap_spec = api::make_assoc(
                 &cx,
                 &[
                     ("rects", rect_b),
                     ("file", api::make_text(&cx, &tmp_str)),
                     ("no_follow", api::make_list(&cx, &[api::make_text(&cx, "next")])),
-                    ("strip_fields", api::make_list(&cx, &[api::make_text(&cx, &c4_next)])),
+                    ("strip_fields", api::make_list(&cx, &[api::make_text(&cx, &c4_next), api::make_text(&cx, &c4_stripped)])),
                     ("noop_turfs", api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(0.0), api::make_num(0.0)])])),
                     ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
                 ],
             );
             let cap_rep: Value = serde_json::from_str(&call_text(transfer::capture(&cx, &[cap_spec]), &cx)).unwrap();
-            assert_eq!(cap_rep["objects"], 2, "bg_timer via no_follow `next` must NOT be captured: {cap_rep}");
+            assert_eq!(cap_rep["objects"], 2, "bg_timer via no_follow/strip_fields must NOT be captured: {cap_rep}");
 
-            // Install onto clean noop tile (5,5,1) and verify dynamic_lumcount + rewritten _status_traits.
+            // Install onto clean noop tile (5,5,1) and verify dynamic_lumcount, _status_traits, turf_flags, and excited.
+            let t5 = tile_id(5, 5, 1);
+            vm.heap().set(t5, turf_flags_id, Val::num(96.0));
             let rect_i = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(5.0), api::make_num(5.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])]);
             let inst_spec = api::make_assoc(
                 &cx,
@@ -1654,8 +1722,9 @@ mod tests {
             );
             let rep: Value = serde_json::from_str(&call_text(transfer::install(&cx, &[inst_spec]), &cx)).unwrap();
             assert_eq!(rep["ok"], true, "install rep: {rep}");
-            let t5 = tile_id(5, 5, 1);
             assert_eq!(vm.heap().own(t5, dyn_lum_id).unwrap().as_f32(), 0.5);
+            assert_eq!(vm.heap().own(t5, turf_flags_id).unwrap().as_f32(), 112.0);
+            assert_eq!(vm.heap().own(t5, excited_id).unwrap().as_f32(), 1.0);
             let inst_obj = vm.world.contents.borrow().get(t5)[0];
             let expected_ref = vm.ref_text(Val::object(inst_obj));
             let t5_traits = vm.heap().own(t5, traits_id).unwrap();
