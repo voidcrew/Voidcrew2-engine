@@ -970,6 +970,7 @@ fn refresh_client_huds(
     let _pressure = serve_samples::Phase::Hud.enter();
     let _wire = serve_samples::WireStage::Hud.time();
     let _send = serve_samples::SendTimer::start(false);
+    server.declare_vm_resources(vm);
     let screens = slow_tick::span("hud_screens");
     server.refresh_client_huds(vm, resources);
     drop(screens);
@@ -1854,12 +1855,13 @@ fn dispatch_mouse_ext(
 /// only path that patches geometry after boot; it never rescans the VM into a
 /// full `WireWorld`.
 ///
-/// Every network pass starts here or in `flush_outbound` (the login path
-/// declares on its own first), and both start by declaring the run-time icons
-/// the VM queued when it assigned them (`Vm::appearance_icon`), so no build in
-/// the pass names one without an ordinal. Only a build that converts an icon
-/// itself can still miss; a map record built so is journaled again
-/// (`net::server::map_body`) and rebuilt here once, after a second declaration.
+/// Every network pass starts in `refresh_client_huds`, here, or in
+/// `flush_outbound` (the login path declares on its own first), and each starts
+/// by declaring the run-time icons the VM queued when it assigned them
+/// (`Vm::appearance_icon`), so no build in the pass names one without an
+/// ordinal. Only a build that converts an icon itself can still miss; a map
+/// record built so is journaled again (`net::server::map_body`) and rebuilt
+/// here once, after a second declaration.
 fn flush_map_mutations(
     server: &mut net::server::Server,
     vm: &Vm<'_>,

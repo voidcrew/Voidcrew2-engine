@@ -580,6 +580,7 @@ impl<'a> Vm<'a> {
         let ids = self.appearance_var_ids();
         let names = ids.base.iter().chain(if with_mutable_extras { &ids.extra[..] } else { &[] });
         let filters = self.filters_id();
+        let source_is_mutable = source.tag == 0x29 && self.is_mutable_appearance(f, source);
         let values: Vec<(u32, Val)> = names
             .filter_map(|&id| {
                 let value = if source.tag == APPEARANCE {
@@ -587,8 +588,34 @@ impl<'a> Vm<'a> {
                     // clear a destination's old alpha, offsets, overlays, etc.
                     Some(self.appearance_field_owned(f, source, id))
                 } else {
-                    self.appearance_source_var(f, source, id)
-                        .or_else(|| (id == filters && f.heap().own(target, id).is_some()).then(Val::null))
+                    self.appearance_source_var(f, source, id).or_else(|| {
+                        if source_is_mutable {
+                            // A `/mutable_appearance` omits unset defaults too; clear any
+                            // destination var whose current value differs (notably
+                            // `mouse_drop_pointer`, `color`, `overlays`, `transform`, `verbs`).
+                            let current = f.heap().get(target, id);
+                            if id == filters {
+                                current.is_some_and(|v| v.tag != 0).then(Val::null)
+                            } else if ids.pointers.contains(&id) {
+                                current.is_some_and(|v| v.tag != 0).then(Val::null)
+                            } else if id == self.transform_id {
+                                let identity = Val::object(self.shared_transform.get());
+                                current.is_some_and(|v| v.tag != 0 && v != identity).then_some(identity)
+                            } else if id == ids.overlays || id == ids.underlays {
+                                current.is_some_and(|v| v.tag == 0x28 && self.lists().len(v.data) > 0)
+                                    .then(Val::null)
+                            } else if ids.lists.contains(&id) {
+                                current.is_some_and(|v| v.tag == 0x28 && self.lists().len(v.data) > 0)
+                                    .then(|| Val { tag: 0x28, data: self.lists().create(Vec::new(), false) })
+                            } else {
+                                let default = ids.defaults.get(&id).copied().unwrap_or_else(Val::null);
+                                (current != Some(default) && !(current.is_none() && default.tag == 0))
+                                    .then_some(default)
+                            }
+                        } else {
+                            (id == filters && f.heap().own(target, id).is_some()).then(Val::null)
+                        }
+                    })
                 };
                 value.map(|v| (id, v))
             })
@@ -598,8 +625,8 @@ impl<'a> Vm<'a> {
         for (id, v) in values {
             // The target gets its own overlays lists; a snapshot never aliases them.
             // A mutable appearance's are plain lists.
-            let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
-                let items = self.lists().items(v.data);
+            let v = if (id == ids.overlays || id == ids.underlays) && (v.tag == 0x28 || source_is_mutable && v.tag == 0) {
+                let items = if v.tag == 0x28 { self.lists().items(v.data) } else { Vec::new() };
                 let list = if mutable {
                     self.lists().create(items, false)
                 } else {
@@ -1348,6 +1375,11 @@ impl<'a> Vm<'a> {
         ];
         for (name, value) in defaults {
             fields.entry(self.alloc_name(name)).or_insert(Val::num(value));
+        }
+        // dd.exe: a fresh `/image` defaults to `MOUSE_ACTIVE_POINTER` (1), whereas
+        // a `/mutable_appearance` leaves `mouse_drop_pointer` null (wire 0).
+        if !mutable {
+            fields.entry(self.alloc_name("mouse_drop_pointer")).or_insert(Val::num(1.0));
         }
     }
 

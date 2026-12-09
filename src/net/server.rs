@@ -4560,6 +4560,7 @@ impl Server {
     }
 
     pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
+        self.declare_vm_resources(vm);
         let clients = self.active_vm_clients();
         // Each digest reads only the frozen VM, including for a between-tick
         // input flush. Wire plans are needed for publication, not for reading.
@@ -4636,6 +4637,7 @@ impl Server {
     /// (`src/net/images.rs`). A connection that just became ready gets every
     /// image already in its list.
     pub fn refresh_client_images(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
+        self.declare_vm_resources(vm);
         self.refresh_client_images_events(vm, resources, vm.take_plain_image_events());
     }
 
@@ -13244,6 +13246,60 @@ mod tests {
             let updates = server.record_animate_image_updates(vm, &[], vec![update()]);
             assert_eq!(updates[&1][0].0, 5);
             assert_eq!(updates[&1][0].1.image_id, 0);
+        });
+    }
+
+    #[test]
+    fn refresh_client_images_declares_dynamic_overlay_icons_before_encoding() {
+        use super::super::appearance::AppearanceRecord;
+        use crate::runtime::Val;
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(), ..Default::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut link, _peer) = loopback_client();
+            link.conn_id = 1;
+            link.key = Some(321);
+            link.phase = Phase::Active;
+            link.sent_refresh = true;
+            let client_id = vm.heap().alloc(0, &[]);
+            link.vm_client = Some(client_id);
+            server.clients.push(link);
+
+            let frame = vm.standalone_frame(crate::runtime::WORLD, 0);
+            let ma_class = vm.class_paths.iter().position(|p| p == "/mutable_appearance").unwrap() as u32;
+            let tile_bytes = include_bytes!("../../tests/probes_diff/imageoverlays/tile.dmi").to_vec();
+            let dyn_res = vm.icon_store.cache_resource("dyn.dmi".into(), tile_bytes);
+            vm.icon_store.want_on_client(dyn_res.data);
+
+            let country_id = vm.heap().alloc(ma_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: ma_class }),
+                (vm.icon_field, dyn_res),
+            ]);
+            vm.world.dir_set.init_image_family(country_id, ma_class);
+            let far_id = vm.heap().alloc(ma_class, &[(vm.type_field, Val { tag: 0x3f, data: ma_class })]);
+            vm.world.dir_set.init_image_family(far_id, ma_class);
+            let overlays_id = vm.alloc_name("overlays");
+            let ov_list = vm.lists().create(vec![Val::object(country_id)], false);
+            vm.heap().set(far_id, overlays_id, Val { tag: 0x28, data: ov_list });
+
+            let aerial = vm.new_image(&frame, &[], Val::null()).unwrap();
+            vm.write_appearance(&frame, aerial.data, Val::object(far_id));
+            let images_id = vm.alloc_name("images");
+            let img_list = vm.lists().create(vec![aerial], false);
+            vm.heap().set(client_id, images_id, Val { tag: 0x28, data: img_list });
+            vm.register_client_images(client_id, img_list);
+
+            server.refresh_client_images(vm, &[]);
+            let conn = server.clients[0].conn_id;
+            let held = &server.images.held[&conn].images;
+            assert_eq!(held.len(), 1);
+            let world = server.world.as_ref().unwrap();
+            let parent = AppearanceRecord::decode(world.appearance_body(held[0].appid).unwrap(), false).unwrap();
+            assert_eq!(parent.overlays.len(), 1);
+            let ov = AppearanceRecord::decode(world.appearance_body(parent.overlays[0]).unwrap(), false).unwrap();
+            assert_eq!(ov.icon, 0, "dynamic overlay icon must get its declared ordinal, not 0xffff");
         });
     }
 

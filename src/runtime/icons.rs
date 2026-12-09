@@ -1434,6 +1434,12 @@ impl Vm<'_> {
         // source-less overlays stay equal to source-less mutable appearances.
         if values[0].is_some_and(|source| matches!(source.tag, 0x0c | 0x27 | PIXELS)) {
             self.world.dir_set.set_visible(image);
+            // dd.exe: `image(icon(...))` built from a runtime `/icon` inherits a
+            // blank appearance's null `mouse_drop_pointer` (matching `new /mutable_appearance(icon)`),
+            // whereas `image('file.dmi')` keeps `/image`'s default `MOUSE_ACTIVE_POINTER` (1).
+            if values[0].is_some_and(|s| s.tag == PIXELS || (s.tag == 0x0c && s.data & DYNAMIC_RESOURCE != 0)) {
+                f.heap().set(image, self.alloc_name("mouse_drop_pointer"), Val::null());
+            }
         }
         // An explicit dir sets both bits, even when there was no appearance
         // source. A dir of 0 clears them (maybe_GetObjItile).

@@ -121,9 +121,10 @@ pub(crate) const IMAGE_VISUAL_VARS: &[&str] = &[
     "alpha", "appearance", "appearance_flags", "blend_mode", "color", "desc", "dir",
     "filters", "icon", "icon_state", "icon_w", "icon_z", "invisibility", "layer", "loc",
     "maptext", "maptext_height", "maptext_width", "maptext_x", "maptext_y",
-    "mouse_opacity", "name", "opacity", "overlays", "override", "pixel_w", "pixel_x", "pixel_y",
-    "pixel_z", "plane", "render_source", "render_target", "suffix", "text", "transform",
-    "underlays", "vis_contents", "vis_flags",
+    "mouse_drag_pointer", "mouse_drop_pointer", "mouse_drop_zone", "mouse_opacity",
+    "mouse_over_pointer", "name", "opacity", "overlays", "override", "pixel_w", "pixel_x",
+    "pixel_y", "pixel_z", "plane", "render_source", "render_target", "suffix", "text",
+    "transform", "underlays", "vis_contents", "vis_flags",
 ];
 
 /// A pending image var write: the image, the field and its value before.
