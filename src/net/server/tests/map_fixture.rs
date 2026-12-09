@@ -317,23 +317,25 @@ fn recorded_map_streams() {
     // The two teleports of mob 800 retain their eye word (zero), and 0x003b
     // client_config reports local=0/0 for guest loopback links as stock DD does.
     // Checkpoint digests include `ClientView`'s Debug representation, which now
-    // records per-side overscan `margin: [u16; 4]`.
+    // records per-side overscan `margin: [u16; 4]`, and the link state's record of the
+    // view its last `0x003e` announced (`bounds_sent`); the stream digests did not change
+    // when that record was added.
     use sha1::{Digest, Sha1};
     let expected = [
         (
             20,
             "0b119afc52b6d49da68503da3d483fee8ea56afa",
-            "e3ef73d913e5ee888881ebff46b02324ee8e1ea2",
+            "c22364a76dbeaeba65c1cfe026708cb1a6538954",
         ),
         (
             21,
             "f06f10622dab7bd9811310fcb5e271eb0feab6fc",
-            "6468032dec7f0063293d49e1cad8cdcdb6aa9d82",
+            "8cfe9629cb2271224c281a341e41df52ca1051db",
         ),
         (
             22,
             "09ae67b4e6acacf2714c3b88b87c5fe34aa3227f",
-            "9d584e38f9e168126ebec8dcbf2445bb712a38b0",
+            "32dd39821407e69f14de644255b0edb3eda8d725",
         ),
     ];
     let mut recorded = Vec::new();
