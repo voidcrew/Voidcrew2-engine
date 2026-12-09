@@ -883,7 +883,7 @@ impl<'a> Vm<'a> {
     fn api_test_ref(&self, v: Val) -> bool {
         match v.tag {
             0x29 => self.heap().exists(v.data),
-            0x28 => v.data == u32::MAX || self.lists().has_slot(v.data),
+            0x28 => v.data == u32::MAX || self.lists().is_live(v.data),
             _ => true,
         }
     }
@@ -2147,5 +2147,17 @@ mod tests {
             assert_eq!((stub_rva as i64 + 6 + disp as i64) as u32, slots + 8 * ord as u32);
             prev = name;
         }
+    }
+
+    #[test]
+    fn api_test_ref_rejects_killed_lists() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.lists().create(vec![Val::num(1.0)], false);
+            let list = Val { tag: 0x28, data: id };
+            assert!(vm.api_test_ref(list));
+            vm.lists().kill(id);
+            assert!(!vm.api_test_ref(list));
+            assert!(vm.api_test_ref(Val { tag: 0x28, data: u32::MAX }));
+        });
     }
 }

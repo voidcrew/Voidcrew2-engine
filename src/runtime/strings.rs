@@ -378,6 +378,8 @@ pub(crate) struct StringPool {
     /// Reads by id of a released row (a holder the scan missed).
     late_reads: std::sync::atomic::AtomicU64,
     reclaimed: [u64; 3], // strings, text bytes, pinned rows skipped
+    /// Monotonic count of dynamic string insertions (triggers periodic scans).
+    pub(crate) allocations: u64,
 }
 
 #[derive(Default)]
@@ -392,7 +394,7 @@ impl Default for StringPool {
             producers: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| HashMap::new()),
             origin: std::env::var_os("RUSTYOND_STRING_PRODUCERS").map(|_| Vec::new()), guard: None,
             pinned: Vec::new(), no_reuse: super::reclaim::mode() == super::reclaim::Mode::Guard,
-            late_reads: Default::default(), reclaimed: [0; 3] }
+            late_reads: Default::default(), reclaimed: [0; 3], allocations: 0 }
             .with_reclaim(super::reclaim::string_reclaim())
             .with_page_bytes(super::reclaim::string_page_bytes())
     }
@@ -547,6 +549,7 @@ impl StringPool {
             if index == origin.len() { origin.push(origin_now); } else { origin[index] = origin_now; }
         }
         self.storage.push(text, recipe, hash, reuse);
+        self.allocations += 1;
         // Text made outside a DM proc or by a native site, and a twin that
         // takes a DMB spelling's place in the index, is never released.
         let pin = reclaim && (origin_now == u32::MAX || origin_now & super::reclaim::NATIVE != 0 || existing.is_some());

@@ -731,6 +731,7 @@ impl<'a> Vm<'a> {
         if resumed && let Some(check) = self.world.region_profile.as_ref().and_then(|p| p.checker.as_ref()) {
             check.resume_or_error("resumed_continuation");
         }
+        self.world.dm_profile.enter(f, self.world.tick_started.get(), self.world.tick_lag.get());
         self.exec.open_tries.set(self.exec.open_tries.get() + f.tries.len());
         let profile_proc = self.exec.cur_proc.get();
         let native_start = (self.native_sample_proc == Some(profile_proc)).then(|| {
@@ -750,9 +751,7 @@ impl<'a> Vm<'a> {
         let trace = trace_path.map(|path| crate::profiler::trace_start(
             path, resumed, self.world.time.get(), self.capture_src(f, None),
         ));
-        let dm = &self.world.dm_profile;
-        let generation = dm.running.get().then(|| dm.generation.get());
-        let started = (self.debug.profile || generation.is_some()).then(std::time::Instant::now);
+        let started = self.debug.profile.then(std::time::Instant::now);
         if started.is_some() {
             PROF_CHILD_TIME.with(|s| s.borrow_mut().push(0.0));
         }
@@ -798,6 +797,12 @@ impl<'a> Vm<'a> {
                 other => other,
             };
             self.exec.open_tries.set(self.exec.open_tries.get() - f.tries.len());
+            self.world.dm_profile.leave(
+                f,
+                matches!(&other, Ok(Outcome::Yielded)),
+                self.world.tick_started.get(),
+                self.world.tick_lag.get(),
+            );
             if let Some(started) = started {
                 let us = started.elapsed().as_secs_f64() * 1_000_000.0;
                 let child_us = PROF_CHILD_TIME.with(|s| {
@@ -808,9 +813,6 @@ impl<'a> Vm<'a> {
                     }
                     child
                 });
-                if let Some(generation) = generation {
-                    dm.record(generation, profile_proc, resumed, us, child_us);
-                }
                 if self.debug.profile {
                     PROC_PROFILE.with(|profile| {
                         let mut profile = profile.borrow_mut();
@@ -2099,14 +2101,21 @@ impl<'a> Vm<'a> {
                             continue;
                         }
                         if argc >= 2 {
-                            flags = stack.get(stack.len().saturating_sub(argc as usize) + 1)
-                                .map_or(0, |value| value.as_f32() as i64 as u16);
+                            flags = stack
+                                .get(stack.len().saturating_sub(argc as usize) + 1)
+                                .copied()
+                                .map_or(0, super::json::json_flags);
                             stack.truncate(stack.len().saturating_sub(argc as usize - 1));
                         }
                     }
                     let v = stack.pop().unwrap_or(Val::null());
-                    let text = if v.tag == 0x06 { self.string_of(v.data) } else { String::new() };
-                    stack.push(self.decode_json(f, &text, flags)?);
+                    let text = if v.tag == 0x06 {
+                        Some(self.string_rc(v.data))
+                    } else {
+                        None
+                    };
+                    let out = self.decode_json(f, text.as_deref().map_or("", String::as_str), flags)?;
+                    stack.push(out);
                 }
                 // `_dm_database(src, op, ...)`: the /database built-in procs (database.rs).
                 0x12b => {
@@ -2396,6 +2405,7 @@ impl<'a> Vm<'a> {
                     let mut spawned = f.clone();
                     vm_count!(spawned_frames);
                     spawned.detached_spawn = true;
+                    spawned.profile_wall.set(None);
                     spawned.aug_rhs = Val::null();
                     // A spawned body starts its own loop budget, as a new frame does.
                     spawned.loop_slice = LoopSlice::new(
@@ -5709,14 +5719,14 @@ impl<'a> Vm<'a> {
                         stack.push(Val::null());
                         continue;
                     }
-                    let flags = if argc >= 2 { stack.pop().unwrap_or_else(Val::null) } else { Val::null() };
-                    let value = stack.pop().unwrap_or_else(Val::null);
-                    // JSON_PRETTY_PRINT is bit 1.
-                    let text = if (flags.as_f32() as i64) & 1 != 0 {
-                        self.json_encode_pretty(f, &value)
-                    } else {
-                        self.json_encode_val(f, &value)
-                    };
+                    let mut args = Vec::with_capacity(argc);
+                    for _ in 0..argc {
+                        args.push(stack.pop().unwrap_or_else(Val::null));
+                    }
+                    args.reverse();
+                    let value = args[0];
+                    let flags = args.get(1).map_or(0, |v| v.as_f32() as i64);
+                    let text = self.json_encode_with_flags(f, &value, flags)?;
                     let id = self.alloc_string(text);
                     stack.push(Val { tag: 0x06, data: id });
                 }

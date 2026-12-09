@@ -1,0 +1,74 @@
+/world
+	name = "Profiler suspension regression"
+	maxx = 1
+	maxy = 1
+	maxz = 1
+	tick_lag = 1
+	sleep_offline = FALSE
+
+/proc/mark(value)
+	text2file("[value]", "profile.txt")
+
+/proc/row_named(text, name)
+	var/list/rows = json_decode(text)
+	for(var/list/row in rows)
+		if(row["name"] == name)
+			return row
+	return list("calls" = -1)
+
+/proc/sleep_work()
+	sleep(2)
+	sleep(2)
+
+/proc/spawn_child()
+	return 1
+
+/proc/spawn_work()
+	spawn(1)
+		spawn_child()
+
+/proc/over_work(lag)
+	world.tick_lag = lag
+	var/goal = world.tick_usage + 20 / lag
+	var/iterations = 0
+	while(world.tick_usage < goal)
+		iterations++
+	return iterations
+
+/world/New()
+	..()
+	world.Profile(PROFILE_RESTART)
+	sleep_work()
+	var/list/row = row_named(world.Profile(PROFILE_STOP, "json"), "/proc/sleep_work")
+	mark("sleep calls=[row["calls"]] real=[row["real"] >= 0.30] separated=[row["total"] < row["real"] * 0.75] own=[row["self"] <= row["total"]] over=[row["over"] <= row["self"]]")
+	world.Profile(PROFILE_RESTART)
+	spawn_work()
+	sleep(3)
+	row = row_named(world.Profile(PROFILE_STOP, "json"), "/proc/spawn_work")
+	mark("spawn calls=[row["calls"]]")
+	mark("twoargs=[istext(world.Profile(PROFILE_STOP, "json"))] uppercase=[islist(world.Profile(PROFILE_STOP, "JSON"))]")
+	world.Profile(PROFILE_RESTART, "sendmaps", null)
+	sleep(2)
+	var/list/maps = json_decode(world.Profile(PROFILE_STOP, "sendmaps", "json"))
+	var/found = FALSE
+	var/list/names = list()
+	for(var/list/map in maps)
+		names += map["name"]
+		if(map["name"] == "SendMaps")
+			found = map["calls"] > 0 && isnum(map["value"]) && map["unit"] == "s"
+	mark("sendmaps root=[found]")
+	mark("sendmaps names=[jointext(names, "|")]")
+	maps = world.Profile(PROFILE_CLEAR | PROFILE_STOP, "sendmaps", null)
+	var/nulls = 0
+	for(var/i = 4; i <= length(maps); i++)
+		nulls += isnull(maps[i])
+	mark("sendmaps clear=[length(maps)] nulls=[nulls == length(maps) - 3]")
+	world.Profile(PROFILE_RESTART)
+	over_work(0.1)
+	row = row_named(world.Profile(PROFILE_STOP, "json"), "/proc/over_work")
+	mark("over short=[row["over"] > 0] whole=[abs(row["over"] - row["self"]) < 0.000001]")
+	world.Profile(PROFILE_RESTART)
+	over_work(10)
+	row = row_named(world.Profile(PROFILE_STOP, "json"), "/proc/over_work")
+	mark("over long=[row["over"] == 0]")
+	text2file("ok", "done.txt")

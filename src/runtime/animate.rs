@@ -146,14 +146,14 @@ impl AnimRegistry {
 
     /// The steps still held by the animation registry. They are native snapshots,
     /// so they keep their values alive until the net loop takes them.
-    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) {
-        if let Ok(registry) = self.inner.try_borrow() {
-            for anim in registry.objects.values() {
-                for step in &anim.steps {
-                    for_each_step_value(step, &mut visit);
-                }
+    pub(crate) fn for_each_value(&self, mut visit: impl FnMut(Val)) -> bool {
+        let Ok(registry) = self.inner.try_borrow() else { return false };
+        for anim in registry.objects.values() {
+            for step in &anim.steps {
+                for_each_step_value(step, &mut visit);
             }
         }
+        true
     }
 
     // Only the implicit continuation operand holds the target. A filter

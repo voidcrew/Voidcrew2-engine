@@ -315,6 +315,9 @@ impl<'a> Vm<'a> {
     /// is neither text nor a proc reference. This is an ordinary runtime that
     /// unwinds to a surrounding try on both the positional and arglist paths.
     pub(super) fn missing_call_selector(&self, f: &Frame, target: Val) -> String {
+        if target.tag == 0x06 {
+            return "library call must use a constant library name or call_ext()".to_owned();
+        }
         let prototype = match target {
             LIST_TYPE => Some("/list".to_owned()),
             Val { tag: 0x59, data } => self.class_paths.get(data as usize)
@@ -849,6 +852,8 @@ impl<'a> Vm<'a> {
         let CallBuffers { args, locals, mut stack } = buffers;
         vm_count!(proc_frames);
         let mut f = Frame {
+            profile_wall: Cell::new(None),
+            profile_fresh: Cell::new(true),
             detached_spawn: false,
             proc_index: idx,
             proc_ref: std::cell::RefCell::new(None),

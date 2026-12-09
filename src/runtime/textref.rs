@@ -272,7 +272,7 @@ impl Vm<'_> {
         let kind = self.ref_type_id(v);
         let lent = &self.world.lent_ids;
         let table = &lent.slots[kind as usize];
-        let slot = if matches!(v.tag, 0x28 | 0x29 | super::icons::PIXELS) && v != WORLD_CONTENTS {
+        let slot = if matches!(v.tag, 0x0c | 0x28 | 0x29 | super::icons::PIXELS) && v != WORLD_CONTENTS {
             if !self.text_handle_live(kind, id) { return "[0x0]".into(); }
             if matches!(v.tag, 0x28 | 0x29) { self.world.ref_counts.borrow_mut().observe_text_target(v); }
             if let Some(rows) = lent.short(kind) {
@@ -304,6 +304,7 @@ impl Vm<'_> {
     // deliberately null. Icons occupy reserved holes in the datum arena.
     fn text_handle_live(&self, kind: u8, id: u32) -> bool {
         match kind {
+            0x0c => self.icon_store.resource(id).is_some(),
             0x0f | 0x55 => self.lists().is_live(id) && self.lists().is_alist(id) == (kind == 0x55),
             0x21 if self.world.lent_ids.by_slot.borrow().contains_key(&id) => true,
             _ => self.heap().exists(id) && self.ref_type_id(Val::object(id)) == kind,
@@ -500,5 +501,20 @@ mod tests {
         assert_eq!(parse_text_ref("[0x80000000]"), Some((0x7f, 0xff_ffff, "")));
         assert_eq!(parse_text_ref("[0x2101000000]"), Some((0x7f, 0xff_ffff, "")));
         assert_eq!(parse_text_ref("[0x00000000000000000021000001]"), Some((0x21, 1, "")));
+    }
+
+    #[test]
+    fn dynamic_resource_text_refs_round_trip_without_corrupting_type_byte() {
+        crate::runtime::with_test_vm(|vm| {
+            let dyn_file = vm.icon_store.cache_file_resource("probe.txt".into(), b"hi".to_vec());
+            assert_eq!(dyn_file.tag, 0x0c);
+            assert!(dyn_file.data > super::MAX_TEXT_SLOT);
+            let formatted = vm.ref_text(dyn_file);
+            let (kind, slot, rest) = parse_text_ref(&formatted).expect("valid 0x0c hex ref");
+            assert_eq!(kind, 0x0c);
+            assert!(slot <= super::MAX_TEXT_SLOT);
+            assert_eq!(rest, "");
+            assert_eq!(vm.ref_target(kind, slot), dyn_file);
+        });
     }
 }

@@ -148,6 +148,8 @@ impl<'a> Vm<'a> {
     pub(crate) fn standalone_frame(&self, src: Val, _depth: usize) -> Frame {
         vm_count!(standalone_frames);
         Frame {
+            profile_wall: std::cell::Cell::new(None),
+            profile_fresh: std::cell::Cell::new(true),
             detached_spawn: false,
             proc_index: usize::MAX,
             proc_ref: std::cell::RefCell::new(None),
