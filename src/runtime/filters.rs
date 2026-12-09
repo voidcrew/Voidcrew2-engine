@@ -154,6 +154,22 @@ impl FilterState {
         self.non_filter_lists.borrow_mut().remove(&id);
     }
 
+    pub(crate) fn forget_lists(&self, ids: &[u32]) {
+        let mut fl = self.filter_lists.borrow_mut();
+        if !fl.is_empty() {
+            for &id in ids {
+                fl.remove(&id);
+            }
+        }
+        drop(fl);
+        let mut nfl = self.non_filter_lists.borrow_mut();
+        if !nfl.is_empty() {
+            for &id in ids {
+                nfl.remove(&id);
+            }
+        }
+    }
+
     /// Detached status must survive while a filter value is live.
     pub(crate) fn forget_object(&self, id: u32) {
         self.owners.borrow_mut().remove(&id);

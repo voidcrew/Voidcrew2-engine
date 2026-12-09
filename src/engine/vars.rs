@@ -78,6 +78,15 @@ pub(crate) struct Bindings {
     data: PhaseCell<Vec<Column>>,
 }
 
+#[derive(Default)]
+pub(crate) struct DroppedPages(Vec<Page>);
+
+impl DroppedPages {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
 impl Bindings {
     pub(crate) fn column_bytes(&self) -> usize {
         use crate::engine::memory::{map_bytes, vec_bytes};
@@ -262,7 +271,17 @@ impl Bindings {
         &self,
         rect: Rect,
         class_of: impl Fn(u32) -> u32,
+        release: impl FnMut(u32, Val),
+    ) {
+        self.clear_tile_rect_into(rect, class_of, release, None);
+    }
+
+    pub(crate) fn clear_tile_rect_into(
+        &self,
+        rect: Rect,
+        class_of: impl Fn(u32) -> u32,
         mut release: impl FnMut(u32, Val),
+        mut dropped: Option<&mut DroppedPages>,
     ) {
         if !self.active() {
             return;
@@ -294,6 +313,11 @@ impl Bindings {
                     if (x0, y0, x1, y1) == (0, 0, 16, 16) {
                         let Some(page) = column.pages.remove(&base) else { continue };
                         if is_scalar && !tracked_default {
+                            if page.payload.is_some()
+                                && let Some(out) = dropped.as_deref_mut()
+                            {
+                                out.0.push(page);
+                            }
                             continue;
                         }
                         if tracked_default {
@@ -330,6 +354,11 @@ impl Bindings {
                                     }
                                 }
                             }
+                        }
+                        if page.payload.is_some()
+                            && let Some(out) = dropped.as_deref_mut()
+                        {
+                            out.0.push(page);
                         }
                     } else {
                         let Some(page) = column.pages.get_mut(&base) else { continue };
@@ -374,7 +403,12 @@ impl Bindings {
                             page.changed[w] &= !sub[w];
                         }
                         if page.present == [0; 4] {
-                            column.pages.remove(&base);
+                            if let Some(removed) = column.pages.remove(&base)
+                                && removed.payload.is_some()
+                                && let Some(out) = dropped.as_deref_mut()
+                            {
+                                out.0.push(removed);
+                            }
                         } else if page.changed == [0; 4] {
                             page.payload = None;
                         }

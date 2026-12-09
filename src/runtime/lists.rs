@@ -665,7 +665,7 @@ impl Lists<'_> {
         cursor: &mut ListCursor,
         mut visit: impl FnMut(Val),
     ) -> bool {
-        const PAGE: usize = 64;
+        const PAGE: usize = 256;
         let more = self.with_positions(id, |items| {
             let end = (cursor.position + PAGE).min(items.len());
             for &v in &items[cursor.position.min(end)..end] {
@@ -795,6 +795,75 @@ impl Lists<'_> {
     pub(super) fn collect(&self, id: u32) {
         self.kill(id);
         self.alists.borrow_mut().remove(&id);
+    }
+
+    /// Batch-collect unreachable ordinary lists under single store borrows,
+    /// returning spilled backing storage so callers can drop it off-thread.
+    pub(super) fn collect_ordinary_batch(
+        &self,
+        ids: &[u32],
+        dropped_items: &mut Vec<Positions>,
+        dropped_assoc: &mut Vec<Assoc>,
+    ) -> usize {
+        if ids.is_empty() {
+            return 0;
+        }
+        for &id in ids {
+            probe::list(id);
+        }
+        self.filters.forget_lists(ids);
+        let mut dead = self.dead.borrow_mut();
+        let mut assoc_only = self.assoc_only.borrow_mut();
+        let mut args_lists = self.args_lists.borrow_mut();
+        let mut verb_lists = self.verb_lists.borrow_mut();
+        let mut alists = self.alists.borrow_mut();
+        let mut items_store = self.items.borrow_mut();
+        let mut assoc_store = self.assoc.borrow_mut();
+        let mut table = self.counts.borrow_mut();
+        let cleanup = table.cleanup.clone();
+        let mut collected = 0usize;
+        let mut live_ids = smallvec::SmallVec::<[u32; 64]>::new();
+        for &id in ids {
+            if dead.contains(id) {
+                continue;
+            }
+            live_ids.push(id);
+            collected += 1;
+            table.mark_list_dirty(id);
+            assoc_only.remove(id);
+            args_lists.remove(id);
+            verb_lists.remove(id);
+            let alist = alists.remove(&id);
+            if let Some(items) = items_store.take(id as usize) {
+                for &v in &items {
+                    table.remove(v);
+                }
+                if items.spilled() {
+                    dropped_items.push(items);
+                }
+            }
+            if let Some(assoc) = assoc_store.take(id as usize) {
+                for (key, value) in assoc.iter() {
+                    if alist {
+                        table.remove(key);
+                    }
+                    table.remove(value);
+                }
+                if !assoc.is_empty() {
+                    dropped_assoc.push(assoc);
+                }
+            }
+            table.forget_text_target(Val { tag: 0x28, data: id });
+            table.forget_dead_list(id);
+            self.text_refs
+                .release_reference(if alist { 0x55 } else { 0x0f }, id);
+            dead.insert(id);
+        }
+        drop(table);
+        if let Some(journal) = cleanup {
+            journal.list_writes(&live_ids);
+        }
+        collected
     }
 
     /// A native vis view ceases to exist with its owner even if DM holds a
@@ -999,10 +1068,11 @@ impl Lists<'_> {
         let alist = self.is_alist(id);
         let mut rows = self.assoc.borrow_mut();
         let Some(assoc) = rows.get_mut(id as usize).filter(|a| !a.is_empty()) else { return };
+        let mut counts = self.counts.borrow_mut();
         for &key in removed {
             if let Some(value) = assoc.remove(self.key(key)) {
-                if alist { counted::track_remove(self.counts, key); }
-                counted::track_remove(self.counts, value);
+                if alist { counts.remove(key); }
+                counts.remove(value);
             }
         }
     }
@@ -1133,7 +1203,7 @@ impl Lists<'_> {
             }
         }
         let mut removed = Vec::new();
-        {
+        let emptied = {
             let mut lists = self.items.borrow_mut();
             let Some(items) = lists.get_mut(id as usize) else { return };
             let mut keep = vec![true; items.len()];
@@ -1152,11 +1222,31 @@ impl Lists<'_> {
                 index += 1;
                 retain
             });
+            items.is_empty()
+        };
+        if !removed.is_empty() {
+            let mut counts = self.counts.borrow_mut();
+            for &value in &removed {
+                counts.remove(value);
+            }
         }
-        for &value in &removed {
-            counted::track_remove(self.counts, value);
+        if emptied && !self.is_alist(id) {
+            let old_assoc = self
+                .assoc
+                .borrow_mut()
+                .get_mut(id as usize)
+                .map(std::mem::take);
+            if let Some(assoc) = old_assoc
+                && !assoc.is_empty()
+            {
+                let mut counts = self.counts.borrow_mut();
+                for (_, value) in assoc.iter() {
+                    counts.remove(value);
+                }
+            }
+        } else {
+            self.forget(id, &removed);
         }
-        self.forget(id, &removed);
     }
 
     /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
@@ -1599,6 +1689,39 @@ mod tests {
             assert_eq!(lists.len(ordinary), 1);
             assert_eq!(lists.positional_items(ordinary), vec![Val::null()]);
             assert_eq!(lists.len(strict), 0);
+            assert_eq!(super::super::refcount::underflows(), before_underflows);
+        });
+    }
+
+    #[test]
+    fn batch_ordinary_list_collection_balances_counts_and_defers_storage() {
+        crate::runtime::with_test_vm(|vm| {
+            let before_underflows = super::super::refcount::underflows();
+            let lists = vm.lists();
+            let a = Val::object(vm.heap().alloc(0, &[]));
+            let b = Val::object(vm.heap().alloc(0, &[]));
+            let spilled = lists.create(vec![a, b, Val::num(1.0), Val::num(2.0)], false);
+            let assoc = lists.create(Vec::new(), false);
+            lists.set(assoc, a, b);
+            let strict = lists.create(Vec::new(), true);
+            lists.set(strict, a, b);
+            assert_eq!(vm.world.ref_counts.borrow().object(a.data), 3);
+            assert_eq!(vm.world.ref_counts.borrow().object(b.data), 3);
+
+            let mut dropped_items = Vec::new();
+            let mut dropped_assoc = Vec::new();
+            let collected = lists.collect_ordinary_batch(
+                &[spilled, assoc, strict, assoc],
+                &mut dropped_items,
+                &mut dropped_assoc,
+            );
+            assert_eq!(collected, 3);
+            assert!(lists.is_dead(spilled) && lists.is_dead(assoc) && lists.is_dead(strict));
+            assert!(!lists.is_alist(strict));
+            assert_eq!(dropped_items.len(), 1);
+            assert_eq!(dropped_assoc.len(), 2);
+            assert_eq!(vm.world.ref_counts.borrow().object(a.data), 0);
+            assert_eq!(vm.world.ref_counts.borrow().object(b.data), 0);
             assert_eq!(super::super::refcount::underflows(), before_underflows);
         });
     }

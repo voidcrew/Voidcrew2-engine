@@ -593,7 +593,11 @@ fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), Stri
             continue;
         }
         if is_ctor {
-            if target == "/mutable_appearance/emissive_blocker" {
+            if target == "/mutable_appearance"
+                || target.starts_with("/mutable_appearance/")
+                || target == "/image"
+                || target == "/matrix"
+            {
                 continue;
             }
             if target == "/datum/armor" {

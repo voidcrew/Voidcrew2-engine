@@ -806,7 +806,7 @@ impl Operation {
                     if !self.watched && sub == self.rect {
                         self.before = tiles.level_bytes(sub.z);
                     }
-                    self.before += tiles.replace_band(sub, self.proto, None);
+                    self.before += tiles.replace_band_defer(sub, self.proto, None, &vm.engine.jobs);
                     if vm.heap().tagged_class(self.proto.class) {
                         for id in sub.ids() {
                             vm.heap().add_tile_tag(id);
@@ -840,10 +840,11 @@ impl Operation {
             if self.install.is_none() && self.skipped.is_empty() && self.modified.is_empty() {
                 vm.world.light_release_plane(self.rect);
                 if self.births.0.len() > 1 {
-                    tiles.compact_released_plane(
+                    tiles.compact_released_plane_defer(
                         self.rect,
                         self.proto,
                         self.births.serial(0).unwrap(),
+                        &vm.engine.jobs,
                     );
                 }
             }
@@ -942,7 +943,7 @@ impl Operation {
             count = 0;
             for sub in surviving {
                 sub.scrub(vm, tiles, true);
-                tiles.replace_band(sub, self.proto, None);
+                tiles.replace_band_defer(sub, self.proto, None, &vm.engine.jobs);
                 if vm.heap().tagged_class(self.proto.class) {
                     for id in sub.ids() {
                         vm.heap().add_tile_tag(id);
@@ -1012,10 +1013,11 @@ impl Install {
             class: vm.world.default_turf,
             area: self.areas[0],
         };
-        tiles.replace_band(
+        tiles.replace_band_defer(
             sub,
             proto,
             Some((&cells, &self.data.classes, &self.areas, &self.data.looks)),
+            &vm.engine.jobs,
         );
         for (i, (&c, id)) in cells.iter().zip(sub.ids()).enumerate() {
             let i = i + start;

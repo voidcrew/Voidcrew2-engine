@@ -699,11 +699,11 @@ fn scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe() {
         assert_eq!(field(vm, res, "skipped"), Val::num(2.));
         assert_eq!(field(vm, res, "done"), Val::num(1.));
 
-        // t_self and t_ext are completely cleared.
-        assert_eq!(vm.heap().get(t_self, listen), Some(Val::null()));
-        assert_eq!(vm.heap().get(t_self, sigproc), Some(Val::null()));
-        assert_eq!(vm.heap().get(t_ext, listen), Some(Val::null()));
-        assert_eq!(vm.heap().get(t_ext, sigproc), Some(Val::null()));
+        // t_self and t_ext are completely cleared (unbound fields removed).
+        assert_eq!(vm.heap().get(t_self, listen).unwrap_or_else(Val::null), Val::null());
+        assert_eq!(vm.heap().get(t_self, sigproc).unwrap_or_else(Val::null), Val::null());
+        assert_eq!(vm.heap().get(t_ext, listen).unwrap_or_else(Val::null), Val::null());
+        assert_eq!(vm.heap().get(t_ext, sigproc).unwrap_or_else(Val::null), Val::null());
 
         // ext_listener._signal_procs dropped t_ext and preserved t_outside.
         assert_eq!(vm.lists().get(ext_sp, Val::object(t_ext)), None);
@@ -866,5 +866,112 @@ fn movable_unload_certification_and_bulk_delete_enforce_contract_and_fallbacks()
             assert!(vm.heap().exists(survived), "expected object {survived} to survive fallback");
         }
         let _ = ext_holder;
+    });
+}
+
+#[test]
+fn overlay_watchers_are_per_z_and_signal_scrub_updates_index_in_place() {
+    with_test_vm(|vm| {
+        vm.engine.jobs = crate::engine::jobs::JobSystem::new(1);
+        let area = vm.heap().alloc(vm.world.default_area, &[]);
+        let proto = Proto {
+            class: vm.world.default_turf,
+            area,
+        };
+        let watcher_name = vm.alloc_name("rd_overlay_watchers");
+        let watcher_list = vm.lists().create(vec![Val::object(tile_id(1, 1, 1))], false);
+        let world = Rc::get_mut(&mut vm.world).unwrap();
+        let tiles = Rc::new(TileMap::new(
+            vm.type_field,
+            vm.density_id,
+            vm.opacity_id,
+            vec![],
+            world.ref_counts.clone(),
+            world.next_object_creation.clone(),
+        ));
+        tiles.resize_xy(16, 16);
+        tiles.grow_z(2, proto);
+        world.tiles = Some(tiles.clone());
+        world.bindings = tiles.bindings.clone();
+        let grid = world.grid.get_mut();
+        grid.dimensions = (16, 16, 2);
+        grid.positions.tiles = Some(tiles.clone());
+        grid.turfs.clear();
+        world.contents.get_mut().tiles = Some(tiles.clone());
+        let slot = world.globals.get_mut().len();
+        world.globals.get_mut().push(Val { tag: 0x28, data: watcher_list });
+        if let Err(pos) = world.global_vars.entries.binary_search_by_key(&watcher_name, |e| e.0) {
+            world.global_vars.entries.insert(pos, (watcher_name, slot, 0));
+        }
+        let _binding = vm.exec.bind_world(&vm.world);
+        vm.rebuild_ref_counts();
+        crate::engine::lighting::test_light_call(
+            vm,
+            "rd_light_stack",
+            &[2., 1., 1., 0.].map(Val::num),
+        )
+        .unwrap();
+
+        let holder_class = vm
+            .class_paths
+            .iter()
+            .position(|p| p == "/datum/lighting_object")
+            .expect("lighting_object class in test vm") as u32;
+        let holder_field = vm.alloc_name("lighting_object");
+        let affected_field = vm.alloc_name("affected_turf");
+        let make_holder = |tile: u32| {
+            let h = vm.heap().alloc(holder_class, &[]);
+            vm.heap().set(h, affected_field, Val::object(tile));
+            vm.heap().set(tile, holder_field, Val::object(h));
+            h
+        };
+        let t_z1 = tile_id(2, 2, 1);
+        let t_z2 = tile_id(2, 2, 2);
+        let _h1 = make_holder(t_z1);
+        let _h2 = make_holder(t_z2);
+
+        // Sync cleanup index, then verify native_mode=2 blocks z=1 (HOLDER=1)
+        // while allowing z=2 (0 rows).
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let z1_ob = call(
+            vm,
+            "rd_region_obligations",
+            &[1., 1., 1., 16., 16., 0., 2.].map(Val::num),
+        )
+        .unwrap();
+        let z2_ob = call(
+            vm,
+            "rd_region_obligations",
+            &[2., 1., 1., 16., 16., 0., 2.].map(Val::num),
+        )
+        .unwrap();
+        assert_eq!(vm.lists().items(field(vm, z1_ob, "rows").data).len(), 1);
+        assert!(vm.lists().items(field(vm, z2_ob, "rows").data).is_empty());
+
+        // Self-signal on a clean turf on z=2: scrub removes it from level.fields
+        // and updates cleanup::Index in place.
+        let t_sig = tile_id(3, 2, 2);
+        let listen = vm.alloc_name("_listen_lookup");
+        let sig_list = vm.lists().create(vec![], false);
+        vm.lists().set(sig_list, Val { tag: 6, data: vm.alloc_name("atom_entered") }, Val::object(t_sig));
+        vm.heap().set(t_sig, listen, Val { tag: 0x28, data: sig_list });
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let scrub = call(
+            vm,
+            "rd_region_scrub_safe_signals",
+            &[2., 1., 1., 16., 16., 5000.].map(Val::num),
+        )
+        .unwrap();
+        assert_eq!(field(vm, scrub, "scrubbed"), Val::num(1.));
+        assert_eq!(vm.heap().get(t_sig, listen).unwrap_or_else(Val::null), Val::null());
+        // Cleanup index is already synced (in-place removal left 0 pending work).
+        assert_eq!(call(vm, "rd_cleanup_sync", &[]).unwrap(), Val::num(1.));
+        let z2_after = call(
+            vm,
+            "rd_region_obligations",
+            &[2., 1., 1., 16., 16., 0., 2.].map(Val::num),
+        )
+        .unwrap();
+        assert!(vm.lists().items(field(vm, z2_after, "rows").data).is_empty());
     });
 }

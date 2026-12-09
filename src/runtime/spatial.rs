@@ -177,7 +177,7 @@ impl Vm<'_> {
         {
             self.world.grid.borrow_mut().dimensions.2 = n as i32;
             if let Some(tiles) = &self.world.tiles {
-                tiles.truncate_z(0);
+                tiles.truncate_z_defer(0, &self.engine.jobs);
             }
             return Ok(());
         }
@@ -215,7 +215,7 @@ impl Vm<'_> {
                     }
                 }
                 self.delete_shrunk_turfs(f, &shrunk);
-                tiles.truncate_z(new_z as u16);
+                tiles.truncate_z_defer(new_z as u16, &self.engine.jobs);
                 f.world.note_mutation(MapMutation::WorldResized);
                 return Ok(());
             }

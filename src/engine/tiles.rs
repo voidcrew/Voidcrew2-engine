@@ -382,8 +382,14 @@ impl Level {
     }
     /// Replace every cell in `rect` with `proto` without per-tile `change_area`
     /// churn. Aligned 16x16 chunks update `area_counts` in bulk and drop dense
-    /// storage immediately.
-    fn reset_rect(&mut self, rect: Rect, proto: Proto, flags: u8) {
+    /// storage immediately (or push it into `dropped_chunks` for off-thread drop).
+    fn reset_rect(
+        &mut self,
+        rect: Rect,
+        proto: Proto,
+        flags: u8,
+        mut dropped_chunks: Option<&mut Vec<Chunk>>,
+    ) {
         let needs_overflow = |palette: &Palette, value| {
             !palette.overflow.is_empty()
                 || (palette.ids.len() >= usize::from(u16::MAX) && !palette.indices.contains_key(&value))
@@ -438,8 +444,15 @@ impl Level {
                                 }
                             }
                         }
-                        *self.chunks.slot_mut(key) =
-                            (target != self.uniform).then_some(Chunk::Uniform(target));
+                        let prev = std::mem::replace(
+                            self.chunks.slot_mut(key),
+                            (target != self.uniform).then_some(Chunk::Uniform(target)),
+                        );
+                        if let Some(old @ Chunk::Dense(_)) = prev
+                            && let Some(out) = dropped_chunks.as_deref_mut()
+                        {
+                            out.push(old);
+                        }
                     } else if target != self.uniform {
                         if self.uniform.area != proto_area {
                             removed_by_idx[usize::from(self.uniform.area)] += 256;
@@ -679,6 +692,18 @@ impl TileMap {
     pub(crate) fn truncate_z(&self, depth: u16) {
         self.band_watch.resize();
         self.levels.borrow_mut().truncate(depth as usize);
+    }
+
+    pub(crate) fn truncate_z_defer(&self, depth: u16, jobs: &crate::engine::jobs::JobSystem) {
+        self.band_watch.resize();
+        let dropped: Vec<Level> = {
+            let mut levels = self.levels.borrow_mut();
+            let keep = (depth as usize).min(levels.len());
+            levels.drain(keep..).collect()
+        };
+        if !dropped.is_empty() {
+            jobs.defer_drop(dropped);
+        }
     }
 
     pub(crate) fn resize_xy(&self, w: u16, h: u16) {
@@ -1020,6 +1045,67 @@ impl TileMap {
         }
     }
 
+    /// Sparse unbound overrides only (skipping bound columns).
+    pub(crate) fn unbound_fields_of(&self, id: u32, out: &mut Vec<(u32, Val)>) {
+        out.clear();
+        let levels = self.levels.borrow();
+        if let Some(level) = self.level(id).and_then(|zi| levels.get(zi))
+            && let Some(row) = level.fields.get(&id)
+        {
+            out.extend(row.entries());
+        }
+    }
+
+    /// Batch-remove scrubbed unbound signal fields under single `levels` and
+    /// `counts` borrows without queueing every removed tile into the cleanup journal.
+    pub(crate) fn scrub_unbound_fields(&self, z: u16, clears: &[(u32, Option<u32>, Option<u32>)]) {
+        if clears.is_empty() {
+            return;
+        }
+        let Some(zi) = z.checked_sub(1).map(usize::from) else { return };
+        let mut levels = self.levels.borrow_mut();
+        let Some(level) = levels.get_mut(zi) else { return };
+        let mut counts = self.counts.borrow_mut();
+        let has_listeners = !level.listeners.is_empty();
+        let watch_active = self.band_watch.active();
+        for &(id, f1, f2) in clears {
+            let mut removed_any = false;
+            if let Some(fields) = level.fields.get_mut(&id) {
+                for f in [f1, f2].into_iter().flatten() {
+                    if let Some(old) = fields.remove_detached(f) {
+                        removed_any = true;
+                        if has_listeners && self.listener_fields.contains(&f) {
+                            level.listeners.remove(&(id, f));
+                        }
+                        if counted::tracked(old) {
+                            counts.mark_object_dirty(id);
+                            counts.remove(old);
+                        }
+                        if watch_active {
+                            self.band_watch.write_field(id, Some(f), None);
+                        }
+                    }
+                }
+            }
+            if !removed_any {
+                continue;
+            }
+            level.value_pages.invalidate(usize::from(slot(id).0));
+            if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
+                level.fields.remove(&id);
+                let mut cell = level.cell(id);
+                if cell.flags & F_OWN != 0 {
+                    cell.flags &= !F_OWN;
+                    let class = level.class(id);
+                    if self.bindings.class_has(class) {
+                        self.bindings.entries(id, class, |_, _| cell.flags |= F_OWN);
+                    }
+                    level.write(id, cell);
+                }
+            }
+        }
+    }
+
     /// Fields which must release an edge before new /turf releases its area.
     /// Immutable image fields are rooted once by the image and have no tile edge.
     fn replacement_prefix(&self, id: u32, loc: u32) -> Option<Vec<u32>> {
@@ -1238,209 +1324,326 @@ impl TileMap {
         proto: Proto,
         block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>,
     ) -> usize {
-        self.replace_impl(rect,proto,block,true)
+        self.replace_impl(rect, proto, block, true, None)
     }
 
     pub(crate) fn replace_band(&self, rect: Rect, proto: Proto,
         block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>) -> usize {
-        self.replace_impl(rect,proto,block,false)
+        self.replace_impl(rect, proto, block, false, None)
     }
 
-    fn replace_impl(&self, rect: Rect, proto: Proto,
-        block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>, measure: bool) -> usize {
+    pub(crate) fn replace_band_defer(
+        &self,
+        rect: Rect,
+        proto: Proto,
+        block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>,
+        jobs: &crate::engine::jobs::JobSystem,
+    ) -> usize {
+        self.replace_impl(rect, proto, block, false, Some(jobs))
+    }
+
+    fn replace_impl(
+        &self,
+        rect: Rect,
+        proto: Proto,
+        block: Option<(&[Cell], &[u32], &[u32], &[LookKey])>,
+        measure: bool,
+        jobs: Option<&crate::engine::jobs::JobSystem>,
+    ) -> usize {
         if self.band_watch.active() { for id in rect.ids() { self.band_watch.write(id); } }
         let (w, h, _) = self.dims();
         let whole = (rect.x, rect.y, rect.w, rect.h) == (1, 1, w, h);
-        let mut levels = self.levels.borrow_mut();
-        let level = &mut levels[usize::from(rect.z - 1)];
-        // Only release reports freed space. An install should not scan all of the
-        // old level's buffers to compute a value its caller will discard.
-        let before = (measure && block.is_none()).then(|| level.payload_bytes());
-        self.counts.borrow_mut().clear_tile_vars_memos(rect);
-        if level
-            .classes
-            .ids
-            .iter()
-            .chain(level.classes.overflow.values())
-            .any(|&c| self.bindings.class_has(c))
-        {
-            self.bindings.clear_tile_rect(
-                rect,
-                |id| level.class(id),
-                |id, v| self.replace_reference(id, Some(v), None),
-            );
-        }
-        let n = usize::from(rect.w) * usize::from(rect.h);
-        let mut dense_bytes = 0;
-        if !level.fields.is_empty() {
-            let mut unlink_fields = |id, fields: &Fields| {
-                dense_bytes += fields.dense_bytes();
-                for (_,v) in fields.entries() { self.replace_reference(id,Some(v),None); }
-            };
-            if level.fields.capacity() > n {
-                for id in rect.ids() {
-                    if let Some(fields) = level.fields.remove(&id) { unlink_fields(id,&fields); }
+        let mut dropped_pages = crate::engine::vars::DroppedPages::default();
+        let mut dropped_fields: Vec<Fields> = Vec::new();
+        let mut dropped_chunks: Vec<Chunk> = Vec::new();
+        let mut deferred_level: Option<Level> = None;
+        let freed = {
+            let mut levels = self.levels.borrow_mut();
+            let level = &mut levels[usize::from(rect.z - 1)];
+            // Only release reports freed space. An install should not scan all of the
+            // old level's buffers to compute a value its caller will discard.
+            let before = (measure && block.is_none()).then(|| level.payload_bytes());
+            let mut dense_bytes = 0;
+            {
+                let mut counts = self.counts.borrow_mut();
+                counts.clear_tile_vars_memos(rect);
+                if level
+                    .classes
+                    .ids
+                    .iter()
+                    .chain(level.classes.overflow.values())
+                    .any(|&c| self.bindings.class_has(c))
+                {
+                    self.bindings.clear_tile_rect_into(
+                        rect,
+                        |id| level.class(id),
+                        |id, v| {
+                            if counted::tracked(v) {
+                                counts.mark_object_dirty(id);
+                                counts.remove(v);
+                            }
+                        },
+                        jobs.is_some().then_some(&mut dropped_pages),
+                    );
                 }
-            } else {
-                level.fields.retain(|&id,fields| {
-                    if !rect.contains(id) { return true; }
-                    unlink_fields(id,fields);
-                    false
+                let n = usize::from(rect.w) * usize::from(rect.h);
+                if whole {
+                    let old_level = std::mem::replace(
+                        level,
+                        Level::new(proto, u32::from(w) * u32::from(h), self.flags(proto.class)),
+                    );
+                    for (&id, fields) in &old_level.fields {
+                        dense_bytes += fields.dense_bytes();
+                        for (_, v) in fields.entries() {
+                            if counted::tracked(v) {
+                                counts.mark_object_dirty(id);
+                                counts.remove(v);
+                            }
+                        }
+                    }
+                    if jobs.is_some() {
+                        deferred_level = Some(old_level);
+                    }
+                } else {
+                    if !level.fields.is_empty() {
+                        let mut unlink_fields = |id, fields: &Fields| {
+                            dense_bytes += fields.dense_bytes();
+                            for (_, v) in fields.entries() {
+                                if counted::tracked(v) {
+                                    counts.mark_object_dirty(id);
+                                    counts.remove(v);
+                                }
+                            }
+                        };
+                        if level.fields.capacity() > n {
+                            for id in rect.ids() {
+                                if let Some(fields) = level.fields.remove(&id) {
+                                    unlink_fields(id, &fields);
+                                    if jobs.is_some() && fields.dense_bytes() > 0 {
+                                        dropped_fields.push(fields);
+                                    }
+                                }
+                            }
+                        } else if jobs.is_some() {
+                            let keys: Vec<u32> = level
+                                .fields
+                                .keys()
+                                .copied()
+                                .filter(|&id| rect.contains(id))
+                                .collect();
+                            for id in keys {
+                                if let Some(fields) = level.fields.remove(&id) {
+                                    unlink_fields(id, &fields);
+                                    if fields.dense_bytes() > 0 {
+                                        dropped_fields.push(fields);
+                                    }
+                                }
+                            }
+                        } else {
+                            level.fields.retain(|&id, fields| {
+                                if !rect.contains(id) { return true; }
+                                unlink_fields(id, fields);
+                                false
+                            });
+                        }
+                    }
+                }
+            }
+            if !whole {
+                let n = usize::from(rect.w) * usize::from(rect.h);
+                fn clear_keys<V>(map: &mut HashMap<u32,V>, rect: Rect, n: usize) {
+                    if map.is_empty() {
+                        return;
+                    }
+                    if map.capacity() > n {
+                        for id in rect.ids() { map.remove(&id); }
+                    } else { map.retain(|&id,_| !rect.contains(id)); }
+                }
+                if !level.listeners.is_empty() {
+                    let removed=Self::listeners(level,rect).collect::<Vec<_>>();
+                    for key in removed {level.listeners.remove(&key);}
+                }
+                clear_keys(&mut level.creation,rect,n);
+                clear_keys(&mut level.arrivals,rect,n);
+                level.births.retain(|r| {
+                    !(r.left >= rect.x
+                        && r.bottom >= rect.y
+                        && r.right < rect.x + rect.w
+                        && r.top < rect.y + rect.h)
                 });
             }
-        }
-        if whole {
-            *level = Level::new(proto, u32::from(w) * u32::from(h), self.flags(proto.class));
-        } else {
-            fn clear_keys<V>(map: &mut HashMap<u32,V>, rect: Rect, n: usize) {
-                if map.is_empty() {
-                    return;
-                }
-                if map.capacity() > n {
-                    for id in rect.ids() { map.remove(&id); }
-                } else { map.retain(|&id,_| !rect.contains(id)); }
-            }
-            if !level.listeners.is_empty() {
-                let removed=Self::listeners(level,rect).collect::<Vec<_>>();
-                for key in removed {level.listeners.remove(&key);}
-            }
-            clear_keys(&mut level.creation,rect,n);
-            clear_keys(&mut level.arrivals,rect,n);
-            level.births.retain(|r| {
-                !(r.left >= rect.x
-                    && r.bottom >= rect.y
-                    && r.right < rect.x + rect.w
-                    && r.top < rect.y + rect.h)
-            });
-        }
-        level.reserve_births(
-            rect.x,
-            rect.y,
-            rect.x + rect.w - 1,
-            rect.y + rect.h - 1,
-            self,
-        );
-        level.first.clear();
-        if let Some((cells, classes, areas, looks)) = block {
-            self.has_installed_looks.set(true);
-            let class_index: Vec<_> = classes
-                .iter()
-                .map(|&c| level.classes.encode(0, c))
-                .collect();
-            let area_index: Vec<_> = areas.iter().map(|&a| level.areas.encode(0, a)).collect();
-            let mut seen: HashMap<_, _> = level
-                .looks
-                .iter()
-                .copied()
-                .enumerate()
-                .map(|(i, k)| (k, i as u16 + 1))
-                .collect();
-            let look_index: Vec<_> = looks
-                .iter()
-                .map(|&key| {
-                    *seen.entry(key).or_insert_with(|| {
-                        // Overflow looks still resolve correctly through the ordinary per-cell path.
-                        if level.looks.len() == u16::MAX as usize {
-                            return 0;
-                        }
-                        level.looks.push(key);
-                        level.looks.len() as u16
+            level.reserve_births(
+                rect.x,
+                rect.y,
+                rect.x + rect.w - 1,
+                rect.y + rect.h - 1,
+                self,
+            );
+            level.first.clear();
+            if let Some((cells, classes, areas, looks)) = block {
+                self.has_installed_looks.set(true);
+                let class_index: Vec<_> = classes
+                    .iter()
+                    .map(|&c| level.classes.encode(0, c))
+                    .collect();
+                let area_index: Vec<_> = areas.iter().map(|&a| level.areas.encode(0, a)).collect();
+                let mut seen: HashMap<_, _> = level
+                    .looks
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .map(|(i, k)| (k, i as u16 + 1))
+                    .collect();
+                let look_index: Vec<_> = looks
+                    .iter()
+                    .map(|&key| {
+                        *seen.entry(key).or_insert_with(|| {
+                            // Overflow looks still resolve correctly through the ordinary per-cell path.
+                            if level.looks.len() == u16::MAX as usize {
+                                return 0;
+                            }
+                            level.looks.push(key);
+                            level.looks.len() as u16
+                        })
                     })
-                })
-                .collect();
-            let mut counts = vec![0u32; areas.len()];
-            if whole {
-                level.area_counts.clear();
-            }
-            if whole && !class_index.contains(&u16::MAX) && !area_index.contains(&u16::MAX) {
-                // Dense input is row-major. Translate palette indices while copying
-                // sixteen adjacent cells at a time, with one hash insertion per chunk.
-                for cy in 0..h.div_ceil(16) {
-                    for cx in 0..w.div_ceil(16) {
-                        let mut chunk = [level.uniform; 256];
-                        for dy in 0..(h - cy * 16).min(16) {
-                            let i =
-                                usize::from(cy * 16 + dy) * usize::from(w) + usize::from(cx * 16);
-                            let len = usize::from((w - cx * 16).min(16));
-                            for (dst, src) in chunk[usize::from(dy) * 16..]
-                                .iter_mut()
-                                .zip(&cells[i..i + len])
-                            {
-                                let ai = usize::from(src.area);
-                                counts[ai] += 1;
-                                *dst = Cell {
-                                    class: class_index[usize::from(src.class)],
-                                    area: area_index[ai],
-                                    look: look_index[usize::from(src.look)],
-                                    ..*src
-                                };
+                    .collect();
+                let mut counts = vec![0u32; areas.len()];
+                if whole {
+                    level.area_counts.clear();
+                }
+                if whole && !class_index.contains(&u16::MAX) && !area_index.contains(&u16::MAX) {
+                    // Dense input is row-major. Translate palette indices while copying
+                    // sixteen adjacent cells at a time, with one hash insertion per chunk.
+                    for cy in 0..h.div_ceil(16) {
+                        for cx in 0..w.div_ceil(16) {
+                            let mut chunk = [level.uniform; 256];
+                            for dy in 0..(h - cy * 16).min(16) {
+                                let i =
+                                    usize::from(cy * 16 + dy) * usize::from(w) + usize::from(cx * 16);
+                                let len = usize::from((w - cx * 16).min(16));
+                                for (dst, src) in chunk[usize::from(dy) * 16..]
+                                    .iter_mut()
+                                    .zip(&cells[i..i + len])
+                                {
+                                    let ai = usize::from(src.area);
+                                    counts[ai] += 1;
+                                    *dst = Cell {
+                                        class: class_index[usize::from(src.class)],
+                                        area: area_index[ai],
+                                        look: look_index[usize::from(src.look)],
+                                        ..*src
+                                    };
+                                }
                             }
+                            let first = chunk[0];
+                            let data = if chunk[1..].iter().all(|&v| v == first) {
+                                if first == level.uniform {
+                                    continue;
+                                }
+                                Chunk::Uniform(first)
+                            } else {
+                                Chunk::Dense(Box::new(chunk))
+                            };
+                            *level.chunks.slot_mut(cy * 64 + cx) = Some(data);
                         }
-                        let first = chunk[0];
-                        let data = if chunk[1..].iter().all(|&v| v == first) {
-                            if first == level.uniform {
-                                continue;
-                            }
-                            Chunk::Uniform(first)
+                    }
+                } else {
+                    for (id, mut cell) in rect.ids().zip(cells.iter().copied()) {
+                        let ai = usize::from(cell.area);
+                        let ci = usize::from(cell.class);
+                        if whole {
+                            counts[ai] += 1;
                         } else {
-                            Chunk::Dense(Box::new(chunk))
-                        };
-                        *level.chunks.slot_mut(cy * 64 + cx) = Some(data);
+                            level.change_area(id, areas[ai], None);
+                        }
+                        cell.class = class_index[ci];
+                        cell.area = area_index[ai];
+                        if cell.class == u16::MAX {
+                            level.classes.overflow.insert(id, classes[ci]);
+                        } else if !level.classes.overflow.is_empty() {
+                            level.classes.overflow.remove(&id);
+                        }
+                        if cell.area == u16::MAX {
+                            level.areas.overflow.insert(id, areas[ai]);
+                        } else if !level.areas.overflow.is_empty() {
+                            level.areas.overflow.remove(&id);
+                        }
+                        cell.look = look_index[usize::from(cell.look)];
+                        level.write(id, cell);
                     }
                 }
-            } else {
-                for (id, mut cell) in rect.ids().zip(cells.iter().copied()) {
-                    let ai = usize::from(cell.area);
-                    let ci = usize::from(cell.class);
-                    if whole {
-                        counts[ai] += 1;
-                    } else {
-                        level.change_area(id, areas[ai], None);
+                if whole {
+                    for (&a, n) in areas.iter().zip(counts) {
+                        if n != 0 {
+                            *level.area_counts.entry(a).or_default() += n;
+                        }
                     }
-                    cell.class = class_index[ci];
-                    cell.area = area_index[ai];
-                    if cell.class == u16::MAX {
-                        level.classes.overflow.insert(id, classes[ci]);
-                    } else if !level.classes.overflow.is_empty() {
-                        level.classes.overflow.remove(&id);
-                    }
-                    if cell.area == u16::MAX {
-                        level.areas.overflow.insert(id, areas[ai]);
-                    } else if !level.areas.overflow.is_empty() {
-                        level.areas.overflow.remove(&id);
-                    }
-                    cell.look = look_index[usize::from(cell.look)];
-                    level.write(id, cell);
                 }
+            } else if !whole {
+                level.reset_rect(
+                    rect,
+                    proto,
+                    self.flags(proto.class),
+                    jobs.is_some().then_some(&mut dropped_chunks),
+                );
             }
-            if whole {
-                for (&a, n) in areas.iter().zip(counts) {
-                    if n != 0 {
-                        *level.area_counts.entry(a).or_default() += n;
-                    }
-                }
+            // Compact just the overlapping chunks. Border padding still names the old prototype.
+            if !whole {
+                level.chunks.compact(usize::from((rect.x - 1) / 16), usize::from((rect.y - 1) / 16),
+                    usize::from((rect.x + rect.w - 2) / 16), usize::from((rect.y + rect.h - 2) / 16),
+                    level.uniform);
             }
-        } else if !whole {
-            level.reset_rect(rect, proto, self.flags(proto.class));
+            before.map_or(dense_bytes, |n| n.saturating_sub(level.payload_bytes()))
+        };
+        if let Some(jobs) = jobs
+            && (!dropped_pages.is_empty()
+                || !dropped_fields.is_empty()
+                || !dropped_chunks.is_empty()
+                || deferred_level.is_some())
+        {
+            jobs.defer_drop((dropped_pages, dropped_fields, dropped_chunks, deferred_level));
         }
-        // Compact just the overlapping chunks. Border padding still names the old prototype.
-        if !whole {
-            level.chunks.compact(usize::from((rect.x - 1) / 16), usize::from((rect.y - 1) / 16),
-                usize::from((rect.x + rect.w - 2) / 16), usize::from((rect.y + rect.h - 2) / 16),
-                level.uniform);
-        }
-        before.map_or(dense_bytes, |n| n.saturating_sub(level.payload_bytes()))
+        freed
     }
     // Every coordinate was released and the watch saw no intervening edit.
     // Keep the new birth ranges, including gaps from unrelated VM allocations.
     pub(crate) fn compact_released_plane(&self, rect: Rect, proto: Proto, first: u32) {
+        self.compact_released_plane_impl(rect, proto, first, None);
+    }
+
+    pub(crate) fn compact_released_plane_defer(
+        &self,
+        rect: Rect,
+        proto: Proto,
+        first: u32,
+        jobs: &crate::engine::jobs::JobSystem,
+    ) {
+        self.compact_released_plane_impl(rect, proto, first, Some(jobs));
+    }
+
+    fn compact_released_plane_impl(
+        &self,
+        rect: Rect,
+        proto: Proto,
+        first: u32,
+        jobs: Option<&crate::engine::jobs::JobSystem>,
+    ) {
         let (w,h,_) = self.dims();
         if (rect.x,rect.y,rect.w,rect.h) != (1,1,w,h) { return }
-        let mut levels = self.levels.borrow_mut();
-        let l = &mut levels[usize::from(rect.z-1)];
-        let births = std::mem::take(&mut l.births);
-        *l = Level::new(proto,u32::from(w)*u32::from(h),self.flags(proto.class));
-        l.births.extend(births.into_iter().filter(|r| r.first >= first));
+        let old = {
+            let mut levels = self.levels.borrow_mut();
+            let l = &mut levels[usize::from(rect.z-1)];
+            let births = std::mem::take(&mut l.births);
+            let old = std::mem::replace(
+                l,
+                Level::new(proto, u32::from(w)*u32::from(h), self.flags(proto.class)),
+            );
+            l.births.extend(births.into_iter().filter(|r| r.first >= first));
+            old
+        };
+        if let Some(jobs) = jobs {
+            jobs.defer_drop(old);
+        }
     }
     pub(crate) fn level_bytes(&self, z: u16) -> usize {
         self.levels.borrow()[usize::from(z-1)].reserved_bytes()

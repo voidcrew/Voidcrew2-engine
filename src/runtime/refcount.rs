@@ -457,6 +457,28 @@ impl RefCounts {
         }
     }
 
+    #[inline]
+    pub(crate) fn mark_object_dirty(&mut self, id: u32) {
+        if collector_mode() == CollectorMode::Guard {
+            self.edges.dirty(true, id);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_list_dirty(&mut self, id: u32) {
+        if let Some((lists, watch)) = &self.band_lists
+            && watch.active()
+            && let Some(owners) = lists.get(&id)
+        {
+            for &owner in owners {
+                watch.write(owner);
+            }
+        }
+        if collector_mode() == CollectorMode::Guard {
+            self.edges.dirty(false, id);
+        }
+    }
+
     pub(crate) fn guard_dirty(table: &RefCell<Self>, object: bool, id: u32) {
         if !object {
             let counts = table.borrow();
@@ -2082,6 +2104,10 @@ impl<'a> Vm<'a> {
         let mut retired_objects = 0;
         let mut retired_lists = 0;
         let mut exhausted = false;
+        let list_batch_cap = if collector_mode() == CollectorMode::Guard { 1 } else { 64 };
+        let mut ordinary_lists = Vec::with_capacity(list_batch_cap);
+        let mut dropped_items = Vec::new();
+        let mut dropped_assoc = Vec::new();
         let slice_budget = std::time::Duration::from_millis(if unloading { 5 } else { 7 });
         // Finish an entire object/list scheduling group before yielding, and
         // recheck immediately after any DM Del callback.
@@ -2090,13 +2116,34 @@ impl<'a> Vm<'a> {
         static TEST_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let batch = *TEST_BATCH.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_BATCH")
             .ok().map_or(131072, |n| n.parse::<usize>().expect("invalid test GC batch").max(1)));
+        let flush_lists = |vm: &Vm<'_>,
+                           pending_lists: &mut Vec<u32>,
+                           dropped_items: &mut Vec<crate::runtime::Positions>,
+                           dropped_assoc: &mut Vec<crate::runtime::Assoc>,
+                           retired_lists: &mut usize| {
+            if pending_lists.is_empty() {
+                return;
+            }
+            let n = vm.lists().collect_ordinary_batch(pending_lists, dropped_items, dropped_assoc);
+            if measure {
+                *retired_lists += n;
+            }
+            pending_lists.clear();
+            if dropped_items.len() + dropped_assoc.len() >= 1024 {
+                let items = std::mem::take(dropped_items);
+                let assoc = std::mem::take(dropped_assoc);
+                vm.engine.jobs.defer_drop((items, assoc));
+            }
+        };
         for i in 0..=batch {
             if i == batch {
+                flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick candidate limit");
                 break;
             }
             if i != 0 && (i % CLOCK_INTERVAL == 0 || check_clock) && start.elapsed() >= slice_budget {
+                flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick time budget");
                 break;
@@ -2105,6 +2152,10 @@ impl<'a> Vm<'a> {
             // Lists carry the outgoing references. Give them most of a slice
             // while allowing standalone datums to make progress every tick.
             let Some(v) = self.world.ref_counts.borrow_mut().large.as_mut().and_then(|p| p.pop(i % 16 == 0)) else {
+                if !ordinary_lists.is_empty() {
+                    flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
+                    continue;
+                }
                 exhausted = true;
                 break;
             };
@@ -2116,13 +2167,19 @@ impl<'a> Vm<'a> {
             }
             let id = v.data;
             if v.tag == 0x28 {
-                if self.ordinary_list(id) || self.world.contents.borrow().vis.expired.contains(&id)
-                    || self.detach_unheld_overlay(id)
-                {
+                let expired = {
+                    let vis = &self.world.contents.borrow().vis;
+                    !vis.expired.is_empty() && vis.expired.contains(&id)
+                };
+                if expired || self.ordinary_list(id) || self.detach_unheld_overlay(id) {
                     self.guard_release(&mut guard, &roots, v);
-                    self.world.contents.borrow_mut().vis.expired.remove(&id);
-                    self.lists().collect(id);
-                    if measure { retired_lists += 1; }
+                    if expired {
+                        self.world.contents.borrow_mut().vis.expired.remove(&id);
+                    }
+                    ordinary_lists.push(id);
+                    if ordinary_lists.len() >= list_batch_cap {
+                        flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
+                    }
                 } else {
                     let proxy = self.world.vars_proxies.borrow().get(&id).copied();
                     if let Some(VarProxy::Obj(owner)) = proxy
@@ -2132,6 +2189,7 @@ impl<'a> Vm<'a> {
                     {
                         // The owner memo has been cleared. An external stored
                         // or transient alias was already ruled out above.
+                        flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
                         self.guard_release(&mut guard, &roots, v);
                         self.world.vars_proxies.borrow_mut().remove(&id);
                         let mut counts = self.world.ref_counts.borrow_mut();
@@ -2144,6 +2202,7 @@ impl<'a> Vm<'a> {
                 }
                 continue;
             }
+            flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
             let Some(class) = self.heap().class_of(id) else {
                 self.world.ref_counts.borrow_mut().finalizing.remove(&id);
                 continue;
@@ -2197,6 +2256,10 @@ impl<'a> Vm<'a> {
                 self.heap().tombstone(id);
             }
             if measure { retired_objects += 1; }
+        }
+        flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
+        if !dropped_items.is_empty() || !dropped_assoc.is_empty() {
+            self.engine.jobs.defer_drop((dropped_items, dropped_assoc));
         }
         let mut counts = self.world.ref_counts.borrow_mut();
         let pending = counts.large.as_mut().unwrap();

@@ -183,6 +183,7 @@ struct Queue {
     jobs: Vec<Work>,
     helpers: VecDeque<Arc<Loan>>,
     window_helpers: VecDeque<Arc<Loan>>,
+    drops: VecDeque<Box<dyn Any + Send>>,
     window_open: bool,
     running: HashMap<&'static str, usize>,
     limits: HashMap<&'static str, Limits>,
@@ -243,6 +244,9 @@ impl Pool {
                 work.signal.started.store(true, Ordering::Release);
                 drop(q);
                 self.run(work, true);
+            } else if let Some(garbage) = q.drops.pop_front() {
+                drop(q);
+                drop(garbage);
             } else if purged_epoch != q.purge_epoch {
                 // Only collect at an idle boundary, never while a worker owns
                 // a live frozen window, work item, or result producer.
@@ -554,6 +558,22 @@ pub(crate) struct JobSystem {
     log: RefCell<Option<File>>,
 }
 impl JobSystem {
+    pub(crate) fn defer_drop<T: Send + 'static>(&self, value: T) {
+        if self.pool.count == 0 {
+            drop(value);
+            return;
+        }
+        let boxed: Box<dyn Any + Send> = Box::new(value);
+        let mut queue = self.pool.queue.lock().unwrap();
+        if queue.drops.len() >= 256 {
+            drop(queue);
+            drop(boxed);
+            return;
+        }
+        queue.drops.push_back(boxed);
+        self.pool.ready.notify_one();
+    }
+
     pub(crate) fn request_allocator_collection(&self, diagnostic: bool) {
         if self.threads.is_empty() { return; }
         let mut queue = self.pool.queue.lock().unwrap();
@@ -945,12 +965,15 @@ impl Drop for JobSystem {
         for j in self.table.get_mut().jobs.values() {
             j.signal.cancel.store(true, Ordering::Release);
         }
-        {
+        let pending_drops = {
             let mut q = self.pool.queue.lock().unwrap_or_else(|e| e.into_inner());
             q.stop = true;
             q.jobs.clear();
+            let drops = std::mem::take(&mut q.drops);
             self.pool.ready.notify_all();
-        }
+            drops
+        };
+        drop(pending_drops);
         for worker in self.threads.drain(..) {
             let _ = worker.join();
         }
@@ -1324,5 +1347,43 @@ mod tests {
         jobs.collect(2);
         assert_eq!(*order.lock().unwrap(), [1, 2, 0]);
         assert_eq!(jobs.status(handles[3]), Ok(JobStatus::Cancelled));
+    }
+
+    #[test]
+    fn deferred_drops_execute_off_thread_and_inline_without_workers() {
+        struct DropProbe {
+            done: Arc<(Mutex<Option<String>>, Condvar)>,
+        }
+        impl Drop for DropProbe {
+            fn drop(&mut self) {
+                let name = thread::current().name().unwrap_or("").to_string();
+                let (lock, cv) = &*self.done;
+                *lock.lock().unwrap() = Some(name);
+                cv.notify_all();
+            }
+        }
+        // Without workers: drops inline immediately.
+        let inline = JobSystem::new(0);
+        let done0 = Arc::new((Mutex::new(None), Condvar::new()));
+        inline.defer_drop(DropProbe { done: done0.clone() });
+        assert!(done0.0.lock().unwrap().is_some());
+
+        // With workers: drops on a rustyond-job-* worker thread.
+        let threaded = JobSystem::new(2);
+        let done1 = Arc::new((Mutex::new(None), Condvar::new()));
+        threaded.defer_drop(DropProbe { done: done1.clone() });
+        let (guard, _) = done1
+            .1
+            .wait_timeout_while(done1.0.lock().unwrap(), Duration::from_secs(5), |v| {
+                v.is_none()
+            })
+            .unwrap();
+        assert!(
+            guard
+                .as_deref()
+                .is_some_and(|name| name.starts_with("rustyond-job-")),
+            "expected drop on job worker, got {:?}",
+            *guard
+        );
     }
 }

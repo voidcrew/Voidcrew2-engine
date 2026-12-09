@@ -95,16 +95,76 @@ fn is_text_val(vm: &Vm, v: Val, ids: &[u32], text: &str) -> bool {
             || (v.data as usize >= vm.strings.len() && vm.string_of(v.data) == text))
 }
 
-fn safe_status_traits(vm: &Vm, list_id: u32) -> bool {
-    let lists = vm.lists();
-    if lists.len(list_id) > 64 {
+/// Hoisted read-only borrows + scratch buffer for evaluating tile obligations
+/// across a region without per-tile RefCell borrows or Vec allocations.
+struct EvalCx<'a> {
+    items: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Positions>>,
+    assoc: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Assoc>>,
+    alists: std::cell::Ref<'a, HashSet<u32>>,
+    counts: std::cell::Ref<'a, crate::runtime::refcount::RefCounts>,
+    scratch: Vec<(u32, Val)>,
+}
+
+impl<'a> EvalCx<'a> {
+    fn new(vm: &'a Vm) -> Self {
+        Self {
+            items: vm.world.dmlists.borrow(),
+            assoc: vm.world.assoc.borrow(),
+            alists: vm.world.alist_ids.borrow(),
+            counts: vm.world.ref_counts.borrow(),
+            scratch: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn list_len(&self, id: u32) -> usize {
+        if self.alists.contains(&id) {
+            self.assoc.get(id as usize).map_or(0, |a| a.len())
+        } else {
+            self.items.get(id as usize).map_or(0, |p| p.len())
+        }
+    }
+
+    #[inline]
+    fn list_all_entries(&self, id: u32, mut pred: impl FnMut(Val) -> bool) -> bool {
+        if let Some(pos) = self.items.get(id as usize)
+            && !pos.as_slice().iter().copied().all(&mut pred)
+        {
+            return false;
+        }
+        if let Some(tree) = self.assoc.get(id as usize) {
+            for (k, v) in tree.iter() {
+                if !pred(k) || !pred(v) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn list_contains_text(&self, id: u32, target: Val) -> bool {
+        if self.alists.contains(&id) {
+            self.assoc
+                .get(id as usize)
+                .is_some_and(|a| a.iter().any(|(k, _)| k == target))
+        } else {
+            self.items
+                .get(id as usize)
+                .is_some_and(|p| p.as_slice().contains(&target))
+        }
+    }
+}
+
+fn safe_status_traits(cx: &EvalCx<'_>, list_id: u32) -> bool {
+    if cx.list_len(list_id) > 64 {
         return false;
     }
-    lists.all_entries(list_id, |entry| match entry.tag {
+    cx.list_all_entries(list_id, |entry| match entry.tag {
         0x29 => false,
         0x28 => {
-            lists.len(entry.data) <= 32
-                && lists.all_entries(entry.data, |inner| !matches!(inner.tag, 0x28 | 0x29))
+            cx.list_len(entry.data) <= 32
+                && cx.list_all_entries(entry.data, |inner| !matches!(inner.tag, 0x28 | 0x29))
         }
         _ => true,
     })
@@ -235,7 +295,7 @@ impl Schema {
         kind
     }
 
-    fn is_plain_matrix(&self, vm: &Vm, id: u32) -> bool {
+    fn is_plain_matrix(&self, vm: &Vm, cx: &mut EvalCx<'_>, id: u32) -> bool {
         let builtin = vm
             .builtin_types
             .borrow()
@@ -252,12 +312,12 @@ impl Schema {
                 return false;
             }
         }
-        let mut fields = Vec::new();
-        vm.heap().own_fields(id, &mut fields);
-        fields.into_iter().all(|(_, v)| !matches!(v.tag, 0x28 | 0x29))
+        cx.scratch.clear();
+        vm.heap().own_fields(id, &mut cx.scratch);
+        cx.scratch.iter().all(|&(_, v)| !matches!(v.tag, 0x28 | 0x29))
     }
 
-    fn native_holders_allowed(&self, vm: &Vm) -> bool {
+    fn native_holders_allowed(&self, vm: &Vm, z: u16) -> bool {
         let Some(hc) = self.lighting_object_class else { return false };
         if vm.world.lighting.get().is_none() || vm.destructor(hc as usize).is_some() {
             return false;
@@ -270,22 +330,51 @@ impl Schema {
         {
             return false;
         }
+        let lists = vm.lists();
+        let has_watcher_on_z = |watchers: Val| -> bool {
+            if !watchers.truthy() {
+                return false;
+            }
+            if watchers.tag != 0x28 || !lists.is_live(watchers.data) {
+                return true;
+            }
+            if lists.is_alist(watchers.data) {
+                return !lists.all_entries(watchers.data, |v| {
+                    v.tag != 0x29 || !is_tile(v.data) || tile_xyz(v.data).2 != z
+                });
+            }
+            lists.with_positions(watchers.data, |items| {
+                items.iter().any(|&v| {
+                    if !v.truthy() {
+                        false
+                    } else if v.tag == 0x29 && is_tile(v.data) {
+                        tile_xyz(v.data).2 == z
+                    } else {
+                        true
+                    }
+                })
+            })
+        };
         if let Some(ss) = global(vm, "SSlighting")
             && let Some(watchers) = vm.field_by_name(ss, "rd_overlay_watchers")
-            && watchers.truthy()
-            && (watchers.tag != 0x28 || vm.lists().len(watchers.data) != 0)
+            && has_watcher_on_z(watchers)
+        {
+            return false;
+        }
+        if let Some(watchers) = global(vm, "rd_overlay_watchers")
+            && has_watcher_on_z(watchers)
         {
             return false;
         }
         true
     }
 
-    fn is_clean_native_holder(&self, vm: &Vm, tile_id: u32, holder_id: u32) -> bool {
+    fn is_clean_native_holder(&self, vm: &Vm, cx: &mut EvalCx<'_>, tile_id: u32, holder_id: u32) -> bool {
         let Some(hc) = self.lighting_object_class else { return false };
         if vm.heap().class_of(holder_id) != Some(hc) {
             return false;
         }
-        if vm.world.ref_counts.borrow().object(holder_id) != 1 {
+        if cx.counts.object(holder_id) != 1 {
             return false;
         }
         if self.needs_update_fields.iter().any(|&f| vm.heap().get(holder_id, f).is_some_and(|v| v.truthy())) {
@@ -294,9 +383,9 @@ impl Schema {
         if !self.affected_turf_fields.iter().any(|&f| vm.heap().get(holder_id, f) == Some(Val::object(tile_id))) {
             return false;
         }
-        let mut fields = Vec::new();
-        vm.heap().own_fields(holder_id, &mut fields);
-        for (f, v) in fields {
+        cx.scratch.clear();
+        vm.heap().own_fields(holder_id, &mut cx.scratch);
+        for &(f, v) in &cx.scratch {
             if self.datum_flags_fields.contains(&f) && (v.as_f32() as u32) & 4 != 0 {
                 return false;
             }
@@ -307,28 +396,44 @@ impl Schema {
         true
     }
 
-    fn is_clean_private_air(&self, vm: &Vm, id: u32) -> bool {
-        if vm.world.ref_counts.borrow().object(id) != 1 {
+    fn is_clean_private_air(&self, vm: &Vm, cx: &mut EvalCx<'_>, id: u32) -> bool {
+        if cx.counts.object(id) != 1 {
             return false;
         }
-        let mut fields = Vec::new();
-        vm.heap().own_fields(id, &mut fields);
-        fields.into_iter().all(|(f, v)| {
+        cx.scratch.clear();
+        vm.heap().own_fields(id, &mut cx.scratch);
+        cx.scratch.iter().all(|&(f, v)| {
             (!self.datum_flags_fields.contains(&f) || (v.as_f32() as u32) & 4 == 0)
                 && (!self.gas_forbidden.contains(&f) || !v.truthy())
                 && v.tag != 0x29
         })
     }
 
-    fn value(&self, vm: &Vm, f: u32, v: Val) -> u32 {
-        self.value_for_turf(vm, None, None, f, v, false, false)
+    fn value(&self, vm: &Vm, cx: &mut EvalCx<'_>, f: u32, v: Val) -> u32 {
+        self.value_for_turf_lazy(vm, cx, None, || None, f, v, false, false)
     }
 
     fn value_for_turf(
         &self,
         vm: &Vm,
+        cx: &mut EvalCx<'_>,
         tile_id: Option<u32>,
         tile_class: Option<u32>,
+        f: u32,
+        v: Val,
+        native_emitters: bool,
+        native_holders: bool,
+    ) -> u32 {
+        self.value_for_turf_lazy(vm, cx, tile_id, || tile_class, f, v, native_emitters, native_holders)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn value_for_turf_lazy(
+        &self,
+        vm: &Vm,
+        cx: &mut EvalCx<'_>,
+        tile_id: Option<u32>,
+        tile_class: impl FnOnce() -> Option<u32>,
         f: u32,
         v: Val,
         native_emitters: bool,
@@ -341,7 +446,7 @@ impl Schema {
             if self.datum_flags_fields.contains(&f) {
                 return if (v.as_f32() as u32) & 4 != 0 { UNKNOWN } else { 0 };
             }
-            if v.tag == 0x28 && vm.lists().len(v.data) == 0 {
+            if v.tag == 0x28 && cx.list_len(v.data) == 0 {
                 return 0;
             }
             if flag == EMITTER && native_emitters {
@@ -351,16 +456,16 @@ impl Schema {
                 && native_holders
                 && v.tag == 0x29
                 && let Some(tid) = tile_id
-                && self.is_clean_native_holder(vm, tid, v.data)
+                && self.is_clean_native_holder(vm, cx, tid, v.data)
             {
                 return 0;
             }
             if flag == SHAFT && v.tag == 0x28 {
-                if vm.lists().contains(v.data, self.transparent.unwrap()) {
+                if cx.list_contains_text(v.data, self.transparent.unwrap()) {
                     return SHAFT;
                 }
-                if tile_class.is_some_and(|c| self.turf_destroy_safe(vm, c))
-                    && safe_status_traits(vm, v.data)
+                if tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c))
+                    && safe_status_traits(cx, v.data)
                 {
                     return 0;
                 }
@@ -375,27 +480,27 @@ impl Schema {
             Some("transform") => {
                 v.tag == 0x29
                     && (vm.is_shared_transform(v.data)
-                        || (tile_class.is_some_and(|c| self.turf_destroy_safe(vm, c))
-                            && self.is_plain_matrix(vm, v.data)))
+                        || (tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c))
+                            && self.is_plain_matrix(vm, cx, v.data)))
             }
-            Some("vis_contents" | "vis_locs") => v.tag == 0x28 && vm.lists().len(v.data) == 0,
+            Some("vis_contents" | "vis_locs") => v.tag == 0x28 && cx.list_len(v.data) == 0,
             Some("air") if v.tag == 0x29 => {
                 let Some(air_class) = vm.heap().class_of(v.data) else {
                     return UNKNOWN;
                 };
                 match self.air_class_kind(vm, air_class) {
                     1 => true,
-                    2 => tile_class.is_some_and(|c| self.turf_destroy_safe(vm, c)),
+                    2 => tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c)),
                     3 => {
-                        tile_class.is_some_and(|c| self.turf_destroy_safe(vm, c))
-                            && self.is_clean_private_air(vm, v.data)
+                        tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c))
+                            && self.is_clean_private_air(vm, cx, v.data)
                     }
                     _ => false,
                 }
             }
             Some("generating_biome") => class_path(vm, v)
                 .is_some_and(|p| p == "/datum/biome" || p.starts_with("/datum/biome/")),
-            Some(name) if v.tag == 0x28 && vm.lists().len(v.data) <= 256 => {
+            Some(name) if v.tag == 0x28 && cx.list_len(v.data) <= 256 => {
                 let safe_value = |v: Val| match v.tag {
                     0x28 => false,
                     0x29 if name == "atmos_adjacent_turfs" => is_tile(v.data),
@@ -406,7 +511,7 @@ impl Schema {
                     0x29 => false,
                     _ => true,
                 };
-                vm.lists().all_entries(v.data, safe_value)
+                cx.list_all_entries(v.data, safe_value)
             }
             _ => false,
         };
@@ -423,6 +528,7 @@ struct Local<'a> {
 }
 fn class_default_info<'a>(
     schema: &Schema,
+    cx: &mut EvalCx<'_>,
     cache: &'a mut HashMap<u32, (bool, Vec<u32>)>,
     vm: &Vm,
     class: u32,
@@ -436,7 +542,7 @@ fn class_default_info<'a>(
             .get(class as usize)
             .into_iter()
             .flatten()
-            .filter(|&&(f, v)| schema.value_for_turf(vm, None, Some(class), f, v, false, false) != 0)
+            .filter(|&&(f, v)| schema.value_for_turf(vm, cx, None, Some(class), f, v, false, false) != 0)
             .map(|&(f, _)| f)
             .collect();
         (shaft, fields)
@@ -444,12 +550,12 @@ fn class_default_info<'a>(
 }
 
 impl Local<'_> {
-    fn flags(&mut self, vm: &Vm, tiles: &TileMap, id: u32, class: u32) -> u32 {
-        let (shaft, defaults) = class_default_info(self.schema, &mut self.defaults, vm, class);
+    fn flags(&mut self, vm: &Vm, cx: &mut EvalCx<'_>, tiles: &TileMap, id: u32, class: u32) -> u32 {
+        let (shaft, defaults) = class_default_info(self.schema, cx, &mut self.defaults, vm, class);
         let mut flags = if *shaft { SHAFT } else { 0 };
         for &f in defaults.iter() {
             if let Some(v) = vm.heap().get(id, f) {
-                flags |= self.schema.value_for_turf(vm, Some(id), Some(class), f, v, false, false);
+                flags |= self.schema.value_for_turf(vm, cx, Some(id), Some(class), f, v, false, false);
             }
         }
         // Registered image rows are validated by rd_image_define. Any override,
@@ -457,7 +563,7 @@ impl Local<'_> {
         if tiles.has_own(id) {
             tiles.stored_fields(id, &mut self.fields);
             for &(f, v) in &self.fields {
-                flags |= self.schema.value_for_turf(vm, Some(id), Some(class), f, v, false, false);
+                flags |= self.schema.value_for_turf(vm, cx, Some(id), Some(class), f, v, false, false);
             }
         }
         flags
@@ -477,24 +583,28 @@ pub(crate) fn obligations(
     let tiles = rect.check(vm)?;
     let schema = index.schema();
     let native_emitters = native_release && vm.world.lighting.get().is_some();
-    let native_holders = native_release && whole_plane && schema.native_holders_allowed(vm);
+    let native_holders = native_release && whole_plane && schema.native_holders_allowed(vm, rect.z);
     let mut flags = Flags::new();
+    let eval = RefCell::new(EvalCx::new(vm));
     let class_cache = RefCell::new(HashMap::<u32, (bool, Vec<u32>)>::new());
     tiles.visit_class_obligations(
         rect,
         |class| {
             let mut cache = class_cache.borrow_mut();
-            let (shaft, defaults) = class_default_info(schema, &mut cache, vm, class);
+            let mut cx = eval.borrow_mut();
+            let (shaft, defaults) = class_default_info(schema, &mut cx, &mut cache, vm, class);
             *shaft || !defaults.is_empty()
         },
         |id, class| {
             let mut cache = class_cache.borrow_mut();
-            let (shaft, defaults) = class_default_info(schema, &mut cache, vm, class);
+            let mut cx = eval.borrow_mut();
+            let (shaft, defaults) = class_default_info(schema, &mut cx, &mut cache, vm, class);
             let mut reason = if *shaft { SHAFT } else { 0 };
             for &f in defaults.iter() {
                 if let Some(v) = vm.heap().get(id, f) {
                     reason |= schema.value_for_turf(
                         vm,
+                        &mut cx,
                         Some(id),
                         Some(class),
                         f,
@@ -509,30 +619,39 @@ pub(crate) fn obligations(
             }
         },
     );
-    tiles.visit_unbound_fields(rect, |id, class, f, v| {
-        let reason = schema.value_for_turf(
-            vm,
-            Some(id),
-            Some(class),
-            f,
-            v,
-            native_emitters,
-            native_holders,
-        );
-        if reason != 0 {
-            *flags.entry(id).or_default() |= reason;
-        }
-    });
+    {
+        let mut cx = eval.borrow_mut();
+        tiles.visit_unbound_fields(rect, |id, class, f, v| {
+            let reason = schema.value_for_turf(
+                vm,
+                &mut cx,
+                Some(id),
+                Some(class),
+                f,
+                v,
+                native_emitters,
+                native_holders,
+            );
+            if reason != 0 {
+                *flags.entry(id).or_default() |= reason;
+            }
+        });
+    }
     tiles.bindings.visit_tile_rect_obligations(
         rect,
         |f| schema.reasons.contains_key(&f),
-        |fields, v| fields.iter().any(|&f| schema.value(vm, f, v) != 0),
+        |fields, v| {
+            let mut cx = eval.borrow_mut();
+            fields.iter().any(|&f| schema.value(vm, &mut cx, f, v) != 0)
+        },
         |id| tiles.class_of(id),
         |id, f, v| {
-            let reason = schema.value_for_turf(
+            let mut cx = eval.borrow_mut();
+            let reason = schema.value_for_turf_lazy(
                 vm,
+                &mut cx,
                 Some(id),
-                tiles.class_of(id),
+                || tiles.class_of(id),
                 f,
                 v,
                 native_emitters,
@@ -543,6 +662,7 @@ pub(crate) fn obligations(
             }
         },
     );
+    drop(eval);
     for id in tiles.occupied_tiles_in(rect) {
         *flags.entry(id).or_default() |= OCCUPIED;
     }
@@ -565,10 +685,12 @@ pub(in super::super) fn trace_obligation(vm: &Vm, index: &Index, id: u32, flags:
     let tile_class = map.class_of(id);
     let mut fields = Vec::new();
     map.stored_fields(id, &mut fields);
+    let mut eval = EvalCx::new(vm);
     let details: Vec<_> = fields.into_iter().filter_map(|(field, value)| {
-        let reason = index.schema().value_for_turf(vm, Some(id), tile_class, field, value, false, false);
+        let reason = index.schema().value_for_turf(vm, &mut eval, Some(id), tile_class, field, value, false, false);
         (reason != 0).then(|| (vm.string_of(field), reason, value.tag, value.data))
     }).take(16).collect();
+    drop(eval);
     let (x, y, z) = tile_xyz(id);
     let mut registrations = Vec::new();
     index.visit(vm, Rect { x, y, z, w: 1, h: 1 }, |_, owner, field, flag| {
@@ -667,19 +789,22 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         (s.listen_lookup_fields.clone(), s.signal_procs_fields.clone())
     };
     let is_sig_field = |f: u32| listen_fields.contains(&f) || sigproc_fields.contains(&f);
+    let sig_in_bound = map.bindings.any_tile_column_has_field(is_sig_field);
     let mut seen = HashSet::new();
-    map.bindings.visit_tile_rect_obligations(
-        r,
-        is_sig_field,
-        |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
-        |id| map.class_of(id),
-        |id, f, v| {
-            if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-                let (_, y, _) = tile_xyz(id);
-                by_row.entry(y).or_default().push(id);
-            }
-        },
-    );
+    if sig_in_bound {
+        map.bindings.visit_tile_rect_obligations(
+            r,
+            is_sig_field,
+            |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
+            |id| map.class_of(id),
+            |id, f, v| {
+                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                    let (_, y, _) = tile_xyz(id);
+                    by_row.entry(y).or_default().push(id);
+                }
+            },
+        );
+    }
     map.visit_unbound_fields(r, |id, _, f, v| {
         if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
             let (_, y, _) = tile_xyz(id);
@@ -701,6 +826,7 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         tile: u32,
         listen_field: Option<u32>,
         sigproc_field: Option<u32>,
+        fast_unbound: bool,
     }
     let mut accepted = Vec::new();
     let mut remove_from_sigprocs: HashMap<u32, Vec<Val>> = HashMap::new();
@@ -711,12 +837,40 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     {
         let index = vm.engine.bands.cleanup.borrow();
         let schema = index.schema();
+        let has_unsafe_bound_col = map.bindings.any_tile_column_has_field(|f| {
+            !is_sig_field(f)
+                && schema
+                    .reasons
+                    .get(&f)
+                    .is_some_and(|&fl| fl & (UNKNOWN | SHAFT | COMPONENT) != 0)
+        });
+        let sig_in_images = map.any_image_has_field(is_sig_field);
+        let sig_in_defaults = map.level_may_have(r.z, |c| {
+            vm.world
+                .class_defaults
+                .get(c as usize)
+                .is_some_and(|d| d.iter().any(|&(f, v)| is_sig_field(f) && v.truthy()))
+        });
+        let is_comp_or_trait = |f: u32| {
+            schema.components_fields.contains(&f) || schema.traits_fields.contains(&f)
+        };
+        let comp_or_trait_in_defaults = map.any_image_has_field(is_comp_or_trait)
+            || map.level_may_have(r.z, |c| {
+                vm.world
+                    .class_defaults
+                    .get(c as usize)
+                    .is_some_and(|d| d.iter().any(|&(f, v)| is_comp_or_trait(f) && v.truthy()))
+            });
+        let can_fast_unset = !sig_in_bound && !sig_in_images && !sig_in_defaults;
         let lists = vm.lists();
-        let counts = vm.world.ref_counts.borrow();
+        let mut eval = EvalCx::new(vm);
         let contents = vm.world.contents.borrow();
         let mut fields = Vec::new();
         let mut ext_listeners: Vec<u32> = Vec::new();
         let mut ext_targets: Vec<(u32, u32, u32, Vec<Val>)> = Vec::new();
+        let mut sig_keys_buf: Vec<Val> = Vec::new();
+        let mut listeners_buf: Vec<u32> = Vec::new();
+        let mut targets_buf: Vec<Val> = Vec::new();
         let mut rows_done = 0usize;
         for (row_y, row_ids) in by_row {
             if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
@@ -730,205 +884,276 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     skipped += 1;
                     continue;
                 };
-            if !schema.turf_destroy_safe(vm, tile_class) || !contents.get(id).is_empty() {
-                skipped += 1;
-                continue;
-            }
-            // Reject any tile whose other fields trigger UNKNOWN, SHAFT, or COMPONENT.
-            fields.clear();
-            map.stored_fields(id, &mut fields);
-            let mut other_unsafe = false;
-            for &(f, v) in &fields {
-                if is_sig_field(f) {
+                if !schema.turf_destroy_safe(vm, tile_class) || !contents.get(id).is_empty() {
+                    skipped += 1;
                     continue;
                 }
-                let reason = schema.value_for_turf(vm, Some(id), Some(tile_class), f, v, true, true);
-                if reason & (UNKNOWN | SHAFT | COMPONENT) != 0 {
-                    other_unsafe = true;
-                    break;
-                }
-            }
-            if other_unsafe {
-                skipped += 1;
-                continue;
-            }
-            // Verify no components or transparent trait even if bound/defaulted.
-            if schema.components_fields.iter().any(|&f| {
-                vm.heap()
-                    .get(id, f)
-                    .is_some_and(|v| v.truthy() && (v.tag != 0x28 || lists.len(v.data) != 0))
-            }) || schema.traits_fields.iter().any(|&f| {
-                vm.heap().get(id, f).is_some_and(|v| {
-                    v.tag == 0x28 && lists.contains(v.data, schema.transparent.unwrap())
-                })
-            }) {
-                skipped += 1;
-                continue;
-            }
-            let listen_pair = listen_fields.iter().find_map(|&f| {
-                let v = vm.heap().get(id, f)?;
-                (v.tag != 0).then_some((f, v))
-            });
-            let sigproc_pair = sigproc_fields.iter().find_map(|&f| {
-                let v = vm.heap().get(id, f)?;
-                (v.tag != 0).then_some((f, v))
-            });
-            ext_listeners.clear();
-            ext_targets.clear();
-            let mut safe = true;
-
-            if let Some((_, lv)) = listen_pair {
-                if lv.tag != 0x28 || !lists.is_live(lv.data) || counts.list(lv.data) != 1 {
-                    safe = false;
+                // Reject any tile whose other fields trigger UNKNOWN, SHAFT, or COMPONENT.
+                if has_unsafe_bound_col || sig_in_bound {
+                    map.stored_fields(id, &mut fields);
                 } else {
-                    let lid = lv.data;
-                    let sig_keys = lists.items(lid);
-                    'sigs: for sig_key in sig_keys {
-                        if is_text_val(vm, sig_key, &schema.element_detach_ids, "element_detach")
-                            || is_text_val(
-                                vm,
-                                sig_key,
-                                &schema.decal_detached_ids,
-                                "turf_decal_detached",
-                            )
-                        {
-                            safe = false;
-                            break;
+                    map.unbound_fields_of(id, &mut fields);
+                }
+                let mut other_unsafe = false;
+                let mut listen_pair: Option<(u32, Val)> = None;
+                let mut sigproc_pair: Option<(u32, Val)> = None;
+                for &(f, v) in &fields {
+                    if listen_fields.contains(&f) {
+                        if v.tag != 0 && listen_pair.is_none() {
+                            listen_pair = Some((f, v));
                         }
-                        let is_qdel =
-                            is_text_val(vm, sig_key, &schema.qdeleting_ids, "parent_qdeleting");
-                        let Some(lval) = lists.get(lid, sig_key) else {
-                            safe = false;
-                            break;
-                        };
-                        let mut listeners = Vec::new();
-                        if lval.tag == 0x29 {
-                            listeners.push(lval.data);
-                        } else if lval.tag == 0x28 && lists.is_live(lval.data) {
-                            let items = lists.items(lval.data);
-                            if items.iter().any(|v| v.tag != 0x29) {
+                        continue;
+                    }
+                    if sigproc_fields.contains(&f) {
+                        if v.tag != 0 && sigproc_pair.is_none() {
+                            sigproc_pair = Some((f, v));
+                        }
+                        continue;
+                    }
+                    let reason = schema.value_for_turf(vm, &mut eval, Some(id), Some(tile_class), f, v, true, true);
+                    if reason & (UNKNOWN | SHAFT | COMPONENT) != 0 {
+                        other_unsafe = true;
+                        break;
+                    }
+                }
+                if other_unsafe {
+                    skipped += 1;
+                    continue;
+                }
+                if comp_or_trait_in_defaults
+                    && (schema.components_fields.iter().any(|&f| {
+                        vm.heap()
+                            .get(id, f)
+                            .is_some_and(|v| v.truthy() && (v.tag != 0x28 || eval.list_len(v.data) != 0))
+                    }) || schema.traits_fields.iter().any(|&f| {
+                        vm.heap().get(id, f).is_some_and(|v| {
+                            v.tag == 0x28 && eval.list_contains_text(v.data, schema.transparent.unwrap())
+                        })
+                    }))
+                {
+                    skipped += 1;
+                    continue;
+                }
+                if !can_fast_unset {
+                    if listen_pair.is_none() {
+                        listen_pair = listen_fields.iter().find_map(|&f| {
+                            let v = vm.heap().get(id, f)?;
+                            (v.tag != 0).then_some((f, v))
+                        });
+                    }
+                    if sigproc_pair.is_none() {
+                        sigproc_pair = sigproc_fields.iter().find_map(|&f| {
+                            let v = vm.heap().get(id, f)?;
+                            (v.tag != 0).then_some((f, v))
+                        });
+                    }
+                }
+                ext_listeners.clear();
+                ext_targets.clear();
+                let mut safe = true;
+
+                if let Some((_, lv)) = listen_pair {
+                    if lv.tag != 0x28 || !lists.is_live(lv.data) || eval.counts.list(lv.data) != 1 {
+                        safe = false;
+                    } else {
+                        let lid = lv.data;
+                        sig_keys_buf.clear();
+                        if eval.alists.contains(&lid) {
+                            if let Some(a) = eval.assoc.get(lid as usize) {
+                                sig_keys_buf.extend(a.iter().map(|(k, _)| k));
+                            }
+                        } else if let Some(p) = eval.items.get(lid as usize) {
+                            sig_keys_buf.extend_from_slice(p.as_slice());
+                        }
+                        'sigs: for &sig_key in &sig_keys_buf {
+                            if is_text_val(vm, sig_key, &schema.element_detach_ids, "element_detach")
+                                || is_text_val(
+                                    vm,
+                                    sig_key,
+                                    &schema.decal_detached_ids,
+                                    "turf_decal_detached",
+                                )
+                            {
                                 safe = false;
                                 break;
                             }
-                            listeners.extend(items.into_iter().map(|v| v.data));
-                        } else {
-                            safe = false;
-                            break;
-                        }
-                        for listener_id in listeners {
-                            if listener_id == id {
-                                continue;
-                            }
-                            let Some(lclass) = vm.heap().class_of(listener_id) else {
+                            let is_qdel =
+                                is_text_val(vm, sig_key, &schema.qdeleting_ids, "parent_qdeleting");
+                            let lval_opt = eval
+                                .assoc
+                                .get(lid as usize)
+                                .and_then(|a| a.get(lists.key(sig_key)));
+                            let Some(lval) = lval_opt else {
                                 safe = false;
-                                break 'sigs;
+                                break;
                             };
-                            if is_qdel && !schema.safe_detach_elements.contains(&lclass) {
+                            listeners_buf.clear();
+                            if lval.tag == 0x29 {
+                                listeners_buf.push(lval.data);
+                            } else if lval.tag == 0x28 && lists.is_live(lval.data) {
+                                if eval.alists.contains(&lval.data) {
+                                    if let Some(a) = eval.assoc.get(lval.data as usize) {
+                                        for (k, _) in a.iter() {
+                                            if k.tag != 0x29 {
+                                                safe = false;
+                                                break 'sigs;
+                                            }
+                                            listeners_buf.push(k.data);
+                                        }
+                                    }
+                                } else if let Some(p) = eval.items.get(lval.data as usize) {
+                                    for &v in p.as_slice() {
+                                        if v.tag != 0x29 {
+                                            safe = false;
+                                            break 'sigs;
+                                        }
+                                        listeners_buf.push(v.data);
+                                    }
+                                }
+                            } else {
                                 safe = false;
-                                break 'sigs;
+                                break;
                             }
-                            let lsp_val = sigproc_fields.iter().find_map(|&f| {
-                                let v = vm.heap().get(listener_id, f)?;
-                                (v.tag != 0).then_some(v)
-                            });
-                            if let Some(spv) = lsp_val {
-                                if spv.tag != 0x28 || !lists.is_live(spv.data) {
+                            for &listener_id in &listeners_buf {
+                                if listener_id == id {
+                                    continue;
+                                }
+                                let Some(lclass) = vm.heap().class_of(listener_id) else {
+                                    safe = false;
+                                    break 'sigs;
+                                };
+                                if is_qdel && !schema.safe_detach_elements.contains(&lclass) {
                                     safe = false;
                                     break 'sigs;
                                 }
-                                let lsp_id = spv.data;
-                                if let Some(tp_val) = lists.get(lsp_id, Val::object(id)) {
-                                    if tp_val.tag != 0x28
-                                        || !lists.is_live(tp_val.data)
-                                        || lists.is_alist(tp_val.data)
-                                    {
+                                let lsp_val = sigproc_fields.iter().find_map(|&f| {
+                                    let v = vm.heap().get(listener_id, f)?;
+                                    (v.tag != 0).then_some(v)
+                                });
+                                if let Some(spv) = lsp_val {
+                                    if spv.tag != 0x28 || !lists.is_live(spv.data) {
                                         safe = false;
                                         break 'sigs;
                                     }
-                                    let all_in_lookup = lists.with_positions(tp_val.data, |ks| {
-                                        ks.iter().all(|&k| lists.get(lid, k).is_some())
-                                    });
-                                    if !all_in_lookup {
-                                        safe = false;
-                                        break 'sigs;
-                                    }
-                                    if !ext_listeners.contains(&lsp_id) {
-                                        ext_listeners.push(lsp_id);
+                                    let lsp_id = spv.data;
+                                    let tp_opt = eval
+                                        .assoc
+                                        .get(lsp_id as usize)
+                                        .and_then(|a| a.get(lists.key(Val::object(id))));
+                                    if let Some(tp_val) = tp_opt {
+                                        if tp_val.tag != 0x28
+                                            || !lists.is_live(tp_val.data)
+                                            || eval.alists.contains(&tp_val.data)
+                                        {
+                                            safe = false;
+                                            break 'sigs;
+                                        }
+                                        let lid_assoc = eval.assoc.get(lid as usize);
+                                        let all_in_lookup = eval
+                                            .items
+                                            .get(tp_val.data as usize)
+                                            .is_some_and(|ks| {
+                                                ks.as_slice().iter().all(|&k| {
+                                                    lid_assoc.is_some_and(|a| a.get(lists.key(k)).is_some())
+                                                })
+                                            });
+                                        if !all_in_lookup {
+                                            safe = false;
+                                            break 'sigs;
+                                        }
+                                        if !ext_listeners.contains(&lsp_id) {
+                                            ext_listeners.push(lsp_id);
+                                        }
                                     }
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            if safe && let Some((_, sv)) = sigproc_pair {
-                if sv.tag != 0x28 || !lists.is_live(sv.data) || counts.list(sv.data) != 1 {
-                    safe = false;
-                } else {
-                    let sp_id = sv.data;
-                    let targets = lists.items(sp_id);
-                    for tval in targets {
-                        if tval.tag != 0x29 {
-                            safe = false;
-                            break;
+                if safe && let Some((_, sv)) = sigproc_pair {
+                    if sv.tag != 0x28 || !lists.is_live(sv.data) || eval.counts.list(sv.data) != 1 {
+                        safe = false;
+                    } else {
+                        let sp_id = sv.data;
+                        targets_buf.clear();
+                        if eval.alists.contains(&sp_id) {
+                            if let Some(a) = eval.assoc.get(sp_id as usize) {
+                                targets_buf.extend(a.iter().map(|(k, _)| k));
+                            }
+                        } else if let Some(p) = eval.items.get(sp_id as usize) {
+                            targets_buf.extend_from_slice(p.as_slice());
                         }
-                        let tid = tval.data;
-                        if tid == id {
-                            continue;
-                        }
-                        if vm.heap().class_of(tid).is_none() {
-                            safe = false;
-                            break;
-                        }
-                        let Some(tp_val) = lists.get(sp_id, tval) else {
-                            safe = false;
-                            break;
-                        };
-                        if tp_val.tag != 0x28
-                            || !lists.is_live(tp_val.data)
-                            || lists.is_alist(tp_val.data)
-                        {
-                            safe = false;
-                            break;
-                        }
-                        let tl_pair = listen_fields.iter().find_map(|&f| {
-                            let v = vm.heap().get(tid, f)?;
-                            (v.tag != 0).then_some((f, v))
-                        });
-                        if let Some((tl_f, tlv)) = tl_pair {
-                            if tlv.tag != 0x28 || !lists.is_live(tlv.data) {
+                        for &tval in &targets_buf {
+                            if tval.tag != 0x29 {
                                 safe = false;
                                 break;
                             }
-                            let sigs = lists.items(tp_val.data);
-                            ext_targets.push((tid, tl_f, tlv.data, sigs));
+                            let tid = tval.data;
+                            if tid == id {
+                                continue;
+                            }
+                            if vm.heap().class_of(tid).is_none() {
+                                safe = false;
+                                break;
+                            }
+                            let Some(tp_val) = eval
+                                .assoc
+                                .get(sp_id as usize)
+                                .and_then(|a| a.get(lists.key(tval)))
+                            else {
+                                safe = false;
+                                break;
+                            };
+                            if tp_val.tag != 0x28
+                                || !lists.is_live(tp_val.data)
+                                || eval.alists.contains(&tp_val.data)
+                            {
+                                safe = false;
+                                break;
+                            }
+                            let tl_pair = listen_fields.iter().find_map(|&f| {
+                                let v = vm.heap().get(tid, f)?;
+                                (v.tag != 0).then_some((f, v))
+                            });
+                            if let Some((tl_f, tlv)) = tl_pair {
+                                if tlv.tag != 0x28 || !lists.is_live(tlv.data) {
+                                    safe = false;
+                                    break;
+                                }
+                                let sigs = eval
+                                    .items
+                                    .get(tp_val.data as usize)
+                                    .map(|p| p.as_slice().to_vec())
+                                    .unwrap_or_default();
+                                ext_targets.push((tid, tl_f, tlv.data, sigs));
+                            }
                         }
                     }
                 }
-            }
 
-            if !safe {
-                skipped += 1;
-                continue;
-            }
-            for &lsp_id in &ext_listeners {
-                remove_from_sigprocs
-                    .entry(lsp_id)
-                    .or_default()
-                    .push(Val::object(id));
-            }
-            for (tid, tl_f, tl_id, sigs) in ext_targets.drain(..) {
-                let entry = remove_from_lookups.entry((tid, tl_f, tl_id)).or_default();
-                for sig in sigs {
-                    entry.push((sig, Val::object(id)));
+                if !safe {
+                    skipped += 1;
+                    continue;
                 }
-            }
-            accepted.push(TileClear {
-                tile: id,
-                listen_field: listen_pair.map(|(f, _)| f),
-                sigproc_field: sigproc_pair.map(|(f, _)| f),
-            });
+                for &lsp_id in &ext_listeners {
+                    remove_from_sigprocs
+                        .entry(lsp_id)
+                        .or_default()
+                        .push(Val::object(id));
+                }
+                for (tid, tl_f, tl_id, sigs) in ext_targets.drain(..) {
+                    let entry = remove_from_lookups.entry((tid, tl_f, tl_id)).or_default();
+                    for sig in sigs {
+                        entry.push((sig, Val::object(id)));
+                    }
+                }
+                accepted.push(TileClear {
+                    tile: id,
+                    listen_field: listen_pair.map(|(f, _)| f),
+                    sigproc_field: sigproc_pair.map(|(f, _)| f),
+                    fast_unbound: can_fast_unset,
+                });
             }
         }
     }
@@ -993,14 +1218,29 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
     let scrubbed = accepted.len();
+    let mut fast_clears: Vec<(u32, Option<u32>, Option<u32>)> = Vec::new();
+    let mut scrubbed_ids: Vec<u32> = Vec::with_capacity(scrubbed);
     for clear in accepted {
-        if let Some(f) = clear.listen_field {
-            vm.heap().set(clear.tile, f, Val::null());
-        }
-        if let Some(f) = clear.sigproc_field {
-            vm.heap().set(clear.tile, f, Val::null());
+        scrubbed_ids.push(clear.tile);
+        if clear.fast_unbound {
+            fast_clears.push((clear.tile, clear.listen_field, clear.sigproc_field));
+        } else {
+            if let Some(f) = clear.listen_field {
+                vm.heap().set(clear.tile, f, Val::null());
+            }
+            if let Some(f) = clear.sigproc_field {
+                vm.heap().set(clear.tile, f, Val::null());
+            }
         }
     }
+    if !fast_clears.is_empty() {
+        map.scrub_unbound_fields(r.z, &fast_clears);
+    }
+    vm.engine
+        .bands
+        .cleanup
+        .borrow_mut()
+        .apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
         &[
@@ -1036,13 +1276,15 @@ pub(super) fn released(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         return result(0.);
     }
     let mut local = Local { schema: index.schema(), defaults: Default::default(), fields: vec![] };
+    let mut eval = EvalCx::new(vm);
     let contents = vm.world.contents.borrow();
     let first = rect.id(0);
-    if local.flags(vm, map, first, proto.class) != 0 || index.schema().init.iter().any(|&f| {
+    if local.flags(vm, &mut eval, map, first, proto.class) != 0 || index.schema().init.iter().any(|&f| {
         vm.heap().get(first, f).is_some_and(|v| v.as_f32() as u32 & 32 != 0)
     }) {
         return result(0.);
     }
+    drop(eval);
     let rows = if limit.is_some() { (1024 / rect.w).max(1) } else { rect.h };
     let mut y = rect.y;
     while y < rect.y + rect.h {
