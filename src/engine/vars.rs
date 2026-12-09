@@ -207,27 +207,55 @@ impl Bindings {
             {
                 continue;
             }
-            if matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
-                && !targets
+            let col_id = ColumnId(col_idx as u16);
+            let default_matches = schema.classes.iter().flatten().any(|row| {
+                row.members
                     .iter()
-                    .any(|t| column.palette.indices.contains_key(&(t.tag, t.data)))
-            {
+                    .any(|m| m.column == col_id && m.default.is_some_and(|d| targets.contains(&d)))
+            });
+            let palette_matches = !matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
+                || targets
+                    .iter()
+                    .any(|t| column.palette.indices.contains_key(&(t.tag, t.data)));
+            if !palette_matches && !default_matches {
                 continue;
             }
-            let col_id = ColumnId(col_idx as u16);
             for (&base, page) in &column.pages {
                 let tile = is_tile(base);
                 if tile && !include_tiles {
                     continue;
                 }
-                let Some(payload) = &page.payload else { continue };
-                for (word, &changed) in page.changed.iter().enumerate() {
-                    let mut bits = changed & page.present[word];
-                    while bits != 0 {
-                        let i = word * 64 + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let val = payload.get(i, column.kind, &column.palette);
-                        if targets.contains(&val) {
+                if palette_matches
+                    && let Some(payload) = &page.payload
+                {
+                    for (word, &changed) in page.changed.iter().enumerate() {
+                        let mut bits = changed & page.present[word];
+                        while bits != 0 {
+                            let i = word * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let val = payload.get(i, column.kind, &column.palette);
+                            if targets.contains(&val) {
+                                let id = if tile {
+                                    base | (i as u32 & 15) | ((i as u32 & 0xf0) << 6)
+                                } else {
+                                    base | i as u32
+                                };
+                                if let Some(class) = class_of(id)
+                                    && let Some(row) = schema.row(class)
+                                    && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                {
+                                    out.push((id, m.field));
+                                }
+                            }
+                        }
+                    }
+                }
+                if default_matches {
+                    for (word, &present) in page.present.iter().enumerate() {
+                        let mut bits = present & !page.changed[word];
+                        while bits != 0 {
+                            let i = word * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
                             let id = if tile {
                                 base | (i as u32 & 15) | ((i as u32 & 0xf0) << 6)
                             } else {
@@ -236,6 +264,7 @@ impl Bindings {
                             if let Some(class) = class_of(id)
                                 && let Some(row) = schema.row(class)
                                 && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                && m.default.is_some_and(|d| targets.contains(&d))
                             {
                                 out.push((id, m.field));
                             }
@@ -266,25 +295,53 @@ impl Bindings {
             {
                 continue;
             }
-            if matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
-                && !column.palette.values.iter().any(|&v| pred(v))
-            {
+            let col_id = ColumnId(col_idx as u16);
+            let default_matches = schema.classes.iter().flatten().any(|row| {
+                row.members
+                    .iter()
+                    .any(|m| m.column == col_id && m.default.is_some_and(&pred))
+            });
+            let palette_matches = !matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
+                || column.palette.values.iter().any(|&v| pred(v));
+            if !palette_matches && !default_matches {
                 continue;
             }
-            let col_id = ColumnId(col_idx as u16);
             for (&base, page) in &column.pages {
                 let tile = is_tile(base);
                 if tile && !include_tiles {
                     continue;
                 }
-                let Some(payload) = &page.payload else { continue };
-                for (word, &changed) in page.changed.iter().enumerate() {
-                    let mut bits = changed & page.present[word];
-                    while bits != 0 {
-                        let i = word * 64 + bits.trailing_zeros() as usize;
-                        bits &= bits - 1;
-                        let val = payload.get(i, column.kind, &column.palette);
-                        if pred(val) {
+                if palette_matches
+                    && let Some(payload) = &page.payload
+                {
+                    for (word, &changed) in page.changed.iter().enumerate() {
+                        let mut bits = changed & page.present[word];
+                        while bits != 0 {
+                            let i = word * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let val = payload.get(i, column.kind, &column.palette);
+                            if pred(val) {
+                                let id = if tile {
+                                    base | (i as u32 & 15) | ((i as u32 & 0xf0) << 6)
+                                } else {
+                                    base | i as u32
+                                };
+                                if let Some(class) = class_of(id)
+                                    && let Some(row) = schema.row(class)
+                                    && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                {
+                                    out.push((id, m.field));
+                                }
+                            }
+                        }
+                    }
+                }
+                if default_matches {
+                    for (word, &present) in page.present.iter().enumerate() {
+                        let mut bits = present & !page.changed[word];
+                        while bits != 0 {
+                            let i = word * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
                             let id = if tile {
                                 base | (i as u32 & 15) | ((i as u32 & 0xf0) << 6)
                             } else {
@@ -293,6 +350,7 @@ impl Bindings {
                             if let Some(class) = class_of(id)
                                 && let Some(row) = schema.row(class)
                                 && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                && m.default.is_some_and(&pred)
                             {
                                 out.push((id, m.field));
                             }
@@ -1054,6 +1112,28 @@ mod tests {
             assert_eq!(heap.own(owner_a, 5), Some(Val::null()));
             assert_eq!(heap.own(owner_b, 5), Some(other));
             assert_eq!(counts.borrow().object(target.data), 0);
+        });
+    }
+
+    #[test]
+    fn find_holders_finds_explicitly_present_default_values_without_payload() {
+        let bindings = Bindings::default();
+        with_binding_test_heap(&bindings, |heap, counts| {
+            let default_ref = Val::object(heap.alloc(0, &[]));
+            let owner = heap.alloc(0, &[]);
+            bindings.install(schema(ColKind::Palette8, default_ref), 1);
+            // Writing the member's own default sets `present` without allocating `payload` or setting `changed`.
+            heap.set(owner, 5, default_ref);
+            assert_eq!(counts.borrow().object(default_ref.data), 1);
+
+            let mut hits = Vec::new();
+            bindings.find_holders(&[default_ref], |id| heap.class_of(id), &mut hits);
+            assert_eq!(hits, vec![(owner, 5)]);
+            for (h, field) in hits {
+                heap.set(h, field, Val::null());
+            }
+            assert_eq!(heap.own(owner, 5), Some(Val::null()));
+            assert_eq!(counts.borrow().object(default_ref.data), 0);
         });
     }
 }
