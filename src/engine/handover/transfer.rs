@@ -1186,9 +1186,27 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let moved = ms(started);
 
     // 6. Fields, through the same write a game proc's assignment takes.
+    // Writing an atom's `transform` reads the matrix there and then, so what a look is made
+    // of is written first: plain datums, then images, then atoms.
+    let ranks: Vec<u8> = inst
+        .objs
+        .iter()
+        .map(|&id| {
+            if id == NONE {
+                0
+            } else if is_tile(id) || matches!(heap.kind_of(id), 0x08..=0x0b) {
+                2
+            } else {
+                u8::from(heap.class_of(id).is_some_and(|class| cx.vm.is_image_family(class)))
+            }
+        })
+        .collect();
+    let mut write_order: Vec<usize> = (0..objects.len()).collect();
+    write_order.sort_by_key(|&i| ranks.get(i).copied().unwrap_or(0));
     let mut writes = 0u64;
     let mut write_errors: BTreeMap<String, u64> = BTreeMap::new();
-    for (i, o) in objects.iter().enumerate() {
+    for i in write_order {
+        let o = &objects[i];
         let id = inst.objs[i];
         if id == NONE {
             continue;
