@@ -29,7 +29,7 @@ enum Node {
 
 #[derive(Clone, Copy)]
 enum Step {
-    Global(u32),
+    Global(u32, usize),
     Anchor(u32),
     Field(u32),
     Index(u32),
@@ -241,17 +241,16 @@ fn stable_key(k: Val) -> bool {
     matches!(k.tag, NUM | 0x06 | 0x0d | 0x27 | 0x08..=0x0b | 0x20 | 0x26)
 }
 
-/// A path from a global variable (or a named anchor) to each wanted object or list that the
-/// build did not make. Paths through list positions come last: a position is the same in
-/// two worlds only when both filled the list in the same order.
-fn locate(
-    cap: &mut Cap,
+/// How to reach every object and list outside the level from a global variable (or a named
+/// anchor): for each, the step that leads to it and where that step starts. Steps through
+/// list positions are tried last: a position is the same in two worlds only when both filled
+/// the list in the same order. Turfs are not walked through, and nothing inside the level is.
+fn reach(
+    cx: &BridgeCx,
     owned: &HashSet<u32>,
     owned_lists: &HashSet<u32>,
     anchors: &[(String, Val)],
-    wanted: &[Node],
-) -> (Vec<Value>, u64, u64, u64) {
-    let cx = cap.cx;
+) -> HashMap<Node, (Option<Node>, Step)> {
     let heap = cx.frame.heap();
     let lists = cx.frame.lists();
     let node_of = |v: Val| match v.tag {
@@ -260,7 +259,6 @@ fn locate(
         _ => None,
     };
     let mut from: HashMap<Node, (Option<Node>, Step)> = HashMap::new();
-    let mut left: HashSet<Node> = wanted.iter().copied().collect();
     let mut sure: VecDeque<Node> = VecDeque::new();
     let mut by_position: VecDeque<(Node, u32, Node)> = VecDeque::new();
     for (i, (_, v)) in anchors.iter().enumerate() {
@@ -277,19 +275,15 @@ fn locate(
             if let Some(n) = globals.get(slot).copied().and_then(node_of)
                 && !from.contains_key(&n)
             {
-                from.insert(n, (None, Step::Global(name)));
+                from.insert(n, (None, Step::Global(name, slot)));
                 sure.push_back(n);
             }
         }
     }
     let mut fields = Vec::new();
     let mut refs: Vec<(usize, Val)> = Vec::new();
-    'search: loop {
+    loop {
         while let Some(n) = sure.pop_front() {
-            left.remove(&n);
-            if left.is_empty() {
-                break 'search;
-            }
             match n {
                 Node::Obj(id) => {
                     heap.own_fields(id, &mut fields);
@@ -326,15 +320,30 @@ fn locate(
                 }
             }
         }
-        loop {
-            let Some((parent, index, child)) = by_position.pop_front() else { break 'search };
+        let mut more = false;
+        while let Some((parent, index, child)) = by_position.pop_front() {
             if !from.contains_key(&child) {
                 from.insert(child, (Some(parent), Step::Index(index)));
                 sure.push_back(child);
+                more = true;
                 break;
             }
         }
+        if !more {
+            return from;
+        }
     }
+}
+
+/// The file's row for each wanted outside thing: its class and its path, or no path.
+fn name_rows(
+    cap: &mut Cap,
+    from: &HashMap<Node, (Option<Node>, Step)>,
+    anchors: &[(String, Val)],
+    wanted: &[Node],
+) -> (Vec<Value>, u64, u64, u64) {
+    let cx = cap.cx;
+    let heap = cx.frame.heap();
     let (mut found, mut by_index, mut lost) = (0u64, 0u64, 0u64);
     let mut out = Vec::with_capacity(wanted.len());
     for &n in wanted {
@@ -358,7 +367,7 @@ fn locate(
         while let Some(node) = at {
             let (parent, step) = from[&node];
             steps.push(match step {
-                Step::Global(name) => json!(["g", cx.vm.string_of(name)]),
+                Step::Global(name, slot) => json!(["g", cx.vm.string_of(name), slot]),
                 Step::Anchor(i) => json!(["n", anchors[i as usize].0]),
                 Step::Field(field) => json!(["f", cap.field(field)]),
                 Step::Index(i) => {
@@ -394,10 +403,65 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             .collect(),
         None => Vec::new(),
     };
-    let w = walk(cx, &area, marks, &text_list(cx, &spec, "no_follow"));
+    let mut w = walk(cx, &area, marks, &text_list(cx, &spec, "no_follow"));
     let walked = ms(started);
     let heap = cx.frame.heap();
     let lists = cx.frame.lists();
+    // Everything outside the level that a global leads to. A datum or list older than the
+    // build that the level points at and nothing global leads to (a turf's own underlays
+    // list, the components of a body taken from a prepared pool) belongs to the level: it
+    // travels with it. An atom in that position is somewhere else on the map and stays lost.
+    let from = reach(cx, &w.owned, &w.owned_lists, &anchors);
+    let (mut taken_objects, mut taken_lists) = (0u64, 0u64);
+    {
+        let mut frontier: Vec<Node> =
+            w.order.iter().map(|&id| Node::Obj(id)).chain(w.list_order.iter().map(|&l| Node::List(l))).collect();
+        let mut fields = Vec::new();
+        let mut values: Vec<Val> = Vec::new();
+        while let Some(n) = frontier.pop() {
+            values.clear();
+            match n {
+                Node::Obj(id) => {
+                    heap.own_fields(id, &mut fields);
+                    values.extend(fields.iter().map(|&(_, v)| v));
+                }
+                Node::List(l) => {
+                    lists.with_positions(l, |items| values.extend(items.iter().copied().filter(|v| matches!(v.tag, OBJ | LIST))));
+                    for (k, v) in lists.values_of(l) {
+                        values.push(k);
+                        values.push(v);
+                    }
+                }
+            }
+            for &v in &values {
+                match v.tag {
+                    OBJ if !is_tile(v.data)
+                        && !w.owned.contains(&v.data)
+                        && !from.contains_key(&Node::Obj(v.data))
+                        && heap.class_of(v.data).is_some()
+                        && !matches!(heap.kind_of(v.data), 0x08..=0x0b) =>
+                    {
+                        w.owned.insert(v.data);
+                        w.order.push(v.data);
+                        frontier.push(Node::Obj(v.data));
+                        taken_objects += 1;
+                    }
+                    LIST if v.data != NONE
+                        && !w.owned_lists.contains(&v.data)
+                        && !from.contains_key(&Node::List(v.data))
+                        && lists.is_live(v.data) =>
+                    {
+                        w.owned_lists.insert(v.data);
+                        w.list_order.push(v.data);
+                        frontier.push(Node::List(v.data));
+                        taken_lists += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let reached = ms(started);
     let first = &area.0[0];
     let mut cap = Cap {
         cx,
@@ -563,7 +627,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     while ext_rows.len() < cap.exts.len() {
         let base = ext_rows.len();
         let wanted: Vec<Node> = cap.exts[base..].to_vec();
-        let (mut rows, f, i, l) = locate(&mut cap, &w.owned, &w.owned_lists, &anchors, &wanted);
+        let (mut rows, f, i, l) = name_rows(&mut cap, &from, &anchors, &wanted);
         found += f;
         by_index += i;
         lost += l;
@@ -629,13 +693,14 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "lists": w.list_order.len(), "fields": field_count,
         "strings": doc["strings"].as_array().map_or(0, Vec::len), "looks": doc["apps"].as_array().map_or(0, Vec::len),
         "outside": {"named": found, "named_by_position": by_index, "not_named": lost,
-            "lists_by_value": copied, "lists_by_value_items": copied_items},
+            "lists_by_value": copied, "lists_by_value_items": copied_items,
+            "older_datums_taken": taken_objects, "older_lists_taken": taken_lists},
         "registrations": {"fields": doc["in_fields"].as_array().map_or(0, Vec::len),
             "lists": doc["in_lists"].as_array().map_or(0, Vec::len), "list_entries": entry_count,
             "globals": doc["in_globals"].as_array().map_or(0, Vec::len), "sleeping_tasks": sleeping},
         "not_carried": unsupported,
         "bytes": bytes.len(),
-        "ms": {"walk": walked, "encode": encoded - walked, "scan": scanned - encoded, "name": located - scanned,
+        "ms": {"walk": walked, "reach": reached - walked, "encode": encoded - reached, "scan": scanned - encoded, "name": located - scanned,
             "write": ms(started) - located, "total": ms(started)},
     });
     let text = serde_json::to_string(&report).map_err(|e| e.to_string())?;
@@ -784,7 +849,14 @@ impl Inst<'_, '_, '_> {
             let kind = step[0].as_str().unwrap_or("");
             at = match kind {
                 "g" => {
-                    let Some(&slot) = step[1].as_str().and_then(|name| globals.get(name)) else { return Val::null() };
+                    // Two globals can share a name (statics of two procs): the slot says which.
+                    let slot = match step[2].as_u64() {
+                        Some(slot) => slot as usize,
+                        None => match step[1].as_str().and_then(|name| globals.get(name)) {
+                            Some(&slot) => slot,
+                            None => return Val::null(),
+                        },
+                    };
                     cx.frame.world.globals.borrow().get(slot).copied().unwrap_or_else(Val::null)
                 }
                 "n" => step[1].as_str().and_then(|name| anchors.get(name)).copied().unwrap_or_else(Val::null),
