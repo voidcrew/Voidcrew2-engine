@@ -198,6 +198,7 @@ const WALLS: &[&str] = &[
     "/turf/closed/mineral/random/volcanic/voidcrew",
     "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
     "/turf/closed/mineral/random/snow",
+    "/turf/closed/mineral/random/beach",
 ];
 /// The air-finishing path receives a class path without a VM argument.
 pub(crate) fn reviewed(path: &str) -> bool {
@@ -704,7 +705,7 @@ mod image_tests {
             "/turf/open/misc/asteroid/basalt", "/turf/open/misc/asteroid/basalt/lava_land_surface",
             "/turf/open/misc/asteroid/snow/icemoon/breathable",
             "/turf/closed/mineral/random/volcanic/voidcrew", "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
-            "/turf/closed/mineral/random/snow", "/turf/open/floor/plating/mossy_stone",
+            "/turf/closed/mineral/random/snow", "/turf/closed/mineral/random/beach", "/turf/open/floor/plating/mossy_stone",
             "/turf/open/floor/plating/rubble", "/turf/open/floor/plating/tunnel",
             "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface", "/turf/open/misc/asteroid/snow/breathable",
             "/turf/open/misc/asteroid/sand/beach", "/turf/open/misc/asteroid/sand/beach/dense",
