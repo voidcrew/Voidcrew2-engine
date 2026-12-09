@@ -9,6 +9,7 @@
 //! world. Whatever the two steps cannot carry is counted by kind in the result, never hidden.
 use super::{LIST, Marks, NONE, OBJ, class_name, text_list, walk};
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
+use crate::engine::lighting::bridge as lighting;
 use crate::engine::tiles::{is_tile, tile_id, tile_xyz};
 use crate::runtime::{APPEARANCE, AppearanceBits, FROZEN_TRANSFORM, MapMutation, Val, Var, set_loc};
 use serde_json::{Map, Value, json};
@@ -581,6 +582,19 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let pairs: Vec<Value> = lists.values_of(l).into_iter().map(|(k, v)| json!([cap.value(k), cap.value(v)])).collect();
         list_rows.push(json!([u8::from(lists.is_alist(l)), items, pairs]));
     }
+    // The engine's lighting registry is outside the heap: which of the level's tiles take light
+    // and which of its atoms give it.
+    let mut light_sources = Vec::new();
+    let mut light_receivers = Vec::new();
+    for (i, &id) in w.order.iter().enumerate() {
+        if let Some(row) = lighting::handover_source(cx.vm, id) {
+            light_sources.push(json!([i, row]));
+        }
+        if is_tile(id) && lighting::handover_receiver(cx.vm, id) {
+            light_receivers.push(i);
+        }
+    }
+    let light_counts = (light_sources.len(), light_receivers.len());
     let encoded = ms(started);
 
     // Registrations: what outside the level points into it.
@@ -717,6 +731,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "apps": cap.apps,
         "objs": objects,
         "lists": list_rows,
+        "light": {"sources": light_sources, "receivers": light_receivers},
         "ext": ext_rows,
         "in_fields": in_fields,
         "in_lists": in_lists,
@@ -739,6 +754,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "registrations": {"fields": doc["in_fields"].as_array().map_or(0, Vec::len),
             "lists": doc["in_lists"].as_array().map_or(0, Vec::len), "list_entries": entry_count,
             "globals": doc["in_globals"].as_array().map_or(0, Vec::len), "sleeping_tasks": sleeping},
+        "light": {"sources": light_counts.0, "receivers": light_counts.1},
         "not_carried": unsupported,
         "bytes": bytes.len(),
         "ms": {"walk": walked, "reach": reached - walked, "encode": encoded - reached, "scan": scanned - encoded, "name": located - scanned,
@@ -967,7 +983,8 @@ fn path_text(cx: &BridgeCx, row: &Value) -> String {
 }
 
 /// `rd_ho_install(spec)`: `file`, `rects` (the target planes), `time`, `time_fields`,
-/// `anchors`, `skip_fields`.
+/// `anchors`, `skip_fields`, `skip_holders` (a registration whose holder's path contains one
+/// of these texts is left to the caller: placement bookkeeping, registries keyed by time or place).
 pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
     let (area, spec) = super::area_of(cx, args[0])?;
@@ -976,6 +993,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let now = spec.iter().find(|(k, _)| k == "time").map_or(0.0, |(_, v)| f64::from(v.as_f32()));
     let time_fields: HashSet<u32> = text_list(cx, &spec, "time_fields").iter().flat_map(|n| cx.vm.string_ids(n)).collect();
     let skip_fields: HashSet<u32> = text_list(cx, &spec, "skip_fields").iter().flat_map(|n| cx.vm.string_ids(n)).collect();
+    let skip_holders = text_list(cx, &spec, "skip_holders");
     let anchors: HashMap<String, Val> = match spec.iter().find(|(k, _)| k == "anchors") {
         Some((_, v)) => api::assoc_items(cx, *v)?
             .into_iter()
@@ -1025,25 +1043,42 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         f.world.global_vars.entries.iter().map(|&(name, slot, _)| (cx.vm.string_of(name), slot)).collect();
     let mut unresolved: BTreeMap<String, u64> = BTreeMap::new();
     let mut copies: Vec<(u32, &Value)> = Vec::new();
-    for row in rows("ext") {
-        let mut v = inst.resolve(row, &anchors, &globals);
-        if v.tag == 0
-            && let Some(copy) = row.get("copy")
-        {
+    // A path can go through another outside thing (an element's key spells a list by its
+    // reference): resolve until a pass finds nothing new.
+    inst.exts = vec![Val::null(); rows("ext").len()];
+    loop {
+        let mut progress = false;
+        for (i, row) in rows("ext").iter().enumerate() {
+            if inst.exts[i].tag != 0 {
+                continue;
+            }
+            let v = inst.resolve(row, &anchors, &globals);
+            if v.tag != 0 {
+                inst.exts[i] = v;
+                progress = true;
+            }
+        }
+        if !progress {
+            break;
+        }
+    }
+    for (i, row) in rows("ext").iter().enumerate() {
+        if inst.exts[i].tag != 0 {
+            continue;
+        }
+        if let Some(copy) = row.get("copy") {
             // A list that travelled by value.
             let id = lists.create(Vec::new(), copy[0].as_u64() == Some(1));
             copies.push((id, copy));
-            v = Val { tag: LIST, data: id };
+            inst.exts[i] = Val { tag: LIST, data: id };
+            continue;
         }
-        if v.tag == 0 {
-            let what = match row["c"].as_u64() {
-                Some(class) => class_name(cx, class as u32),
-                None if row["icon"].as_bool() == Some(true) => "<icon file made at run time>".to_string(),
-                None => "<list>".to_string(),
-            };
-            *unresolved.entry(what).or_default() += 1;
-        }
-        inst.exts.push(v);
+        let what = match row["c"].as_u64() {
+            Some(class) => class_name(cx, class as u32),
+            None if row["icon"].as_bool() == Some(true) => "<icon file made at run time>".to_string(),
+            None => "<list>".to_string(),
+        };
+        *unresolved.entry(what).or_default() += 1;
     }
     let resolved = ms(started);
 
@@ -1200,12 +1235,36 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             );
         }
     }
+    // The lighting registry: the tiles that take light and the atoms that give it.
+    let light_receivers: Vec<u32> = doc["light"]["receivers"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|i| inst.objs.get(i.as_u64()? as usize).copied())
+        .filter(|&id| id != NONE && is_tile(id))
+        .collect();
+    let light_sources: Vec<(u32, [f32; 10])> = doc["light"]["sources"]
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .filter_map(|row| {
+            let id = inst.objs.get(row[0].as_u64()? as usize).copied().filter(|&id| id != NONE)?;
+            let mut numbers = [0f32; 10];
+            for (slot, n) in numbers.iter_mut().zip(row[1].as_array()?) {
+                *slot = n.as_f64()? as f32;
+            }
+            Some((id, numbers))
+        })
+        .collect();
+    lighting::handover_install(cx, &light_receivers, &light_sources);
     let written = ms(started);
 
     // 7. Registrations outside the level.
     let (mut reg_done, mut reg_same, mut reg_conflict, mut reg_lost) = (0u64, 0u64, 0u64, 0u64);
     // What happened, by the holder's path: [replayed, already there, conflict, holder not found].
     let mut by_holder: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    let mut by_rule: BTreeMap<String, u64> = BTreeMap::new();
+    let skipped = |path: &str| skip_holders.iter().any(|part| path.contains(part.as_str()));
     let ext_rows = rows("ext");
     let ext_values = inst.exts.clone();
     let holder_of = |row: &Value| {
@@ -1215,7 +1274,12 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     for row in rows("in_fields") {
         let (holder, path) = holder_of(row);
         let Some(field) = inst.field(&row[1]) else { continue };
-        let tally = by_holder.entry(format!("{path}.{}", cx.vm.string_of(field))).or_default();
+        let path = format!("{path}.{}", cx.vm.string_of(field));
+        if skipped(&path) {
+            *by_rule.entry(path).or_default() += 1;
+            continue;
+        }
+        let tally = by_holder.entry(path).or_default();
         if holder.tag != OBJ {
             reg_lost += 1;
             tally[3] += 1;
@@ -1256,6 +1320,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     for row in rows("in_lists") {
         let (holder, path) = holder_of(row);
         let entries = row[1].as_array().unwrap_or(&empty);
+        if skipped(&path) {
+            *by_rule.entry(path).or_default() += entries.len() as u64;
+            continue;
+        }
         let tally = by_holder.entry(path).or_default();
         if holder.tag != LIST {
             reg_lost += entries.len() as u64;
@@ -1300,7 +1368,9 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "outside": {"wanted": inst.exts.len(), "lists_by_value": copies.len(),
             "not_found": unresolved.values().sum::<u64>(), "not_found_by_type": to_map(&unresolved)},
         "registrations": {"replayed": reg_done, "already_there": reg_same, "conflict": reg_conflict, "holder_not_found": reg_lost,
-            "globals_skipped": rows("in_globals").len(), "by_holder": by_holder},
+            "globals_skipped": rows("in_globals").len(), "by_holder": by_holder,
+            "left_to_caller": by_rule.values().sum::<u64>(), "left_to_caller_by_holder": to_map(&by_rule)},
+        "light": {"sources": light_sources.len(), "receivers": light_receivers.len()},
         "write_errors": to_map(&write_errors),
         "problems": to_map(&inst.problems),
         "time_shift": time_shift,
