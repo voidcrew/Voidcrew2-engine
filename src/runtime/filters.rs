@@ -154,10 +154,37 @@ impl FilterState {
         self.non_filter_lists.borrow_mut().remove(&id);
     }
 
+    pub(crate) fn forget_lists(&self, ids: &[u32]) {
+        let mut fl = self.filter_lists.borrow_mut();
+        if !fl.is_empty() {
+            for &id in ids {
+                fl.remove(&id);
+            }
+        }
+        drop(fl);
+        let mut nfl = self.non_filter_lists.borrow_mut();
+        if !nfl.is_empty() {
+            for &id in ids {
+                nfl.remove(&id);
+            }
+        }
+    }
+
     /// Detached status must survive while a filter value is live.
     pub(crate) fn forget_object(&self, id: u32) {
         self.owners.borrow_mut().remove(&id);
         self.detached.borrow_mut().remove(&id);
+    }
+
+    pub(crate) fn active_owners(&self) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        for &owner in self.owners.borrow().values() {
+            out.insert(owner);
+        }
+        for &owner in self.filter_lists.borrow().values() {
+            out.insert(owner);
+        }
+        out
     }
 
     /// Forget that filter objects `ids` belong to an atom (removed or replaced).
@@ -500,6 +527,32 @@ impl Vm<'_> {
             self.world.filters.detach(&self.lists().positional_items(list.data));
             self.lists().clear(list.data);
             self.world.filters.forget_list(list.data);
+        }
+    }
+
+    pub(super) fn forget_owned_filters_in(&self, rect: crate::engine::level::Rect) {
+        let matched: Vec<(u32, u32)> = {
+            let lists = self.world.filters.filter_lists.borrow();
+            if lists.is_empty() {
+                return;
+            }
+            lists.iter()
+                .filter(|&(_, &owner)| rect.contains(owner))
+                .map(|(&list, &owner)| (list, owner))
+                .collect()
+        };
+        if matched.is_empty() {
+            return;
+        }
+        let field = self.special_list_ids()[3];
+        for (list, owner) in matched {
+            if self.heap().own(owner, field) == Some(Val { tag: 0x28, data: list })
+                && self.world.filters.filter_lists.borrow().get(&list) == Some(&owner)
+            {
+                self.world.filters.detach(&self.lists().positional_items(list));
+                self.lists().clear(list);
+                self.world.filters.forget_list(list);
+            }
         }
     }
 

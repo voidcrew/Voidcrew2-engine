@@ -30,6 +30,18 @@ impl Journal {
             pending.extend(owners);
         }
     }
+    pub(crate) fn list_writes(&self, ids: &[u32]) {
+        let mut c = self.changes.borrow_mut();
+        let Changes { pending, lists, .. } = &mut *c;
+        if lists.is_empty() {
+            return;
+        }
+        for &id in ids {
+            if let Some(owners) = lists.get(&id) {
+                pending.extend(owners);
+            }
+        }
+    }
     pub(crate) fn object_write(&self, id: u32, field: Option<u32>) {
         let mut c = self.changes.borrow_mut();
         if field.is_none_or(|f| self.tile_fields.contains(&f)) || c.special.contains(&id) {
@@ -72,6 +84,7 @@ struct TileCensus {
     dims: (u16, u16, u16),
     pending: VecDeque<Rect>,
     offset: usize,
+    sparse: Vec<u32>,
 }
 
 impl TileCensus {
@@ -86,6 +99,7 @@ impl TileCensus {
         if small_plane_resized || w < old_w || h < old_h || d < old_d {
             self.pending.clear();
             self.offset = 0;
+            self.sparse.clear();
             (old_w, old_h, old_d) = (0, 0, 0);
         }
         if w == 0 || h == 0 {
@@ -116,6 +130,40 @@ impl TileCensus {
         }
         Some(id)
     }
+
+    fn next_in_sync(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Option<u32> {
+        if let Some(id) = self.sparse.pop() {
+            return Some(id);
+        }
+        while let Some(&rect) = self.pending.front() {
+            if self.offset == 0 {
+                let bindings_or_images = tiles
+                    .bindings
+                    .any_tile_column_has_field(|f| roots.contains_key(&f))
+                    || tiles.any_image_has_field(|f| roots.contains_key(&f));
+                if !bindings_or_images {
+                    let has_default = tiles.level_may_have(rect.z, |c| {
+                        vm.world
+                            .class_defaults
+                            .get(c as usize)
+                            .is_some_and(|d| {
+                                d.iter().any(|&(f, v)| roots.contains_key(&f) && v.truthy())
+                            })
+                    });
+                    if !has_default {
+                        self.pending.pop_front();
+                        tiles.unbound_fields_in(rect, &mut self.sparse);
+                        if let Some(id) = self.sparse.pop() {
+                            return Some(id);
+                        }
+                        continue;
+                    }
+                }
+            }
+            return self.next();
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +184,81 @@ pub(crate) struct Index {
 impl Index {
     pub(super) fn schema(&self) -> &Schema {
         self.schema.as_ref().unwrap()
+    }
+
+    pub(super) fn ensure_init(&mut self, vm: &Vm) {
+        if vm.world.ref_counts.borrow().cleanup.is_none() || self.schema.is_none() {
+            self.init(vm);
+        }
+    }
+
+    /// Update the reverse index in place for tiles whose signal fields were
+    /// natively scrubbed, avoiding redundant rescanning of tens of thousands
+    /// of now-empty tiles during `rd_cleanup_sync`.
+    pub(super) fn apply_scrubbed_tiles(&mut self, vm: &Vm, z: u16, tile_ids: &[u32]) {
+        if tile_ids.is_empty() || self.schema.is_none() {
+            return;
+        }
+        let Some(tiles) = vm.world.tiles.as_deref() else { return };
+        let scan_owner = self.scan.as_ref().and_then(|s| s.owner);
+        let fast_unbound_only = !tiles.bindings.any_tile_column_has_field(|f| self.roots.contains_key(&f))
+            && !tiles.any_image_has_field(|f| self.roots.contains_key(&f))
+            && !tiles.level_may_have(z, |c| {
+                vm.world
+                    .class_defaults
+                    .get(c as usize)
+                    .is_some_and(|d| d.iter().any(|&(f, v)| self.roots.contains_key(&f) && v.truthy()))
+            });
+        let lists = vm.lists();
+        let mut scratch = Vec::new();
+        let mut journal = self.journal.changes.borrow_mut();
+        let watch = &tiles.band_watch;
+        let watch_checked = watch.checked();
+        for &id in tile_ids {
+            if scan_owner == Some(id) {
+                continue;
+            }
+            let has_other_root = if fast_unbound_only {
+                tiles.unbound_fields_of(id, &mut scratch);
+                scratch.iter().any(|&(f, v)| {
+                    self.roots.contains_key(&f)
+                        && v.truthy()
+                        && (v.tag != 0x28 || lists.len(v.data) != 0)
+                })
+            } else {
+                self.roots.keys().any(|&f| {
+                    vm.heap()
+                        .get(id, f)
+                        .is_some_and(|v| v.truthy() && (v.tag != 0x28 || lists.len(v.data) != 0))
+                })
+            };
+            if has_other_root {
+                continue;
+            }
+            let owner = Some(id);
+            journal.pending.remove(&owner);
+            if let Some(old) = self.by_owner.remove(&owner) {
+                for list in old.lists {
+                    if let Some(owners) = journal.lists.get_mut(&list) {
+                        owners.remove(&owner);
+                        if owners.is_empty() {
+                            journal.lists.remove(&list);
+                        }
+                    }
+                }
+                for (tile, f, flag) in old.targets {
+                    if watch_checked {
+                        watch.write_field(tile, Some(f), Some(Val::object(id)));
+                    }
+                    if let Some(edges) = self.by_tile.get_mut(&tile) {
+                        edges.remove(&(owner, f, flag));
+                        if edges.is_empty() {
+                            self.by_tile.remove(&tile);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn init(&mut self, vm: &Vm) {
@@ -192,7 +315,7 @@ impl Index {
             let owner = if self.objects < vm.heap().arena_len() {
                 self.objects += 1;
                 Some(self.objects - 1)
-            } else if let Some(id) = self.cells.next() {
+            } else if let Some(id) = self.cells.next_in_sync(vm, tiles, &self.roots) {
                 Some(id)
             } else if let Some(owner) = self.journal.changes.borrow_mut().pending.pop_first() {
                 owner
@@ -278,7 +401,7 @@ impl Index {
         let owner = scan.owner;
         let mut journal = self.journal.changes.borrow_mut();
         let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
-        for edge in 0..32 {
+        for edge in 0..256 {
             if let Some(list) = scan.old.lists.pop_first() {
                 let owners = journal.lists.get_mut(&list).unwrap();
                 owners.remove(&owner);

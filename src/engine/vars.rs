@@ -2,8 +2,9 @@
 //! null) from an inherited value. Only chunks containing non-default writes
 //! allocate a typed payload. Column IDs are stable for the life of this world.
 use crate::engine::bridge::{self, BridgeCx, BridgeEntry, BridgeOut, BridgeResult};
-use crate::engine::tiles::{TileMap, is_tile};
-use crate::runtime::{Val, class_default_value};
+use crate::engine::level::Rect;
+use crate::engine::tiles::{TileMap, is_tile, tile_id};
+use crate::runtime::{Val, class_default_value, refcount::counted};
 use std::cell::{Cell, OnceCell};
 use crate::engine::phase::{PhaseCell, FrozenToken};
 use std::collections::{HashMap, HashSet};
@@ -51,6 +52,8 @@ struct Class {
 struct Schema {
     names: HashMap<String, ColumnId>,
     kinds: Vec<(ColKind, bool)>,
+    has_tracked_default: Vec<bool>,
+    column_fields: Vec<Vec<u32>>,
     classes: Vec<Option<Box<Class>>>,
     declarations: HashSet<(u32, ColumnId)>,
 }
@@ -73,6 +76,15 @@ pub(crate) struct Bindings {
     flags: OnceCell<Box<[Cell<bool>]>>,
     schema: PhaseCell<Schema>,
     data: PhaseCell<Vec<Column>>,
+}
+
+#[derive(Default)]
+pub(crate) struct DroppedPages(Vec<Page>);
+
+impl DroppedPages {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
 }
 
 impl Bindings {
@@ -257,14 +269,362 @@ impl Bindings {
         }
     }
 
+    pub(crate) fn any_tile_column_has_field(&self, predicate: impl Fn(u32) -> bool) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let schema = self.schema.borrow();
+        schema.column_fields.iter().enumerate().any(|(i, fields)| {
+            schema.kinds[i].1 && fields.iter().any(|&f| predicate(f))
+        })
+    }
+
+    /// Clear all tile-bound columns across `rect` a 16x16 page at a time,
+    /// skipping scalar columns with no tracked defaults and avoiding per-tile
+    /// hash lookups on aligned chunks.
+    pub(crate) fn clear_tile_rect(
+        &self,
+        rect: Rect,
+        class_of: impl Fn(u32) -> u32,
+        release: impl FnMut(u32, Val),
+    ) {
+        self.clear_tile_rect_into(rect, class_of, release, None);
+    }
+
+    pub(crate) fn clear_tile_rect_into(
+        &self,
+        rect: Rect,
+        class_of: impl Fn(u32) -> u32,
+        mut release: impl FnMut(u32, Val),
+        mut dropped: Option<&mut DroppedPages>,
+    ) {
+        if !self.active() {
+            return;
+        }
+        let schema = self.schema.borrow();
+        let mut columns = self.data.borrow_mut();
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        let (cx0, cx1) = (left / 16, right.div_ceil(16));
+        let (cy0, cy1) = (bottom / 16, top.div_ceil(16));
+        for (col_idx, column) in columns.iter_mut().enumerate() {
+            if !schema.kinds[col_idx].1 || column.pages.is_empty() {
+                continue;
+            }
+            let tracked_default = schema.has_tracked_default[col_idx];
+            let is_scalar = matches!(
+                column.kind,
+                ColKind::Bit | ColKind::U8 | ColKind::U16 | ColKind::U32 | ColKind::F32
+            );
+            let is_palette = matches!(column.kind, ColKind::Palette8 | ColKind::Palette16);
+            let col_id = ColumnId(col_idx as u16);
+            for cy in cy0..cy1 {
+                let y0 = usize::from(bottom.saturating_sub(cy * 16));
+                let y1 = usize::from((top - cy * 16).min(16));
+                for cx in cx0..cx1 {
+                    let x0 = usize::from(left.saturating_sub(cx * 16));
+                    let x1 = usize::from((right - cx * 16).min(16));
+                    let base = tile_id(cx * 16 + 1, cy * 16 + 1, rect.z);
+                    if (x0, y0, x1, y1) == (0, 0, 16, 16) {
+                        let Some(page) = column.pages.remove(&base) else { continue };
+                        if is_scalar && !tracked_default {
+                            if page.payload.is_some()
+                                && let Some(out) = dropped.as_deref_mut()
+                            {
+                                out.0.push(page);
+                            }
+                            continue;
+                        }
+                        if tracked_default {
+                            for w in 0..4 {
+                                let mut bits = page.present[w] & !page.changed[w];
+                                while bits != 0 {
+                                    let i = w * 64 + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let id = page_tile_id(base, i);
+                                    if let Some(row) = schema.row(class_of(id))
+                                        && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                        && let Some(v) = m.default
+                                        && counted::tracked(v)
+                                    {
+                                        release(id, v);
+                                    }
+                                }
+                            }
+                        }
+                        if !is_scalar
+                            && let Some(payload) = &page.payload
+                        {
+                            for w in 0..4 {
+                                let mut bits = page.present[w] & page.changed[w];
+                                while bits != 0 {
+                                    let i = w * 64 + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let v = payload.get(i, column.kind, &column.palette);
+                                    if is_palette {
+                                        column.palette.release(v);
+                                    }
+                                    if counted::tracked(v) {
+                                        release(page_tile_id(base, i), v);
+                                    }
+                                }
+                            }
+                        }
+                        if page.payload.is_some()
+                            && let Some(out) = dropped.as_deref_mut()
+                        {
+                            out.0.push(page);
+                        }
+                    } else {
+                        let Some(page) = column.pages.get_mut(&base) else { continue };
+                        let sub = page_mask(x0, y0, x1, y1);
+                        if tracked_default {
+                            for w in 0..4 {
+                                let mut bits = page.present[w] & !page.changed[w] & sub[w];
+                                while bits != 0 {
+                                    let i = w * 64 + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let id = page_tile_id(base, i);
+                                    if let Some(row) = schema.row(class_of(id))
+                                        && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                        && let Some(v) = m.default
+                                        && counted::tracked(v)
+                                    {
+                                        release(id, v);
+                                    }
+                                }
+                            }
+                        }
+                        if !is_scalar
+                            && let Some(payload) = &page.payload
+                        {
+                            for w in 0..4 {
+                                let mut bits = page.present[w] & page.changed[w] & sub[w];
+                                while bits != 0 {
+                                    let i = w * 64 + bits.trailing_zeros() as usize;
+                                    bits &= bits - 1;
+                                    let v = payload.get(i, column.kind, &column.palette);
+                                    if is_palette {
+                                        column.palette.release(v);
+                                    }
+                                    if counted::tracked(v) {
+                                        release(page_tile_id(base, i), v);
+                                    }
+                                }
+                            }
+                        }
+                        for w in 0..4 {
+                            page.present[w] &= !sub[w];
+                            page.changed[w] &= !sub[w];
+                        }
+                        if page.present == [0; 4] {
+                            if let Some(removed) = column.pages.remove(&base)
+                                && removed.payload.is_some()
+                                && let Some(out) = dropped.as_deref_mut()
+                            {
+                                out.0.push(removed);
+                            }
+                        } else if page.changed == [0; 4] {
+                            page.payload = None;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit present cells of one tile column in `rect`. Stops early if `visit` returns true.
+    pub(crate) fn visit_tile_col_rect(
+        &self,
+        rect: Rect,
+        col: ColumnId,
+        class_of: impl Fn(u32) -> Option<u32>,
+        mut visit: impl FnMut(u32, Val) -> bool,
+    ) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let schema = self.schema.borrow();
+        let columns = self.data.borrow();
+        let col_idx = usize::from(col.0);
+        let Some(column) = columns.get(col_idx) else { return false };
+        if !schema.kinds[col_idx].1 || column.pages.is_empty() {
+            return false;
+        }
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        let (cx0, cx1) = (left / 16, right.div_ceil(16));
+        let (cy0, cy1) = (bottom / 16, top.div_ceil(16));
+        for cy in cy0..cy1 {
+            let y0 = usize::from(bottom.saturating_sub(cy * 16));
+            let y1 = usize::from((top - cy * 16).min(16));
+            for cx in cx0..cx1 {
+                let x0 = usize::from(left.saturating_sub(cx * 16));
+                let x1 = usize::from((right - cx * 16).min(16));
+                let base = tile_id(cx * 16 + 1, cy * 16 + 1, rect.z);
+                let Some(page) = column.pages.get(&base) else { continue };
+                let sub = if (x0, y0, x1, y1) == (0, 0, 16, 16) {
+                    [u64::MAX; 4]
+                } else {
+                    page_mask(x0, y0, x1, y1)
+                };
+                if let Some(payload) = &page.payload {
+                    for w in 0..4 {
+                        let mut bits = page.present[w] & page.changed[w] & sub[w];
+                        while bits != 0 {
+                            let i = w * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let v = payload.get(i, column.kind, &column.palette);
+                            if visit(page_tile_id(base, i), v) {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                if schema.has_tracked_default[col_idx] {
+                    for w in 0..4 {
+                        let mut bits = page.present[w] & !page.changed[w] & sub[w];
+                        while bits != 0 {
+                            let i = w * 64 + bits.trailing_zeros() as usize;
+                            bits &= bits - 1;
+                            let id = page_tile_id(base, i);
+                            if let Some(class) = class_of(id)
+                                && let Some(row) = schema.row(class)
+                                && let Some(m) = row.members.iter().find(|m| m.column == col)
+                                && let Some(v) = m.default
+                                && visit(id, v)
+                            {
+                                return true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Visit bound tile column values in `rect` that could yield cleanup obligations.
+    /// Skips scalar non-reason columns and palette columns whose live entries are all safe.
+    pub(crate) fn visit_tile_rect_obligations(
+        &self,
+        rect: Rect,
+        is_reason_field: impl Fn(u32) -> bool,
+        palette_val_unsafe: impl Fn(&[u32], Val) -> bool,
+        class_of: impl Fn(u32) -> Option<u32>,
+        mut visit: impl FnMut(u32, u32, Val),
+    ) {
+        if !self.active() {
+            return;
+        }
+        let schema = self.schema.borrow();
+        let columns = self.data.borrow();
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        let (cx0, cx1) = (left / 16, right.div_ceil(16));
+        let (cy0, cy1) = (bottom / 16, top.div_ceil(16));
+        for (col_idx, column) in columns.iter().enumerate() {
+            if !schema.kinds[col_idx].1 || column.pages.is_empty() {
+                continue;
+            }
+            let fields = &schema.column_fields[col_idx];
+            let is_reason = fields.iter().any(|&f| is_reason_field(f));
+            let tracked_default = schema.has_tracked_default[col_idx];
+            let is_scalar = matches!(
+                column.kind,
+                ColKind::Bit | ColKind::U8 | ColKind::U16 | ColKind::U32 | ColKind::F32
+            );
+            if !is_reason && is_scalar && !tracked_default {
+                continue;
+            }
+            if !is_reason
+                && !tracked_default
+                && matches!(column.kind, ColKind::Palette8 | ColKind::Palette16)
+                && !column
+                    .palette
+                    .values
+                    .iter()
+                    .any(|&(v, count)| count != 0 && palette_val_unsafe(fields, v))
+            {
+                continue;
+            }
+            let single_field = (fields.len() == 1).then(|| fields[0]);
+            let col_id = ColumnId(col_idx as u16);
+            for cy in cy0..cy1 {
+                let y0 = usize::from(bottom.saturating_sub(cy * 16));
+                let y1 = usize::from((top - cy * 16).min(16));
+                for cx in cx0..cx1 {
+                    let x0 = usize::from(left.saturating_sub(cx * 16));
+                    let x1 = usize::from((right - cx * 16).min(16));
+                    let base = tile_id(cx * 16 + 1, cy * 16 + 1, rect.z);
+                    let Some(page) = column.pages.get(&base) else { continue };
+                    let sub = if (x0, y0, x1, y1) == (0, 0, 16, 16) {
+                        [u64::MAX; 4]
+                    } else {
+                        page_mask(x0, y0, x1, y1)
+                    };
+                    if let Some(payload) = &page.payload {
+                        for w in 0..4 {
+                            let mut bits = page.present[w] & page.changed[w] & sub[w];
+                            while bits != 0 {
+                                let i = w * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let v = payload.get(i, column.kind, &column.palette);
+                                if !is_reason && !matches!(v.tag, 0x28 | 0x29) {
+                                    continue;
+                                }
+                                let id = page_tile_id(base, i);
+                                let field = single_field.or_else(|| {
+                                    let class = class_of(id)?;
+                                    schema.row(class)?.members.iter().find(|m| m.column == col_id).map(|m| m.field)
+                                });
+                                if let Some(f) = field {
+                                    visit(id, f, v);
+                                }
+                            }
+                        }
+                    }
+                    if is_reason || tracked_default {
+                        for w in 0..4 {
+                            let mut bits = page.present[w] & !page.changed[w] & sub[w];
+                            while bits != 0 {
+                                let i = w * 64 + bits.trailing_zeros() as usize;
+                                bits &= bits - 1;
+                                let id = page_tile_id(base, i);
+                                if let Some(class) = class_of(id)
+                                    && let Some(row) = schema.row(class)
+                                    && let Some(m) = row.members.iter().find(|m| m.column == col_id)
+                                    && let Some(v) = m.default
+                                {
+                                    visit(id, m.field, v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn install(&self, mut schema: Schema, class_count: usize) {
         let flags = self
             .flags
             .get_or_init(|| (0..class_count).map(|_| Cell::new(false)).collect());
+        schema.has_tracked_default = vec![false; schema.kinds.len()];
+        schema.column_fields = vec![Vec::new(); schema.kinds.len()];
         for (id, row) in schema.classes.iter_mut().enumerate() {
             if let Some(row) = row {
                 row.aliases.sort_unstable_by_key(|&(field, _)| field);
                 flags[id].set(true);
+                for m in &row.members {
+                    let ci = usize::from(m.column.0);
+                    if m.default.is_some_and(counted::tracked) {
+                        schema.has_tracked_default[ci] = true;
+                    }
+                    if !schema.column_fields[ci].contains(&m.field) {
+                        schema.column_fields[ci].push(m.field);
+                    }
+                }
             }
         }
         let mut columns = self.data.borrow_mut();
@@ -283,6 +643,21 @@ fn address(id: u32) -> (u32, usize) {
     } else {
         (id & !255, (id & 255) as usize)
     }
+}
+
+#[inline]
+fn page_tile_id(base: u32, i: usize) -> u32 {
+    let i = i as u32;
+    base | (i & 15) | ((i & 0xf0) << 6)
+}
+
+fn page_mask(x0: usize, y0: usize, x1: usize, y1: usize) -> Mask {
+    let mut mask = [0u64; 4];
+    let row = ((1u64 << (x1 - x0)) - 1) << x0;
+    for y in y0..y1 {
+        mask[y / 4] |= row << ((y % 4) * 16);
+    }
+    mask
 }
 
 type Mask = [u64; 4];
@@ -699,6 +1074,8 @@ mod tests {
         Schema {
             names: HashMap::from([("sample".into(), m.column)]),
             kinds: vec![(kind, true)],
+            has_tracked_default: Vec::new(),
+            column_fields: Vec::new(),
             classes: vec![Some(Box::new(Class {
                 aliases: vec![(55, 0), (5, 0)],
                 members: vec![m],
