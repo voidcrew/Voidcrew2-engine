@@ -3662,7 +3662,7 @@ impl Server {
             }
             self.flush_vm_object_deltas(vm);
         }
-        self.resolve_pending_vis_zs(vm);
+        self.resolve_pending_vis_zs(vm, None);
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
@@ -5907,45 +5907,143 @@ impl Server {
         }
     }
 
-    fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>) {
+    fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>, extra_z: Option<u16>) {
         if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
             return;
         }
-        let mut needed_zs = Vec::new();
-        for holder in self.vis.holders.values() {
-            if let VisPlace::Turf(_, _, z) = holder.place
-                && self.pending_objects.contains_key(&z)
-                && !needed_zs.contains(&z)
-            {
-                needed_zs.push(z);
-            }
-            for item in &holder.items {
-                match *item {
-                    VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
-                        if !needed_zs.contains(&z) {
-                            needed_zs.push(z);
+        if self.capture_dir.is_some() {
+            let mut needed_zs = Vec::new();
+            for holder in self.vis.holders.values() {
+                if let VisPlace::Turf(_, _, z) = holder.place
+                    && self.pending_objects.contains_key(&z)
+                    && !needed_zs.contains(&z)
+                {
+                    needed_zs.push(z);
+                }
+                for item in &holder.items {
+                    match *item {
+                        VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
+                            if !needed_zs.contains(&z) {
+                                needed_zs.push(z);
+                            }
                         }
-                    }
-                    VisEntry::Movable(id) => {
-                        if let Some(&z) = self.pending_object_z.get(&id)
-                            && !needed_zs.contains(&z)
-                        {
-                            needed_zs.push(z);
+                        VisEntry::Movable(id) => {
+                            if let Some(&z) = self.pending_object_z.get(&id)
+                                && !needed_zs.contains(&z)
+                            {
+                                needed_zs.push(z);
+                            }
                         }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
+            needed_zs.sort_unstable();
+            for z in needed_zs {
+                self.resolve_pending_objects_for_z(vm, z);
+            }
+            return;
         }
-        needed_zs.sort_unstable();
-        for z in needed_zs {
-            self.resolve_pending_objects_for_z(vm, z);
+        // Only resolve pending z-levels reachable from a viewer's active z-levels
+        // or HUD/self/held movables. Unviewed levels (e.g. a newly built stacked
+        // planet whose stairs add vis_contents) stay deferred until viewed.
+        loop {
+            let mut active_zs: HashSet<u16> = extra_z.into_iter().collect();
+            let mut queue: Vec<u32> = Vec::new();
+            for c in &self.clients {
+                active_zs.insert(c.player_z);
+                if let Some(v) = &c.view { active_zs.insert(v.z); }
+                if let Some(v) = &c.view_sent { active_zs.insert(v.z); }
+                if let Some((_, _, cz, _, _)) = c.cache { active_zs.insert(cz); }
+                if let Some(id) = c.self_mob
+                    && let Some(holders) = self.vis.by_movable.get(&id)
+                {
+                    queue.extend_from_slice(holders);
+                }
+                for &id in c.hud_by_object.keys() {
+                    if let Some(holders) = self.vis.by_movable.get(&id) {
+                        queue.extend_from_slice(holders);
+                    }
+                }
+                for &id in c.held_by_object.keys() {
+                    if let Some(holders) = self.vis.by_movable.get(&id) {
+                        queue.extend_from_slice(holders);
+                    }
+                }
+            }
+            for &z in &active_zs {
+                queue.extend(
+                    self.vis
+                        .turfs
+                        .range((z, 0, 0, 0)..=(z, u16::MAX, u16::MAX, u32::MAX))
+                        .map(|&(_, _, _, id)| id),
+                );
+            }
+            if let Some(world) = self.world.as_ref() {
+                for (&obj, holders) in &self.vis.by_movable {
+                    if world.objects.get(obj).is_some_and(|o| active_zs.contains(&o.z)) {
+                        queue.extend_from_slice(holders);
+                    }
+                }
+            }
+            let mut needed_zs = Vec::new();
+            let mut visited: HashSet<u32> = HashSet::new();
+            while let Some(id) = queue.pop() {
+                if !visited.insert(id) {
+                    continue;
+                }
+                let Some(holder) = self.vis.holders.get(&id) else {
+                    continue;
+                };
+                if let VisPlace::Turf(_, _, z) = holder.place
+                    && self.pending_objects.contains_key(&z)
+                    && !needed_zs.contains(&z)
+                {
+                    needed_zs.push(z);
+                }
+                for item in &holder.items {
+                    match *item {
+                        VisEntry::Turf { x, y, z, .. } => {
+                            if self.pending_objects.contains_key(&z) && !needed_zs.contains(&z) {
+                                needed_zs.push(z);
+                            }
+                            queue.extend(
+                                self.vis
+                                    .turfs
+                                    .range((z, y, x, 0)..=(z, y, x, u32::MAX))
+                                    .map(|&(_, _, _, hid)| hid),
+                            );
+                        }
+                        VisEntry::Movable(child) => {
+                            if let Some(&z) = self.pending_object_z.get(&child)
+                                && !needed_zs.contains(&z)
+                            {
+                                needed_zs.push(z);
+                            }
+                            if let Some(holders) = self.vis.by_movable.get(&child) {
+                                queue.extend_from_slice(holders);
+                            }
+                        }
+                        VisEntry::Other => {}
+                    }
+                }
+            }
+            if needed_zs.is_empty() {
+                break;
+            }
+            needed_zs.sort_unstable();
+            for z in needed_zs {
+                self.resolve_pending_objects_for_z(vm, z);
+            }
+            if self.pending_objects.is_empty() {
+                break;
+            }
         }
     }
 
     fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
         self.resolve_pending_objects_for_z(vm, z);
-        self.resolve_pending_vis_zs(vm);
+        self.resolve_pending_vis_zs(vm, Some(z));
         if !self.pending_tiles.any() { return; }
         let Some(world) = self.world.as_ref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
