@@ -992,6 +992,31 @@ impl Vm<'_> {
         expired
     }
 
+    /// Sparse equivalent of `forget_object` + vis/dir_set scrub across a tile
+    /// rectangle being replaced. Tile ids never inhabit arena-only stores
+    /// (range_members, wire_images, filters proxy owners, regex/db/savefile/builtin),
+    /// and lighting for `rect` is already cleared by `light_replace_region`.
+    pub(crate) fn forget_tile_rect(&self, rect: crate::engine::level::Rect) {
+        self.appearances.borrow_mut().forget_snapshots_in(rect);
+        self.forget_animation_targets_in(rect);
+        self.forget_owned_filters_in(rect);
+        if !self.lifecycle.walks.borrow().is_empty() {
+            self.lifecycle.walks.borrow_mut().retain(|&mover, walk| {
+                !rect.contains(mover) && !(walk.target.tag == 0x29 && rect.contains(walk.target.data))
+            });
+        }
+        self.world.dir_set.forget_rect(rect);
+        self.world.ref_counts.borrow_mut().forget_finalizers_in(rect);
+        let vis_ids = self.world.contents.borrow().vis.ids_in(rect);
+        for id in vis_ids {
+            self.vis_forget(id);
+        }
+        let view_ids: Vec<u32> = self.world.contents.borrow().atom_view_owners().filter(|&id| rect.contains(id)).collect();
+        for id in view_ids {
+            self.contents_view_forget(id);
+        }
+    }
+
     pub(crate) fn contents_view_forget(&self, id: u32) -> Option<Val> {
         let view = self.world.contents.borrow_mut().forget_view(id)?;
         self.lists().expire_empty_view(view);

@@ -636,6 +636,27 @@ impl Lists<'_> {
         read(self.items.borrow().get(id as usize).map(Positions::as_slice).unwrap_or_default())
     }
 
+    /// True when every positional item and every association key and value
+    /// satisfies `pred`, without allocating.
+    pub(crate) fn all_entries(&self, id: u32, mut pred: impl FnMut(Val) -> bool) -> bool {
+        let items = self.items.borrow();
+        if let Some(pos) = items.get(id as usize)
+            && !pos.as_slice().iter().copied().all(&mut pred)
+        {
+            return false;
+        }
+        drop(items);
+        let assoc = self.assoc.borrow();
+        if let Some(tree) = assoc.get(id as usize) {
+            for (k, v) in tree.iter() {
+                if !pred(k) || !pred(v) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
     /// Visit physical positions and both sides of associations in bounded
     /// slices. A caller that interleaves writes must journal them and rescan.
     pub(crate) fn reference_page(

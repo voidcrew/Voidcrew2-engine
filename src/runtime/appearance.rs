@@ -370,6 +370,54 @@ impl DirSet {
             preserve_dir: self.preserve_dir.borrow().contains(&object),
         }
     }
+
+    pub(crate) fn has_bits_in(&self, rect: crate::engine::level::Rect) -> bool {
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        for set in [&self.visible, &self.dir_valid, &self.preserve_dir] {
+            let set = set.borrow();
+            if set.is_empty() {
+                continue;
+            }
+            let hit = if set.len() < area {
+                set.iter().any(|&id| rect.contains(id))
+            } else {
+                rect.ids().any(|id| set.contains(&id))
+            };
+            if hit {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn forget_rect(&self, rect: crate::engine::level::Rect) {
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        for set in [&self.visible, &self.dir_valid, &self.preserve_dir] {
+            let len = set.borrow().len();
+            if len == 0 {
+                continue;
+            }
+            let mut set = set.borrow_mut();
+            if len < area {
+                set.retain(|&id| !rect.contains(id));
+            } else {
+                for id in rect.ids() {
+                    set.remove(&id);
+                }
+            }
+        }
+        let ov_len = self.atom_visible_override.borrow().len();
+        if ov_len != 0 {
+            let mut ov = self.atom_visible_override.borrow_mut();
+            if ov_len < area {
+                ov.retain(|&id, _| !rect.contains(id));
+            } else {
+                for id in rect.ids() {
+                    ov.remove(&id);
+                }
+            }
+        }
+    }
 }
 
 /// Interned string ids of the appearance vars, built once per VM.
@@ -436,6 +484,23 @@ impl AppearanceStore {
             && let std::collections::hash_map::Entry::Occupied(mut count) = self.snapshot_holds.entry(id)
         {
             if *count.get() == 1 { count.remove(); } else { *count.get_mut() -= 1; }
+        }
+    }
+
+    pub(super) fn forget_snapshots_in(&mut self, rect: crate::engine::level::Rect) {
+        if self.owner_snapshots.is_empty() {
+            return;
+        }
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        if self.owner_snapshots.len() < area {
+            let owners: Vec<u32> = self.owner_snapshots.keys().copied().filter(|&id| rect.contains(id)).collect();
+            for owner in owners {
+                self.forget_snapshot(owner);
+            }
+        } else {
+            for owner in rect.ids() {
+                self.forget_snapshot(owner);
+            }
         }
     }
 

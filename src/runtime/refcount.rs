@@ -448,6 +448,15 @@ impl RefCounts {
         self.soft_dels.remove(&id);
     }
 
+    pub(crate) fn forget_finalizers_in(&mut self, rect: crate::engine::level::Rect) {
+        if !self.finalizing.is_empty() {
+            self.finalizing.retain(|&id| !rect.contains(id));
+        }
+        if !self.soft_dels.is_empty() {
+            self.soft_dels.retain(|&id| !rect.contains(id));
+        }
+    }
+
     pub(crate) fn guard_dirty(table: &RefCell<Self>, object: bool, id: u32) {
         if !object {
             let counts = table.borrow();

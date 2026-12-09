@@ -72,6 +72,7 @@ struct TileCensus {
     dims: (u16, u16, u16),
     pending: VecDeque<Rect>,
     offset: usize,
+    sparse: Vec<u32>,
 }
 
 impl TileCensus {
@@ -86,6 +87,7 @@ impl TileCensus {
         if small_plane_resized || w < old_w || h < old_h || d < old_d {
             self.pending.clear();
             self.offset = 0;
+            self.sparse.clear();
             (old_w, old_h, old_d) = (0, 0, 0);
         }
         if w == 0 || h == 0 {
@@ -116,6 +118,34 @@ impl TileCensus {
         }
         Some(id)
     }
+
+    fn next_in_sync(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Option<u32> {
+        if let Some(id) = self.sparse.pop() {
+            return Some(id);
+        }
+        let bindings_or_images = tiles.bindings.any_tile_column_has_field(|f| roots.contains_key(&f))
+            || tiles.any_image_has_field(|f| roots.contains_key(&f));
+        while let Some(&rect) = self.pending.front() {
+            if self.offset == 0 && !bindings_or_images {
+                let has_default = tiles.level_may_have(rect.z, |c| {
+                    vm.world
+                        .class_defaults
+                        .get(c as usize)
+                        .is_some_and(|d| d.iter().any(|&(f, _)| roots.contains_key(&f)))
+                });
+                if !has_default {
+                    self.pending.pop_front();
+                    tiles.unbound_fields_in(rect, &mut self.sparse);
+                    if let Some(id) = self.sparse.pop() {
+                        return Some(id);
+                    }
+                    continue;
+                }
+            }
+            return self.next();
+        }
+        None
+    }
 }
 
 #[derive(Default)]
@@ -136,6 +166,12 @@ pub(crate) struct Index {
 impl Index {
     pub(super) fn schema(&self) -> &Schema {
         self.schema.as_ref().unwrap()
+    }
+
+    pub(super) fn ensure_init(&mut self, vm: &Vm) {
+        if vm.world.ref_counts.borrow().cleanup.is_none() || self.schema.is_none() {
+            self.init(vm);
+        }
     }
 
     fn init(&mut self, vm: &Vm) {
@@ -192,7 +228,7 @@ impl Index {
             let owner = if self.objects < vm.heap().arena_len() {
                 self.objects += 1;
                 Some(self.objects - 1)
-            } else if let Some(id) = self.cells.next() {
+            } else if let Some(id) = self.cells.next_in_sync(vm, tiles, &self.roots) {
                 Some(id)
             } else if let Some(owner) = self.journal.changes.borrow_mut().pending.pop_first() {
                 owner

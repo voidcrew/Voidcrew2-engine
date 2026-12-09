@@ -380,6 +380,113 @@ impl Level {
             }
         }
     }
+    /// Replace every cell in `rect` with `proto` without per-tile `change_area`
+    /// churn. Aligned 16x16 chunks update `area_counts` in bulk and drop dense
+    /// storage immediately.
+    fn reset_rect(&mut self, rect: Rect, proto: Proto, flags: u8) {
+        let needs_overflow = |palette: &Palette, value| {
+            !palette.overflow.is_empty()
+                || (palette.ids.len() >= usize::from(u16::MAX) && !palette.indices.contains_key(&value))
+        };
+        if needs_overflow(&self.classes, proto.class) || needs_overflow(&self.areas, proto.area) {
+            for id in rect.ids() {
+                self.change_area(id, proto.area, None);
+                let cell = Cell {
+                    class: self.classes.encode(id, proto.class),
+                    area: self.cell(id).area,
+                    flags,
+                    ..Cell::default()
+                };
+                self.write(id, cell);
+            }
+            return;
+        }
+        let target = Cell {
+            class: self.classes.encode(0, proto.class),
+            area: self.areas.encode(0, proto.area),
+            flags,
+            ..Cell::default()
+        };
+        let proto_area = target.area;
+        let mut removed_by_idx = vec![0u32; self.areas.ids.len()];
+        let mut added_proto: u32 = 0;
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        for cy in bottom / 16..top.div_ceil(16) {
+            let y0 = usize::from(bottom.saturating_sub(cy * 16));
+            let y1 = usize::from((top - cy * 16).min(16));
+            for cx in left / 16..right.div_ceil(16) {
+                let x0 = usize::from(left.saturating_sub(cx * 16));
+                let x1 = usize::from((right - cx * 16).min(16));
+                let key = cy * 64 + cx;
+                self.value_pages.invalidate(usize::from(key));
+                if (x0, y0, x1, y1) == (0, 0, 16, 16) {
+                    if let Some(chunk) = self.chunks.get(key) {
+                        match chunk {
+                            Chunk::Uniform(c) => {
+                                if c.area != proto_area {
+                                    removed_by_idx[usize::from(c.area)] += 256;
+                                    added_proto += 256;
+                                }
+                            }
+                            Chunk::Dense(cells) => {
+                                for c in cells.iter() {
+                                    if c.area != proto_area {
+                                        removed_by_idx[usize::from(c.area)] += 1;
+                                        added_proto += 1;
+                                    }
+                                }
+                            }
+                        }
+                        *self.chunks.slot_mut(key) =
+                            (target != self.uniform).then_some(Chunk::Uniform(target));
+                    } else if target != self.uniform {
+                        if self.uniform.area != proto_area {
+                            removed_by_idx[usize::from(self.uniform.area)] += 256;
+                            added_proto += 256;
+                        }
+                        *self.chunks.slot_mut(key) = Some(Chunk::Uniform(target));
+                    }
+                } else {
+                    if self.chunks.get(key).is_none() && target == self.uniform {
+                        continue;
+                    }
+                    let chunk = self
+                        .chunks
+                        .slot_mut(key)
+                        .get_or_insert(Chunk::Uniform(self.uniform));
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let idx = y * 16 + x;
+                            let old = chunk.read(idx);
+                            if old.area != proto_area {
+                                removed_by_idx[usize::from(old.area)] += 1;
+                                added_proto += 1;
+                            }
+                            chunk.write(idx, target);
+                        }
+                    }
+                }
+            }
+        }
+        for (idx, count) in removed_by_idx.into_iter().enumerate() {
+            if count == 0 {
+                continue;
+            }
+            let old_area = self.areas.ids[idx];
+            if old_area != NONE {
+                let entry = self.area_counts.get_mut(&old_area).expect("counted tile area");
+                *entry -= count;
+                if *entry == 0 {
+                    self.area_counts.remove(&old_area);
+                }
+            }
+        }
+        if added_proto != 0 && proto.area != NONE {
+            *self.area_counts.entry(proto.area).or_default() += added_proto;
+        }
+    }
+
     fn area(&self, id: u32) -> u32 {
         self.areas.decode(id, self.cell(id).area)
     }
@@ -1157,33 +1264,38 @@ impl TileMap {
             .chain(level.classes.overflow.values())
             .any(|&c| self.bindings.class_has(c))
         {
-            for id in rect.ids() {
-                self.bindings.clear(id, level.class(id), |_, v| {
-                    self.replace_reference(id, Some(v), None)
-                });
-            }
+            self.bindings.clear_tile_rect(
+                rect,
+                |id| level.class(id),
+                |id, v| self.replace_reference(id, Some(v), None),
+            );
         }
         let n = usize::from(rect.w) * usize::from(rect.h);
         let mut dense_bytes = 0;
-        let mut unlink_fields = |id, fields: &Fields| {
-            dense_bytes += fields.dense_bytes();
-            for (_,v) in fields.entries() { self.replace_reference(id,Some(v),None); }
-        };
-        if level.fields.capacity() > n {
-            for id in rect.ids() {
-                if let Some(fields) = level.fields.remove(&id) { unlink_fields(id,&fields); }
+        if !level.fields.is_empty() {
+            let mut unlink_fields = |id, fields: &Fields| {
+                dense_bytes += fields.dense_bytes();
+                for (_,v) in fields.entries() { self.replace_reference(id,Some(v),None); }
+            };
+            if level.fields.capacity() > n {
+                for id in rect.ids() {
+                    if let Some(fields) = level.fields.remove(&id) { unlink_fields(id,&fields); }
+                }
+            } else {
+                level.fields.retain(|&id,fields| {
+                    if !rect.contains(id) { return true; }
+                    unlink_fields(id,fields);
+                    false
+                });
             }
-        } else {
-            level.fields.retain(|&id,fields| {
-                if !rect.contains(id) { return true; }
-                unlink_fields(id,fields);
-                false
-            });
         }
         if whole {
             *level = Level::new(proto, u32::from(w) * u32::from(h), self.flags(proto.class));
         } else {
             fn clear_keys<V>(map: &mut HashMap<u32,V>, rect: Rect, n: usize) {
+                if map.is_empty() {
+                    return;
+                }
                 if map.capacity() > n {
                     for id in rect.ids() { map.remove(&id); }
                 } else { map.retain(|&id,_| !rect.contains(id)); }
@@ -1309,16 +1421,7 @@ impl TileMap {
                 }
             }
         } else if !whole {
-            for id in rect.ids() {
-                level.change_area(id, proto.area, None);
-                let cell = Cell {
-                    class: level.classes.encode(id, proto.class),
-                    area: level.cell(id).area,
-                    flags: self.flags(proto.class),
-                    ..Cell::default()
-                };
-                level.write(id, cell);
-            }
+            level.reset_rect(rect, proto, self.flags(proto.class));
         }
         // Compact just the overlapping chunks. Border padding still names the old prototype.
         if !whole {
@@ -1551,16 +1654,322 @@ impl TileMap {
         let levels = self.levels.borrow();
         let level = &levels[usize::from(rect.z) - 1];
         let flags = self.flags(proto.class);
-        let matches = |id, cell: Cell| {
-            cell.flags == flags && cell.image == 0 && cell.look == 0
-                && level.classes.decode(id, cell.class) == proto.class
-                && level.areas.decode(id, cell.area) == proto.area
-        };
-        // Every coordinate of a newly allocated plane reads its creation prototype.
-        if level.chunks.0.iter().all(Option::is_none) {
-            return matches(tile_id(rect.x, rect.y, rect.z), level.uniform);
+        if !level.classes.overflow.is_empty() || !level.areas.overflow.is_empty() {
+            let matches = |id, cell: Cell| {
+                cell.flags == flags
+                    && cell.image == 0
+                    && cell.look == 0
+                    && level.classes.decode(id, cell.class) == proto.class
+                    && level.areas.decode(id, cell.area) == proto.area
+            };
+            if level.chunks.0.iter().all(Option::is_none) {
+                return matches(tile_id(rect.x, rect.y, rect.z), level.uniform);
+            }
+            return rect.ids().all(|id| matches(id, level.cell(id)));
         }
-        rect.ids().all(|id| matches(id, level.cell(id)))
+        let (Some(&want_class), Some(&want_area)) = (
+            level.classes.indices.get(&proto.class),
+            level.areas.indices.get(&proto.area),
+        ) else {
+            return false;
+        };
+        let want = Cell {
+            class: want_class,
+            area: want_area,
+            image: 0,
+            look: 0,
+            flags,
+        };
+        if level.chunks.0.iter().all(Option::is_none) {
+            return level.uniform == want;
+        }
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        for cy in bottom / 16..top.div_ceil(16) {
+            let y0 = usize::from(bottom.saturating_sub(cy * 16));
+            let y1 = usize::from((top - cy * 16).min(16));
+            for cx in left / 16..right.div_ceil(16) {
+                let x0 = usize::from(left.saturating_sub(cx * 16));
+                let x1 = usize::from((right - cx * 16).min(16));
+                match level.chunks.get(cy * 64 + cx) {
+                    None => {
+                        if level.uniform != want {
+                            return false;
+                        }
+                    }
+                    Some(Chunk::Uniform(c)) => {
+                        if *c != want {
+                            return false;
+                        }
+                    }
+                    Some(Chunk::Dense(cells)) => {
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                if cells[y * 16 + x] != want {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Distinct live area ids present inside `rect`, in sorted order.
+    pub(crate) fn areas_in(&self, rect: Rect) -> Vec<u32> {
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(rect.z) - 1];
+        if (rect.x, rect.y, rect.w, rect.h) == (1, 1, self.width.get(), self.height.get()) {
+            let mut out: Vec<u32> = level
+                .area_counts
+                .keys()
+                .copied()
+                .filter(|&a| a != NONE)
+                .collect();
+            out.sort_unstable();
+            return out;
+        }
+        if !level.areas.overflow.is_empty() {
+            return rect
+                .ids()
+                .map(|id| level.area(id))
+                .filter(|&a| a != NONE)
+                .collect::<std::collections::BTreeSet<_>>()
+                .into_iter()
+                .collect();
+        }
+        let mut seen = vec![false; level.areas.ids.len()];
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        for cy in bottom / 16..top.div_ceil(16) {
+            let y0 = usize::from(bottom.saturating_sub(cy * 16));
+            let y1 = usize::from((top - cy * 16).min(16));
+            for cx in left / 16..right.div_ceil(16) {
+                let x0 = usize::from(left.saturating_sub(cx * 16));
+                let x1 = usize::from((right - cx * 16).min(16));
+                match level.chunks.get(cy * 64 + cx) {
+                    None => seen[usize::from(level.uniform.area)] = true,
+                    Some(Chunk::Uniform(c)) => seen[usize::from(c.area)] = true,
+                    Some(Chunk::Dense(cells)) => {
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                seen[usize::from(cells[y * 16 + x].area)] = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut out: Vec<u32> = seen
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, hit)| hit.then(|| level.areas.ids[i]).filter(|&a| a != NONE))
+            .collect();
+        out.sort_unstable();
+        out
+    }
+
+    /// True when every coordinate in `strip` (a horizontal slice of `op_rect`)
+    /// carries the exact creation serial recorded in `births` with no per-tile overrides.
+    pub(crate) fn births_match(
+        &self,
+        strip: Rect,
+        births: &crate::engine::level::bands::Births,
+        op_rect: Rect,
+    ) -> bool {
+        if strip.z != op_rect.z || strip.x != op_rect.x || strip.w != op_rect.w {
+            return false;
+        }
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(strip.z) - 1];
+        if !level.creation.is_empty() {
+            let area = usize::from(strip.w) * usize::from(strip.h);
+            let has_override = if level.creation.len() < area {
+                level.creation.keys().any(|&id| strip.contains(id))
+            } else {
+                strip.ids().any(|id| level.creation.contains_key(&id))
+            };
+            if has_override {
+                return false;
+            }
+        }
+        let width = usize::from(op_rect.w);
+        for y in strip.y..strip.y + strip.h {
+            let row_start = usize::from(y - op_rect.y) * width;
+            let row_end = row_start + width;
+            let mut pos = row_start;
+            while pos < row_end {
+                let Some((b_start, b_end, b_first)) = births.range_at(pos) else {
+                    return false;
+                };
+                let Some(want_first) = b_first.checked_add((pos - b_start) as u32) else {
+                    return false;
+                };
+                let x = strip.x + (pos - row_start) as u16;
+                let Some((idx, range)) = level
+                    .births
+                    .iter()
+                    .enumerate()
+                    .rev()
+                    .find(|(_, r)| (r.left..=r.right).contains(&x) && (r.bottom..=r.top).contains(&y))
+                else {
+                    return false;
+                };
+                let Some(off) = range.offset(x, y) else {
+                    return false;
+                };
+                if range.first.saturating_add(off) != want_first {
+                    return false;
+                }
+                let mut sub_end = row_end
+                    .min(b_end)
+                    .min(row_start + usize::from(range.right - strip.x + 1));
+                let cur_x_end = x + (sub_end - pos) as u16;
+                for later in &level.births[idx + 1..] {
+                    if (later.bottom..=later.top).contains(&y)
+                        && later.right >= x
+                        && later.left < cur_x_end
+                    {
+                        if later.left <= x {
+                            return false;
+                        }
+                        sub_end = sub_end.min(row_start + usize::from(later.left - strip.x));
+                    }
+                }
+                let span = (sub_end - pos) as u32;
+                if want_first.checked_add(span - 1).is_none()
+                    || range.first.checked_add(off + span - 1).is_none()
+                {
+                    return false;
+                }
+                pos = sub_end;
+            }
+        }
+        true
+    }
+
+    /// Visit tiles in `rect` whose class satisfies `interesting(class)` using chunks.
+    pub(crate) fn visit_class_obligations(
+        &self,
+        rect: Rect,
+        mut interesting: impl FnMut(u32) -> bool,
+        mut visit: impl FnMut(u32, u32),
+    ) {
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(rect.z) - 1];
+        let mut flags = vec![false; level.classes.ids.len()];
+        let mut any = false;
+        for (i, &c) in level.classes.ids.iter().enumerate() {
+            if c != DELETED_CLASS && interesting(c) {
+                flags[i] = true;
+                any = true;
+            }
+        }
+        if !level.classes.overflow.is_empty() {
+            for id in rect.ids() {
+                let c = level.class(id);
+                if c != DELETED_CLASS && interesting(c) {
+                    visit(id, c);
+                }
+            }
+            return;
+        }
+        if !any {
+            return;
+        }
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        for cy in bottom / 16..top.div_ceil(16) {
+            let y0 = bottom.saturating_sub(cy * 16);
+            let y1 = (top - cy * 16).min(16);
+            for cx in left / 16..right.div_ceil(16) {
+                let x0 = left.saturating_sub(cx * 16);
+                let x1 = (right - cx * 16).min(16);
+                match level.chunks.get(cy * 64 + cx) {
+                    None => {
+                        let ci = usize::from(level.uniform.class);
+                        if flags[ci] {
+                            let c = level.classes.ids[ci];
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    visit(tile_id(cx * 16 + x + 1, cy * 16 + y + 1, rect.z), c);
+                                }
+                            }
+                        }
+                    }
+                    Some(Chunk::Uniform(cell)) => {
+                        let ci = usize::from(cell.class);
+                        if flags[ci] {
+                            let c = level.classes.ids[ci];
+                            for y in y0..y1 {
+                                for x in x0..x1 {
+                                    visit(tile_id(cx * 16 + x + 1, cy * 16 + y + 1, rect.z), c);
+                                }
+                            }
+                        }
+                    }
+                    Some(Chunk::Dense(cells)) => {
+                        for y in y0..y1 {
+                            for x in x0..x1 {
+                                let ci = usize::from(cells[usize::from(y) * 16 + usize::from(x)].class);
+                                if flags[ci] {
+                                    visit(
+                                        tile_id(cx * 16 + x + 1, cy * 16 + y + 1, rect.z),
+                                        level.classes.ids[ci],
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Visit unbound sparse field entries on tiles inside `rect`.
+    pub(crate) fn visit_unbound_fields(
+        &self,
+        rect: Rect,
+        mut visit: impl FnMut(u32, u32, u32, Val),
+    ) {
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(rect.z) - 1];
+        if level.fields.is_empty() {
+            return;
+        }
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        if area <= level.fields.len() {
+            for id in rect.ids() {
+                if let Some(row) = level.fields.get(&id) {
+                    let class = level.class(id);
+                    if class != DELETED_CLASS {
+                        for (f, v) in row.entries() {
+                            visit(id, class, f, v);
+                        }
+                    }
+                }
+            }
+        } else {
+            for (&id, row) in &level.fields {
+                if rect.contains(id) {
+                    let class = level.class(id);
+                    if class != DELETED_CLASS {
+                        for (f, v) in row.entries() {
+                            visit(id, class, f, v);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn any_image_has_field(&self, mut predicate: impl FnMut(u32) -> bool) -> bool {
+        self.images
+            .borrow()
+            .iter()
+            .any(|row| row.values.iter().any(|&(f, _)| predicate(f)))
     }
     /// Occupied turf locations in row-major order, scoped to a validated rectangle.
     pub(crate) fn occupied_tiles_in(&self, rect: Rect) -> Vec<u32> {

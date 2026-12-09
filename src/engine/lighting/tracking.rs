@@ -179,20 +179,73 @@ impl WorldState {
             return;
         };
         let lights = reg.borrow();
-        for y in rect.y..rect.y + rect.h {
-            let first = crate::engine::tiles::tile_id(rect.x, y, rect.z);
-            for (&id, _) in lights.sources.range(first..=first + u32::from(rect.w - 1)) {
-                visit(id, true, false);
+        if !lights.sources.is_empty() {
+            for y in rect.y..rect.y + rect.h {
+                let first = crate::engine::tiles::tile_id(rect.x, y, rect.z);
+                for (&id, _) in lights.sources.range(first..=first + u32::from(rect.w - 1)) {
+                    visit(id, true, false);
+                }
             }
         }
-        for id in rect.ids() {
-            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
-            let p = (i32::from(x), i32::from(y), i32::from(z));
-            if lights.topology.tiles.contains_key(&p) || lights.topology.incoming.contains_key(&p) {
-                visit(id, false, false);
+        let (x0, y0, z) = (i32::from(rect.x), i32::from(rect.y), i32::from(rect.z));
+        let (x1, y1) = (x0 + i32::from(rect.w) - 1, y0 + i32::from(rect.h) - 1);
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        let topo_len = lights.topology.tiles.len() + lights.topology.incoming.len();
+        if topo_len != 0 {
+            if topo_len < area {
+                for &(x, y, cz) in lights.topology.tiles.keys() {
+                    if cz == z && (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                        visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, false);
+                    }
+                }
+                for &(x, y, cz) in lights.topology.incoming.keys() {
+                    if cz == z
+                        && (x0..=x1).contains(&x)
+                        && (y0..=y1).contains(&y)
+                        && !lights.topology.tiles.contains_key(&(x, y, cz))
+                    {
+                        visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, false);
+                    }
+                }
+            } else {
+                for id in rect.ids() {
+                    let (x, y, cz) = crate::engine::tiles::tile_xyz(id);
+                    let p = (i32::from(x), i32::from(y), i32::from(cz));
+                    if lights.topology.tiles.contains_key(&p) || lights.topology.incoming.contains_key(&p) {
+                        visit(id, false, false);
+                    }
+                }
             }
-            if receivers && lights.receivers.has(p) {
-                visit(id, false, true);
+        }
+        if receivers && !lights.receivers.0.is_empty() {
+            let (px0, px1) = (x0 / SIDE, x1 / SIDE);
+            let (py0, py1) = (y0 / SIDE, y1 / SIDE);
+            let page_span = usize::try_from((px1 - px0 + 1) * (py1 - py0 + 1)).unwrap_or(usize::MAX);
+            if lights.receivers.0.len() < page_span {
+                for (&key, &mask) in &lights.receivers.0 {
+                    if key.2 != z || !(px0..=px1).contains(&key.0) || !(py0..=py1).contains(&key.1) {
+                        continue;
+                    }
+                    for i in mask.indices() {
+                        let (x, y, cz) = position(key, i);
+                        if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                            visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, true);
+                        }
+                    }
+                }
+            } else {
+                for py in py0..=py1 {
+                    for px in px0..=px1 {
+                        let key = (px, py, z);
+                        let Some(&mask) = lights.receivers.0.get(&key) else { continue };
+                        for i in mask.indices() {
+                            let (x, y, cz) = position(key, i);
+                            if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                                visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, true);
+                            }
+                        }
+                    }
+                }
             }
         }
     }

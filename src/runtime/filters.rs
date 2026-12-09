@@ -503,6 +503,32 @@ impl Vm<'_> {
         }
     }
 
+    pub(super) fn forget_owned_filters_in(&self, rect: crate::engine::level::Rect) {
+        let matched: Vec<(u32, u32)> = {
+            let lists = self.world.filters.filter_lists.borrow();
+            if lists.is_empty() {
+                return;
+            }
+            lists.iter()
+                .filter(|&(_, &owner)| rect.contains(owner))
+                .map(|(&list, &owner)| (list, owner))
+                .collect()
+        };
+        if matched.is_empty() {
+            return;
+        }
+        let field = self.special_list_ids()[3];
+        for (list, owner) in matched {
+            if self.heap().own(owner, field) == Some(Val { tag: 0x28, data: list })
+                && self.world.filters.filter_lists.borrow().get(&list) == Some(&owner)
+            {
+                self.world.filters.detach(&self.lists().positional_items(list));
+                self.lists().clear(list);
+                self.world.filters.forget_list(list);
+            }
+        }
+    }
+
     pub(crate) fn is_filter(&self, v: Val) -> bool {
         if v.tag != 0x29 {
             return false;

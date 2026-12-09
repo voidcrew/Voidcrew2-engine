@@ -478,3 +478,242 @@ fn synthetic_level_stack() {
         }
     });
 }
+
+#[test]
+fn chunk_band_release_clears_bound_pages_updates_areas_and_verifies_births() {
+    with_tiles(|vm, tiles, proto| {
+        let air_field = vm.alloc_name("atmos_adjacent_turfs");
+        bind(vm, "name", "palette8");
+        bind(vm, "atmos_adjacent_turfs", "val");
+        let other = vm.heap().alloc(vm.world.default_area, &[]);
+        let kept_obj = datum(vm);
+        let dropped_obj = datum(vm);
+        let frame = vm.standalone_frame(WORLD, 0);
+        // Populate an aligned 16x16 chunk plus edge columns (19x18 plane).
+        for y in 1..=HEIGHT {
+            for x in 1..=WIDTH {
+                let id = tile_id(x, y, 1);
+                if x <= 17 && y <= 17 {
+                    tiles.set_area(id, other);
+                    vm.heap().set(id, vm.name_id, Val { tag: 6, data: vm.alloc_name("sand") });
+                    let list = vm.lists().create(vec![Val::object(tile_id(1, 1, 1))], false);
+                    vm.heap().set(id, air_field, Val { tag: 0x28, data: list });
+                } else {
+                    vm.heap().set(id, vm.name_id, kept_obj);
+                }
+            }
+        }
+        let list_inside = vm.lists().create(vec![dropped_obj], false);
+        let release_rect = crate::engine::level::Rect { z: 1, x: 1, y: 1, w: 17, h: 17 };
+        assert!(!tiles.matches_pristine(release_rect, proto));
+        assert_eq!(tiles.areas_in(release_rect), vec![other]);
+        // Release 17x17 in bounded slices (16 rows + 1 row), leaving row 18 & cols 18..19 intact.
+        let args = [
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(17.),
+            Val::num(17.),
+            Val { tag: 10, data: proto.class },
+            Val::object(proto.area),
+        ];
+        let h = call(vm, "rd_level_release_checked_begin", &args).unwrap();
+        loop {
+            let step = ready(vm, "rd_level_band", &[h, Val::num(17.), Val::num(2000.)]);
+            if field(vm, step, "done").truthy() {
+                break;
+            }
+        }
+        let finished = ready(vm, "rd_level_finish", &[h]);
+        let cert = field(vm, finished, "certificate");
+        assert!(field(vm, cert, "clean").truthy());
+        assert_eq!(field(vm, cert, "exception_count"), Val::num(0.));
+        assert!(tiles.matches_pristine(release_rect, proto));
+        assert_eq!(tiles.area_tile_count(other, 1), 0);
+        assert_eq!(tiles.area_tile_count(proto.area, 1), u32::from(WIDTH) * u32::from(HEIGHT));
+        // Bound palette refcount outside the released rect survives intact.
+        let outside_count = u32::from(WIDTH) * u32::from(HEIGHT) - 17 * 17;
+        assert_eq!(vm.world.ref_counts.borrow().object(kept_obj.data), outside_count);
+        // Read-only release seal succeeds on the released sub-rect.
+        let status = call(vm, "rd_region_released", &args).unwrap();
+        assert_eq!(status, Val::num(1.));
+        let _ = (frame, list_inside);
+    });
+}
+
+#[test]
+fn sparse_boundary_air_and_forget_tile_rect_preserve_outside_state() {
+    with_tiles(|vm, tiles, proto| {
+        bind(vm, "atmos_adjacent_turfs", "val");
+        tiles.grow_z(2, proto);
+        let air_field = vm.alloc_name("atmos_adjacent_turfs");
+        let inside_z1 = tile_id(4, 5, 1);
+        let outside_z2 = tile_id(4, 5, 2);
+        let untouched_z2 = tile_id(10, 10, 2);
+        let list_vertical = vm.lists().create(vec![Val::object(inside_z1)], false);
+        let list_horizontal = vm.lists().create(vec![Val::object(tile_id(11, 10, 2))], false);
+        vm.heap().set(outside_z2, air_field, Val { tag: 0x28, data: list_vertical });
+        vm.heap().set(untouched_z2, air_field, Val { tag: 0x28, data: list_horizontal });
+        // Mark dir_set on one tile inside and one tile outside the released rect on z=1.
+        let outside_z1 = tile_id(19, 18, 1);
+        vm.world.dir_set.set_dir_valid(inside_z1, true);
+        vm.world.dir_set.set_dir_valid(outside_z1, true);
+        // Release (1,1)-(16,16) on z=1.
+        let args = [
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(16.),
+            Val::num(16.),
+            Val { tag: 10, data: proto.class },
+            Val::object(proto.area),
+        ];
+        call(vm, "rd_level_release", &args).unwrap();
+        // Vertical link on z=2 pointing at inside_z1 was unlinked and cleared; unrelated z=2 link kept.
+        assert_eq!(vm.heap().get(outside_z2, air_field), Some(Val::null()));
+        assert_eq!(vm.lists().items(list_horizontal), vec![Val::object(tile_id(11, 10, 2))]);
+        // dir_set inside cleared, outside preserved.
+        assert!(!vm.world.dir_set.bits(inside_z1).dir_valid);
+        assert!(vm.world.dir_set.bits(outside_z1).dir_valid);
+    });
+}
+
+#[test]
+fn cleanup_allows_plain_matrix_and_scalar_traits_but_flags_dirty_values() {
+    with_tiles(|vm, _tiles, _proto| {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let transform = vm.alloc_name("transform");
+        let traits = vm.alloc_name("_status_traits");
+        let t_ok_matrix = tile_id(2, 2, 1);
+        let t_bad_transform = tile_id(3, 2, 1);
+        let t_ok_traits = tile_id(4, 2, 1);
+        let t_bad_traits = tile_id(5, 2, 1);
+        let m = vm.new_matrix(&frame, [1.0, 0.0, 0.0, 1.0, 2.0, 3.0]).unwrap();
+        vm.heap().set(t_ok_matrix, transform, m);
+        vm.heap().set(t_bad_transform, transform, datum(vm));
+        let ok_list = vm.lists().create(vec![], false);
+        let src_list = vm.lists().create(vec![Val { tag: 6, data: vm.alloc_name("innate") }], false);
+        vm.lists().set(ok_list, Val { tag: 6, data: vm.alloc_name("catch_and_release") }, Val { tag: 0x28, data: src_list });
+        vm.heap().set(t_ok_traits, traits, Val { tag: 0x28, data: ok_list });
+        let bad_list = vm.lists().create(vec![], false);
+        vm.lists().set(bad_list, Val { tag: 6, data: vm.alloc_name("obj_trait") }, datum(vm));
+        vm.heap().set(t_bad_traits, traits, Val { tag: 0x28, data: bad_list });
+        let args = [1., 1., 1., 8., 4.].map(Val::num);
+        let q = ready(vm, "rd_region_obligations", &args);
+        let rows: Vec<_> = vm
+            .lists()
+            .items(field(vm, q, "rows").data)
+            .into_iter()
+            .map(|r| {
+                let items = vm.lists().items(r.data);
+                (items[0], items[1])
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (Val::object(t_bad_transform), Val::num(512.)),
+                (Val::object(t_bad_traits), Val::num(512.)),
+            ]
+        );
+    });
+}
+
+#[test]
+fn scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe() {
+    with_tiles(|vm, _tiles, _proto| {
+        // Add a safe element class and an unsafe element class directly to a fresh world?
+        // Reuse the test world's existing datum class for external non-qdeleting listener,
+        // self-signals, and an unsafe COMSIG_QDELETING listener (unknown datum class).
+        let listen = vm.alloc_name("_listen_lookup");
+        let sigproc = vm.alloc_name("_signal_procs");
+        let comps = vm.alloc_name("_datum_components");
+        let sig_fish = Val { tag: 6, data: vm.alloc_name("fishing_rod_cast") };
+        let sig_dir = Val { tag: 6, data: vm.alloc_name("atom_dir_change") };
+        let sig_qdel = Val { tag: 6, data: vm.alloc_name("parent_qdeleting") };
+        let sig_star = Val { tag: 6, data: vm.alloc_name("starlight_changed") };
+
+        let t_self = tile_id(2, 2, 1);
+        let t_ext = tile_id(3, 2, 1);
+        let t_unsafe_qdel = tile_id(4, 2, 1);
+        let t_has_comp = tile_id(5, 2, 1);
+        let t_outside = tile_id(10, 2, 1);
+
+        // External listener (like SSdcs) listening to t_ext and t_outside on atom_dir_change.
+        let ext_listener = datum(vm);
+        let ext_sp = vm.lists().create(vec![], false);
+        let ext_tp_in = vm.lists().create(vec![], false);
+        vm.lists().set(ext_tp_in, sig_dir, Val::num(1.));
+        let ext_tp_out = vm.lists().create(vec![], false);
+        vm.lists().set(ext_tp_out, sig_dir, Val::num(1.));
+        vm.lists().set(ext_sp, Val::object(t_ext), Val { tag: 0x28, data: ext_tp_in });
+        vm.lists().set(ext_sp, Val::object(t_outside), Val { tag: 0x28, data: ext_tp_out });
+        vm.heap().set(ext_listener.data, sigproc, Val { tag: 0x28, data: ext_sp });
+
+        // External target that t_ext listens to on starlight_changed (with t_outside also listening).
+        let ext_target = datum(vm);
+        let target_lookup = vm.lists().create(vec![], false);
+        let pair_list = vm.lists().create(vec![Val::object(t_ext), Val::object(t_outside)], false);
+        vm.lists().set(target_lookup, sig_star, Val { tag: 0x28, data: pair_list });
+        vm.heap().set(ext_target.data, listen, Val { tag: 0x28, data: target_lookup });
+
+        // t_self: self-signal only (like add_lazy_fishing).
+        let self_ll = vm.lists().create(vec![], false);
+        vm.lists().set(self_ll, sig_fish, Val::object(t_self));
+        let self_sp = vm.lists().create(vec![], false);
+        let self_tp = vm.lists().create(vec![], false);
+        vm.lists().set(self_tp, sig_fish, Val::num(1.));
+        vm.lists().set(self_sp, Val::object(t_self), Val { tag: 0x28, data: self_tp });
+        vm.heap().set(t_self, listen, Val { tag: 0x28, data: self_ll });
+        vm.heap().set(t_self, sigproc, Val { tag: 0x28, data: self_sp });
+
+        // t_ext: external non-qdel listener + listening to ext_target.
+        let ext_ll = vm.lists().create(vec![], false);
+        vm.lists().set(ext_ll, sig_dir, ext_listener);
+        let t_ext_sp = vm.lists().create(vec![], false);
+        let t_ext_tp = vm.lists().create(vec![], false);
+        vm.lists().set(t_ext_tp, sig_star, Val::num(1.));
+        vm.lists().set(t_ext_sp, ext_target, Val { tag: 0x28, data: t_ext_tp });
+        vm.heap().set(t_ext, listen, Val { tag: 0x28, data: ext_ll });
+        vm.heap().set(t_ext, sigproc, Val { tag: 0x28, data: t_ext_sp });
+
+        // t_unsafe_qdel: uncertified external listener on parent_qdeleting -> must be skipped!
+        let unsafe_ll = vm.lists().create(vec![], false);
+        vm.lists().set(unsafe_ll, sig_qdel, ext_listener);
+        vm.heap().set(t_unsafe_qdel, listen, Val { tag: 0x28, data: unsafe_ll });
+
+        // t_has_comp: has _datum_components -> must be skipped!
+        let comp_ll = vm.lists().create(vec![], false);
+        vm.lists().set(comp_ll, sig_fish, Val::object(t_has_comp));
+        let comp_list = vm.lists().create(vec![datum(vm)], false);
+        vm.heap().set(t_has_comp, listen, Val { tag: 0x28, data: comp_ll });
+        vm.heap().set(t_has_comp, comps, Val { tag: 0x28, data: comp_list });
+
+        let res = call(
+            vm,
+            "rd_region_scrub_safe_signals",
+            &[1., 1., 1., 8., 4., 5000.].map(Val::num),
+        )
+        .unwrap();
+        assert_eq!(field(vm, res, "scrubbed"), Val::num(2.));
+        assert_eq!(field(vm, res, "skipped"), Val::num(2.));
+        assert_eq!(field(vm, res, "done"), Val::num(1.));
+
+        // t_self and t_ext are completely cleared.
+        assert_eq!(vm.heap().get(t_self, listen), Some(Val::null()));
+        assert_eq!(vm.heap().get(t_self, sigproc), Some(Val::null()));
+        assert_eq!(vm.heap().get(t_ext, listen), Some(Val::null()));
+        assert_eq!(vm.heap().get(t_ext, sigproc), Some(Val::null()));
+
+        // ext_listener._signal_procs dropped t_ext and preserved t_outside.
+        assert_eq!(vm.lists().get(ext_sp, Val::object(t_ext)), None);
+        assert!(vm.lists().get(ext_sp, Val::object(t_outside)).is_some());
+
+        // ext_target._listen_lookup[sig_star] collapsed from 2-element list to single scalar t_outside.
+        assert_eq!(vm.lists().get(target_lookup, sig_star), Some(Val::object(t_outside)));
+
+        // Unsafe tiles were left completely intact for DM cleanup.
+        assert_eq!(vm.heap().get(t_unsafe_qdel, listen), Some(Val { tag: 0x28, data: unsafe_ll }));
+        assert_eq!(vm.heap().get(t_has_comp, listen), Some(Val { tag: 0x28, data: comp_ll }));
+    });
+}

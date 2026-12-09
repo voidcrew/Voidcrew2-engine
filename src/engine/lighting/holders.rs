@@ -86,9 +86,26 @@ impl Holders {
         if self.planned.is_empty() && self.observed.is_empty() {
             return;
         }
-        for id in r.ids() {
-            self.dropped += usize::from(self.planned.remove(&id).is_some());
-            self.observed.remove(&id);
+        let area = usize::from(r.w) * usize::from(r.h);
+        if !self.planned.is_empty() {
+            if self.planned.len() < area {
+                let before = self.planned.len();
+                self.planned.retain(|&id, _| !r.contains(id));
+                self.dropped += before - self.planned.len();
+            } else {
+                for id in r.ids() {
+                    self.dropped += usize::from(self.planned.remove(&id).is_some());
+                }
+            }
+        }
+        if !self.observed.is_empty() {
+            if self.observed.len() < area {
+                self.observed.retain(|&id, _| !r.contains(id));
+            } else {
+                for id in r.ids() {
+                    self.observed.remove(&id);
+                }
+            }
         }
     }
 }
