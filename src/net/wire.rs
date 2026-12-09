@@ -5,6 +5,7 @@
 //! captured minimal-world bodies in `world.rs` are kept only as appearance
 //! templates and as regression fixtures; no world content is replayed here.
 
+mod extent;
 mod field_plan;
 pub(crate) use field_plan::AppearanceFieldSchema;
 pub(super) use field_plan::{AppearanceFieldPlan, PreparedAppearanceFields, PreparedAppearanceSource};
@@ -102,6 +103,43 @@ pub struct WireObject {
 }
 
 /// Viewport geometry for one client. The DMB supplies the boot defaults, but
+/// Base post-refresh `0x003e` overscan margins: `[left, bottom, right, top]`.
+pub const BASE_MARGIN: [u16; 4] = [2, 2, 2, 2];
+
+/// Stock DD's per-side `0x003e` overscan margin for client pixel offsets
+/// (`pixel_x + pixel_w` on X, `pixel_y + pixel_z` on Y) and active client
+/// animation endpoints. Each side grows immediately to `2 + ceil(dist / tile)`
+/// and shrinks only when the needed margin falls at least two tiles below the
+/// current one (one-tile hysteresis per side).
+pub fn overscan_margin(
+    current: [u16; 4],
+    tile_w: u16,
+    tile_h: u16,
+    min_x: i32,
+    max_x: i32,
+    min_y: i32,
+    max_y: i32,
+) -> [u16; 4] {
+    let tw = i32::from(tile_w.max(1));
+    let th = i32::from(tile_h.max(1));
+    let tiles = |dist: i32, size: i32| -> u16 {
+        if dist <= 0 { 0 } else { ((dist + size - 1) / size).min(128) as u16 }
+    };
+    let need = [
+        BASE_MARGIN[0].saturating_add(tiles((-min_x).max(0), tw)),
+        BASE_MARGIN[1].saturating_add(tiles((-min_y).max(0), th)),
+        BASE_MARGIN[2].saturating_add(tiles(max_x.max(0), tw)),
+        BASE_MARGIN[3].saturating_add(tiles(max_y.max(0), th)),
+    ];
+    let mut out = current;
+    for i in 0..4 {
+        if need[i] > current[i] || current[i].saturating_sub(need[i]) >= 2 {
+            out[i] = need[i];
+        }
+    }
+    out
+}
+
 /// TG changes `client.view` at runtime (square/widescreen and zoom), so the wire
 /// bodies that depend on view size take this explicitly instead of reading the
 /// snapshot's baked-in dimensions.
@@ -111,6 +149,8 @@ pub struct Viewport {
     pub view_h: u16,
     pub win_w: u16,
     pub win_h: u16,
+    /// Per-side post-refresh overscan margins `[left, bottom, right, top]`.
+    pub margin: [u16; 4],
 }
 
 impl Viewport {
@@ -122,13 +162,35 @@ impl Viewport {
             view_h: view_h.saturating_add(2),
             win_w: view_w.saturating_add(10),
             win_h: view_h.saturating_add(10),
+            margin: BASE_MARGIN,
         }
+    }
+
+    pub fn with_margin(mut self, margin: [u16; 4]) -> Self {
+        self.margin = margin;
+        self
+    }
+
+    fn extra_x(&self) -> u16 {
+        self.margin[0].saturating_add(self.margin[2]).saturating_sub(2)
+    }
+
+    fn extra_y(&self) -> u16 {
+        self.margin[1].saturating_add(self.margin[3]).saturating_sub(2)
+    }
+
+    pub fn live_view_w(&self) -> u16 {
+        self.view_w.saturating_add(self.extra_x())
+    }
+
+    pub fn live_view_h(&self) -> u16 {
+        self.view_h.saturating_add(self.extra_y())
     }
 
     /// Expanded window sent in the second `0x003e`, which is also the footprint
     /// armed by the following `0x0061`.
     fn cache(&self) -> (u16, u16) {
-        (self.win_w.saturating_add(2), self.win_h.saturating_add(2))
+        (self.win_w.saturating_add(self.extra_x()), self.win_h.saturating_add(self.extra_y()))
     }
 }
 
@@ -214,6 +276,8 @@ pub struct WireWorld {
     /// a run-time icon ordinal. Both value indices are weak hints.
     pub layered_missed: HashMap<u32, u32>,
     overlays: OverlayOwners,
+    /// Geometry only needed by the VM-side object index writer.
+    draw_geometry: extent::DrawGeometry,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -444,6 +508,8 @@ impl VisionSent {
             bounds: false,
             view_origin_sent: None,
             position_sent: None,
+            force_eye: false,
+            area_changed: false,
         }
     }
 
@@ -487,6 +553,12 @@ pub struct VisionDelta {
     /// The tile pair the previous `0x0007` named. DD compares x and y against
     /// it for the 0x02/0x04 axis bits, independently of `dir` (101e4d00).
     pub position_sent: Option<(u16, u16)>,
+    /// Force the `0x02 | 0x04` eye coordinates and eye descriptor even when
+    /// `(x, y)` matches `position_sent` (used on viewport resize `0x003e`).
+    pub force_eye: bool,
+    /// Flag `0x40`: the eye moved onto a turf in a different area than the
+    /// last area sent to this client.
+    pub area_changed: bool,
 }
 
 impl VisionDelta {
@@ -495,10 +567,12 @@ impl VisionDelta {
             && self.pixel.is_none() && !self.bounds
     }
 
-    /// The `0x0007` flag bits this delta adds (0x20, 0x80).
+    /// The `0x0007` flag bits this delta adds (0x20, 0x40, 0x80).
     fn flags(&self) -> u8 {
         let narrow = self.sight.is_some_and(|s| s < 0x100);
-        (if narrow { 0x20 } else { 0 }) | (if self.sub() != 0 { 0x80 } else { 0 })
+        (if narrow { 0x20 } else { 0 })
+            | (if self.area_changed { 0x40 } else { 0 })
+            | (if self.sub() != 0 { 0x80 } else { 0 })
     }
 
     fn sub(&self) -> u8 {
@@ -594,6 +668,9 @@ fn append_removal(w: &mut Writer, position: usize) {
     w.buf[start + 1..start + 3].copy_from_slice(&end.to_le_bytes());
 }
 
+/// Stock DreamDaemon flushes `0x0076` at 72 placements (1008 bytes) per frame.
+pub const HUD_MAX_OPS_PER_FRAME: usize = 72;
+
 impl WireHud {
     /// `op` is 2 for an initial add and 3 for a later update.
     pub fn placement_body(&self, op: u8) -> Vec<u8> {
@@ -602,6 +679,20 @@ impl WireHud {
             p.append_body(&mut w, op);
         }
         w.into_vec()
+    }
+
+    /// Split placements into stock-sized `0x0076` frames (at most 72 ops each).
+    pub fn placement_bodies(&self, op: u8) -> Vec<Vec<u8>> {
+        self.placements
+            .chunks(HUD_MAX_OPS_PER_FRAME)
+            .map(|chunk| {
+                let mut w = Writer::with_capacity(chunk.len() * 14);
+                for p in chunk {
+                    p.append_body(&mut w, op);
+                }
+                w.into_vec()
+            })
+            .collect()
     }
 
     /// Build `0x0076` op 1 records. The index is a list position, not a ref, so
@@ -620,6 +711,8 @@ impl WireHud {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WireHudDiff {
     pub body: Vec<u8>,
+    /// Stock-sized `0x0076` frames (at most `HUD_MAX_OPS_PER_FRAME` ops each).
+    pub bodies: Vec<Vec<u8>>,
     /// Appids in the order their records appear, for sending `0x0026` bodies
     /// before the `0x0076` frame that points at them.
     pub appids: Vec<u32>,
@@ -677,33 +770,57 @@ impl WireHudDiff {
         }
 
         let mut diff = Self::default();
-        let mut w = Writer::with_capacity(nodes.len() * 14);
+        let mut w = Writer::with_capacity(nodes.len().min(HUD_MAX_OPS_PER_FRAME) * 14);
+        let mut ops_in_chunk = 0usize;
+        let flush_chunk = |w: &mut Writer, ops: &mut usize, bodies: &mut Vec<Vec<u8>>| {
+            if *ops >= HUD_MAX_OPS_PER_FRAME {
+                bodies.push(std::mem::replace(
+                    w,
+                    Writer::with_capacity(HUD_MAX_OPS_PER_FRAME * 14),
+                ).into_vec());
+                *ops = 0;
+            }
+        };
         // Stock's removal index is the number of surviving nodes before the
         // removed one, so runs of deletes repeat the same index.
         let mut survivors = 0usize;
 
         for (node_index, p) in nodes.iter().enumerate() {
             let Some(new_index) = node_new_index[node_index] else {
+                flush_chunk(&mut w, &mut ops_in_chunk, &mut diff.bodies);
                 append_removal(&mut w, survivors);
+                ops_in_chunk += 1;
                 diff.removals += 1;
                 continue;
             };
             let q = &new.placements[new_index];
             if node_index < old_placements.len() {
                 if q != p {
+                    flush_chunk(&mut w, &mut ops_in_chunk, &mut diff.bodies);
                     q.append_body(&mut w, 3);
+                    ops_in_chunk += 1;
                     diff.push_appid(q.appid);
                     diff.updates += 1;
                 }
             } else {
+                flush_chunk(&mut w, &mut ops_in_chunk, &mut diff.bodies);
                 q.append_body(&mut w, 2);
+                ops_in_chunk += 1;
                 diff.push_appid(q.appid);
                 diff.adds += 1;
                 diff.added_ids.push(q.object_id);
             }
             survivors += 1;
         }
-        diff.body = w.into_vec();
+        let tail = w.into_vec();
+        if !tail.is_empty() {
+            diff.bodies.push(tail);
+        }
+        diff.body = if diff.bodies.len() == 1 {
+            diff.bodies[0].clone()
+        } else {
+            diff.bodies.concat()
+        };
         diff
     }
 
@@ -735,6 +852,7 @@ struct Builder<'a, 'b> {
     /// Compact `0x0020` indices. Index 0 is always the implicit default area;
     /// custom areas are numbered in creation order from 1.
     area_appids: Vec<(u32, u32)>,
+    bound_areas: HashSet<u32>,
     by_area: HashMap<u32, u32>,
     next_area_index: u32,
     /// A map cell holding the world's default turf (`world.turf`), whose look
@@ -876,6 +994,8 @@ pub(super) trait AppearanceSource<'a> {
 
     fn recorded(&self, _id: u32) -> Option<&crate::runtime::Fields> { None }
 
+    fn recorded_filters(&self, _owner: u32) -> Option<&[(u32, crate::runtime::Fields)]> { None }
+
     fn named_own(&self, id: u32, ids: &[u32], skip_null: bool) -> Option<Val> {
         let accept = |value: Val| !skip_null || value.tag != 0;
         if let Some(snapshot) = self.recorded(id) {
@@ -900,15 +1020,6 @@ pub(super) trait AppearanceSource<'a> {
             vm.layered_appearances(value)
         }
     }
-
-    fn filter_tag(&self, value: Val) -> u8 {
-        let vm = self.vm();
-        match self.recorded(value.data) {
-            Some(snapshot) => snapshot.get(&vm.alloc_name("__filter_tag"))
-                .map_or(0, |tag| tag.as_f32() as u8),
-            None => vm.filter_tag(value),
-        }
-    }
 }
 
 impl<'a> AppearanceSource<'a> for Vm<'a> {
@@ -926,9 +1037,11 @@ impl<'a> AppearanceSource<'a> for RecordedAppearance<'_, 'a> {
     fn vm(&self) -> &Vm<'a> { self.vm }
 
     fn recorded(&self, id: u32) -> Option<&crate::runtime::Fields> {
-        self.filters.iter().rev().find(|(filter, _)| *filter == id)
-            .map(|(_, fields)| fields)
-            .or_else(|| (id == self.object).then_some(self.fields))
+        (id == self.object).then_some(self.fields)
+    }
+
+    fn recorded_filters(&self, owner: u32) -> Option<&[(u32, crate::runtime::Fields)]> {
+        (owner == self.object && !self.filters.is_empty()).then_some(self.filters)
     }
 }
 
@@ -1373,10 +1486,8 @@ fn filter_kind(name: &str) -> Option<u8> {
 
 /// A direct filter colour slot, as little-endian RGBA. `alpha` is a separate
 /// parameter on `bloom`, so it overrides the alpha parsed from the colour.
-fn filter_color_word<'a>(source: &impl AppearanceSource<'a>, id: u32, name: &str, alpha: Option<f32>) -> Option<u32> {
-    let vm = source.vm();
-    let value = field_any(source, id, name)?;
-    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, Some(value)))?;
+fn filter_color_word(vm: &Vm<'_>, value: Option<Val>, alpha: Option<f32>) -> Option<u32> {
+    let (rgb, parsed_alpha) = crate::runtime::colors::parse(&text_of(vm, value))?;
     let bytes = rgb.to_be_bytes();
     let alpha = alpha
         .map(|a| a.clamp(0.0, 255.0) as u8)
@@ -1414,9 +1525,8 @@ fn plain_color_matrix(c: [u8; 4]) -> [f32; 20] {
 /// The 20-float matrix carried by a filter's `color` slot. A plain colour is
 /// expanded to its diagonal matrix; unlike an atom's `color`, a filter matrix
 /// is always sent even when it is the identity.
-fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback: [f32; 20]) -> [f32; 20] {
-    let vm = source.vm();
-    let Some(value) = field_any(source, id, "color") else { return fallback };
+fn filter_color_matrix(vm: &Vm<'_>, value: Option<Val>, fallback: [f32; 20]) -> [f32; 20] {
+    let Some(value) = value else { return fallback };
     let text = text_of(vm, Some(value));
     if !text.is_empty() {
         if let Some((rgb, alpha)) = crate::runtime::colors::parse(&text) {
@@ -1432,16 +1542,8 @@ fn filter_color_matrix<'a>(source: &impl AppearanceSource<'a>, id: u32, fallback
     }
 }
 
-fn filter_icon<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, default: u32) -> u32 {
-    let vm = source.vm();
-    match field_any(source, id, "icon") {
-        Some(value) => icon_ordinal(vm, resources, Some(value)),
-        None => default,
-    }
-}
-
-fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[f32; 6]> {
-    let matrix = field_any(source, id, "transform").filter(|v| v.tag == 0x29)?;
+fn filter_transform<'a>(source: &impl AppearanceSource<'a>, value: Option<Val>) -> Option<[f32; 6]> {
+    let matrix = value.filter(|v| v.tag == 0x29)?;
     let mut out = IDENTITY_TRANSFORM;
     for (slot, name) in out.iter_mut().zip(["a", "b", "c", "d", "e", "f"]) {
         if let Some(value) = number_any(source, matrix.data, name) {
@@ -1452,6 +1554,14 @@ fn filter_transform<'a>(source: &impl AppearanceSource<'a>, id: u32) -> Option<[
 }
 
 fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32) -> Option<Vec<FilterRecord>> {
+    // An animation endpoint owns the filter slots, in order, as well as their
+    // parameters. The live list may have lost an entry or been rebuilt since.
+    if let Some(slots) = source.recorded_filters(id) {
+        let records: Vec<_> = slots.iter().filter_map(|(filter, fields)| {
+            VmFilter { source, resources, id: *filter, fields: Some(fields) }.record()
+        }).collect();
+        return (!records.is_empty()).then_some(records);
+    }
     let vm = source.vm();
     let items = {
         let list = field_any(source, id, "filters").filter(|v| v.tag == 0x28)?;
@@ -1462,30 +1572,10 @@ fn filters_any<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile
 
 fn filter_records<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], items: Vec<Val>) -> Option<Vec<FilterRecord>> {
     let records: Vec<FilterRecord> = items.into_iter()
-        .filter_map(|value| filter_record(source, resources, value))
+        .filter(|&value| source.vm().is_filter(value))
+        .filter_map(|value| VmFilter { source, resources, id: value.data, fields: None }.record())
         .collect();
     (!records.is_empty()).then_some(records)
-}
-
-/// One attached filter. The filter object holds every slot its type has (the
-/// engine defaults for those `filter()` did not name, `runtime::filters`), and
-/// the engine sends every slot of the type's mask whatever was given
-/// (maybe_Appearance__WriteToMsg). The defaults here only cover a slot the
-/// object somehow lacks. The tag byte is the one the filter got on joining the
-/// list (it keeps it while others are removed or when it is copied); the u32
-/// after it is the filter's `name` string id, 0 without one.
-fn filter_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], value: Val) -> Option<FilterRecord> {
-    let vm = source.vm();
-    if !vm.is_filter(value) {
-        return None;
-    }
-    let kind = filter_kind(&text_any(source, value.data, "type"))?;
-    let id = value.data;
-    let tag = match source.filter_tag(value) { 0 => 1, tag => tag };
-    let name = field_any(source, id, "name")
-        .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
-        .map_or(0, |v| v.data);
-    filter_slots(kind, tag, name, &VmFilter { source, resources, id })
 }
 
 /// What a filter record reads from one filter object, so the per-type slot
@@ -1505,17 +1595,47 @@ struct VmFilter<'v, S> {
     source: &'v S,
     resources: &'v [ResourceFile],
     id: u32,
+    fields: Option<&'v crate::runtime::Fields>,
+}
+
+impl<S> VmFilter<'_, S> {
+    fn field<'a>(&self, name: &str) -> Option<Val> where S: AppearanceSource<'a> {
+        if let Some(fields) = self.fields {
+            return field_ids(self.source.vm(), name).iter().find_map(|id| {
+                fields.get(id).copied().filter(|value| value.tag != 0)
+            });
+        }
+        field_any(self.source, self.id, name)
+    }
+
+    /// A filter keeps its type, tag and name as the client interpolates its parameters.
+    fn record<'a>(&self) -> Option<FilterRecord> where S: AppearanceSource<'a> {
+        let vm = self.source.vm();
+        let kind = filter_kind(&text_of(vm, self.field("type")))?;
+        let tag = match self.fields {
+            Some(fields) => fields.get(&vm.alloc_name("__filter_tag")).map_or(0, |v| v.as_f32() as u8),
+            None => vm.filter_tag(Val::object(self.id)),
+        };
+        let name = self.field("name")
+            .filter(|v| matches!(v.tag, 0x06 | 0x0d) && !vm.string_of(v.data).is_empty())
+            .map_or(0, |v| v.data);
+        filter_slots(kind, tag.max(1), name, self)
+    }
 }
 
 impl<'a, S: AppearanceSource<'a>> FilterParams for VmFilter<'_, S> {
-    fn num(&self, name: &str) -> Option<f32> { number_any(self.source, self.id, name) }
-    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
-        filter_color_word(self.source, self.id, name, alpha)
+    fn num(&self, name: &str) -> Option<f32> {
+        self.field(name).filter(|v| v.tag == 0x2a).map(|v| v.as_f32()).filter(|v| v.is_finite())
     }
-    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source, self.id, IDENTITY_COLOR_MATRIX) }
-    fn icon(&self, default: u32) -> u32 { filter_icon(self.source, self.resources, self.id, default) }
-    fn render_source(&self) -> String { text_any(self.source, self.id, "render_source") }
-    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.id) }
+    fn colour(&self, name: &str, alpha: Option<f32>) -> Option<u32> {
+        filter_color_word(self.source.vm(), self.field(name), alpha)
+    }
+    fn matrix(&self) -> [f32; 20] { filter_color_matrix(self.source.vm(), self.field("color"), IDENTITY_COLOR_MATRIX) }
+    fn icon(&self, default: u32) -> u32 {
+        self.field("icon").map_or(default, |v| icon_ordinal(self.source.vm(), self.resources, Some(v)))
+    }
+    fn render_source(&self) -> String { text_of(self.source.vm(), self.field("render_source")) }
+    fn transform(&self) -> Option<[f32; 6]> { filter_transform(self.source, self.field("transform")) }
     fn half_icon_width(&self) -> f32 { f32::from(self.source.vm().world.tile_w) * 0.5 }
 }
 
@@ -1640,9 +1760,9 @@ fn clamp_i16(v: f32) -> i16 {
 
 /// An object's `pixel_x`, `pixel_y`, `pixel_w`, `pixel_z`: a movable's
 /// inview record offsets (the fifth `0x0008` array) or a client's view offset.
-pub fn pixel_offsets(vm: &Vm<'_>, id: u32) -> [i16; 4] {
+pub(super) fn pixel_offsets<'a>(source: &impl AppearanceSource<'a>, id: u32) -> [i16; 4] {
     ["pixel_x", "pixel_y", "pixel_w", "pixel_z"]
-        .map(|name| number_any(vm, id, name).map_or(0, clamp_i16))
+        .map(|name| number_any(source, id, name).map_or(0, clamp_i16))
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -2215,8 +2335,10 @@ impl<'a, 'b> Builder<'a, 'b> {
     }
 
     /// Return the compact `0x0020` index for an area object id. The appid is
-    /// allocated in creation order; the bind trailer is emitted only once the
-    /// area is actually visible in the map footprint.
+    /// allocated in creation order; every mapped area keeps its `(index, appid)`
+    /// binding in the snapshot so later viewport scrolls, remote anchors and
+    /// live visual updates can bind it on demand (per-link `0x0020` trailers
+    /// filter to the cells sent).
     fn area_appid(&mut self, id: u32) -> u32 {
         // Object id 0 is a valid mapped area. Only the explicit sentinel means
         // "no area".
@@ -2242,7 +2364,7 @@ impl<'a, 'b> Builder<'a, 'b> {
             self.by_area.insert(id, index);
             (index, appid)
         };
-        if visible && !self.area_appids.iter().any(|&(bound, _)| bound == index) {
+        if appid != 0xffff && self.bound_areas.insert(index) {
             self.area_appids.push((index, appid));
         }
         index
@@ -2617,6 +2739,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         appearances: Vec::new(),
         visible_objects,
         area_appids: Vec::new(),
+        bound_areas: HashSet::new(),
         by_area: HashMap::from([(0, 0)]),
         next_area_index: 1,
         default_turf_instance: None,
@@ -2792,8 +2915,8 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     builder.area_appids.dedup_by_key(|(index, _)| *index);
     let mut visual_appids = builder.by_object.clone();
     for (area_id, index) in &builder.by_area {
-        if let Some((_, appid)) = builder.area_appids.iter().find(|(idx, _)| idx == index) {
-            visual_appids.insert(*area_id, *appid);
+        if let Ok(pos) = builder.area_appids.binary_search_by_key(index, |(idx, _)| *idx) {
+            visual_appids.insert(*area_id, builder.area_appids[pos].1);
         }
     }
     // Boot ids are permanent. Stock's first post-login visual id is 6 in a
@@ -2823,7 +2946,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
     for (&value, &id) in &layered_missed {
         overlays.aliases.entry(id).or_default().push(value);
     }
-    WireWorld {
+    let mut world = WireWorld {
         width,
         height,
         depth,
@@ -2838,7 +2961,7 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         turf_area_index: split_levels(turf_area_index, plane, depth as usize).into(),
         area_appids: builder.area_appids.into(),
         area_index: builder.by_area,
-        objects: ObjectIndex::from_objects(objects),
+        objects: ObjectIndex::default(),
         player: player.clone(),
         base_appid: player_appid,
         player_apps: player_apps.into(),
@@ -2863,7 +2986,14 @@ pub fn from_vm(vm: &Vm<'_>, resources: &[ResourceFile], preview: Option<u32>) ->
         layered_appids: builder.layered_values,
         layered_missed,
         overlays,
+        draw_geometry: Default::default(),
+    };
+    for object in objects {
+        let id = object.object_id;
+        world.objects.insert(object);
+        world.refresh_draw_bounds(vm, resources, id);
     }
+    world
 }
 
 /// Which wire record an atom's `0x0026` body is built for. The engine sends an
@@ -3131,15 +3261,20 @@ fn own_mob_word(base: u32, moved: bool) -> u32 {
 /// appearance: a plain colour in the colour var, a matrix in the matrix var.
 /// Stock's frame for `client.color = "#88aaff"` on a client with no verbs
 /// carries 56 bytes, this record with the four colour bytes.
-pub(super) fn client_appearance_body(
-    vm: &Vm<'_>, resources: &[ResourceFile], client: u32, verbs: &[u32], cursor: Val, sink: &mut dyn OverlaySink,
+pub(super) fn client_appearance_body<'a>(
+    source: &impl AppearanceSource<'a>, resources: &[ResourceFile], client: u32, verbs: &[u32],
+    cursor: Val, pixel: [i16; 4], transform: Option<[f32; 6]>, sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let mut record = AppearanceRecord::template(world::APP_CLIENT)?;
     record.id = 0;
     record.verbs = verbs.to_vec();
-    record.pointers[0] = cursor_pointer(vm, resources, cursor, sink);
-    let rgba = color_any(vm, client);
-    match color_value_own(vm, client, rgba) {
+    record.pointers[0] = cursor_pointer(source, resources, cursor, sink);
+    // A desktop bind carries its offsets in the eye state. Only animation
+    // endpoints put all four offsets directly on the client appearance.
+    record.vars.pixel = pixel;
+    record.vars.transform = transform;
+    let rgba = color_any(source, client);
+    match color_value_own(source, client, rgba) {
         Some(ColorValue::Matrix(matrix)) => {
             record.vars.color = [255, 255, 255, rgba[3]];
             record.vars.color_matrix = Some(matrix);
@@ -3147,7 +3282,7 @@ pub(super) fn client_appearance_body(
         Some(ColorValue::Plain(plain)) => record.vars.color = plain,
         None => record.vars.color = rgba,
     }
-    Some(live_record_body(vm, &record))
+    Some(live_record_body(source.vm(), &record))
 }
 
 /// The `0x0026` body (id 0) of an appearance value: what an overlay or underlay
@@ -3241,6 +3376,7 @@ pub(super) fn image_appearance_body<'a>(
     resources: &[ResourceFile],
     object_id: u32,
     appid: u32,
+    sink: &mut dyn OverlaySink,
 ) -> Option<Vec<u8>> {
     let vm = source.vm();
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
@@ -3254,7 +3390,15 @@ pub(super) fn image_appearance_body<'a>(
     record.text = String::new();
     let overrides = field_any(source, object_id, "override").is_some_and(|v| v.truthy());
     record.word = 0x04 | if overrides { IMAGE_OVERRIDE_BIT } else { 0 };
+    for (slot, name) in record.pointers.iter_mut().zip(POINTER_FIELDS) {
+        if let Some(value) = field_any_live(source, object_id, name) {
+            *slot = cursor_pointer(source, resources, value, sink);
+        }
+    }
     fill_live_record(source, resources, object_id, &mut record, PixelOffsets::Hud);
+    let layered = layered_ids(source, resources, Val::object(object_id), sink);
+    record.overlays = sort_layered(&layered.over, false);
+    record.underlays = sort_layered(&layered.under, true);
     Some(live_record_body(vm, &record))
 }
 
@@ -3313,6 +3457,7 @@ fn hud_from_vm_with(
         appearances: Vec::new(),
         visible_objects: HashSet::new(),
         area_appids: Vec::new(),
+        bound_areas: HashSet::new(),
         by_area: HashMap::new(),
         next_area_index: 1,
         default_turf_instance: None,
@@ -3336,7 +3481,7 @@ fn hud_from_vm_with(
 }
 
 /// The atoms in a client's `screen` list, in list order; `None` when it has no list.
-fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
+pub(super) fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
     let screen = vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28)?;
     Some(vm.lists().with_positions(screen.data, |items| items.iter()
         .filter(|item| item.tag == 0x29).map(|item| item.data).collect()))
@@ -3707,11 +3852,18 @@ impl WireWorld {
             layered_appids: Default::default(),
             layered_missed: Default::default(),
             overlays: Default::default(),
+            draw_geometry: Default::default(),
         }
     }
 
     pub fn viewport(&self) -> Viewport {
-        Viewport { view_w: self.view_w, view_h: self.view_h, win_w: self.win_w, win_h: self.win_h }
+        Viewport {
+            view_w: self.view_w,
+            view_h: self.view_h,
+            win_w: self.win_w,
+            win_h: self.win_h,
+            margin: BASE_MARGIN,
+        }
     }
 
     /// 0x003e map/view bounds. `second` is the post-refresh expansion stock DD
@@ -3722,21 +3874,25 @@ impl WireWorld {
     }
 
     pub fn bounds_body_with(&self, second: bool, view: Viewport) -> Vec<u8> {
-        let marker = if second { 2 } else { 1 };
-        let extra = if second { 2u16 } else { 0u16 };
+        let (margin, ww, wh, vw, vh) = if second {
+            let (cw, ch) = view.cache();
+            (view.margin, cw, ch, view.live_view_w(), view.live_view_h())
+        } else {
+            ([1, 1, 1, 1], view.win_w, view.win_h, view.view_w, view.view_h)
+        };
         let mut w = Writer::with_capacity(24);
         w.u16le(self.width)
             .u16le(self.height)
-            .u16le(view.win_w.saturating_add(extra))
-            .u16le(view.win_h.saturating_add(extra))
-            .u16le(view.view_w.saturating_add(extra))
-            .u16le(view.view_h.saturating_add(extra))
+            .u16le(ww)
+            .u16le(wh)
+            .u16le(vw)
+            .u16le(vh)
             .u16le(view.view_w.saturating_sub(2))
             .u16le(view.view_h.saturating_sub(2))
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker)
-            .u16le(marker);
+            .u16le(margin[0])
+            .u16le(margin[1])
+            .u16le(margin[2])
+            .u16le(margin[3]);
         w.into_vec()
     }
 
@@ -3749,7 +3905,8 @@ impl WireWorld {
 
     fn footprint(&self, origin_x: u16, origin_y: u16, view: Viewport) -> Vec<(u16, u16)> {
         let (cache_w, cache_h) = view.cache();
-        let mut cells = Vec::with_capacity(cache_w as usize * cache_h as usize);
+        let cap = usize::from(cache_w.min(self.width)).saturating_mul(usize::from(cache_h.min(self.height)));
+        let mut cells = Vec::with_capacity(cap);
         for y in 0..cache_h {
             for x in 0..cache_w {
                 let wx = origin_x as i32 + x as i32;
@@ -3763,12 +3920,18 @@ impl WireWorld {
     }
 
     /// Top-left of the map cache. Stock DD centres the expanded cache on the
-    /// player with half its width/height, then clamps it to the world edges.
+    /// player using the left/bottom overscan margins, then clamps to the world.
     fn origin(&self, x: u16, y: u16, view: Viewport) -> (u16, u16) {
         let (cache_w, cache_h) = view.cache();
+        let left_half = (view.win_w.saturating_add(2) / 2)
+            .saturating_add(view.margin[0])
+            .saturating_sub(2);
+        let bottom_half = (view.win_h.saturating_add(2) / 2)
+            .saturating_add(view.margin[1])
+            .saturating_sub(2);
         (
-            x.saturating_sub(cache_w / 2).min(self.width.saturating_sub(cache_w)),
-            y.saturating_sub(cache_h / 2).min(self.height.saturating_sub(cache_h)),
+            x.saturating_sub(left_half).min(self.width.saturating_sub(cache_w)),
+            y.saturating_sub(bottom_half).min(self.height.saturating_sub(cache_h)),
         )
     }
 
@@ -3821,8 +3984,8 @@ impl WireWorld {
             return None;
         }
         let (ox, oy) = self.view_origin(x, y, view);
-        let width = view.view_w.saturating_add(2);
-        let height = view.view_h.saturating_add(2);
+        let width = view.live_view_w();
+        let height = view.live_view_h();
         Some((
             (ox.max(0) as u16).min(self.width.saturating_sub(width)),
             (oy.max(0) as u16).min(self.height.saturating_sub(height)),
@@ -3993,6 +4156,7 @@ impl WireWorld {
         y: u16,
         z: u16,
         view: Viewport,
+        visible: &[&WireObject],
     ) -> (std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>, std::collections::BTreeSet<u32>) {
         let (ox, oy) = self.origin(x, y, view);
         let mut turfs = std::collections::BTreeSet::new();
@@ -4007,7 +4171,7 @@ impl WireWorld {
                 }
             }
         }
-        for object in self.visible_objects_with(x, y, z, view) {
+        for object in visible {
             if !turfs.contains(&object.appid) {
                 objs.insert(object.appid);
             }
@@ -4179,6 +4343,7 @@ impl WireWorld {
 
     /// Replace or add an appearance body without changing its id.
     pub fn set_appearance_body(&mut self, appid: u32, body: Vec<u8>) {
+        self.draw_geometry.forget(appid);
         if let Some(previous) = self.appearances.get(&appid) && previous.as_slice() != body.as_slice() {
             self.forget_overlay_id(appid);
             self.appids.replace_remembered(appid, &body);
@@ -4313,6 +4478,7 @@ impl WireWorld {
 
     fn drop_body_owner(&mut self, appid: u32) -> Option<Vec<u32>> {
         if !self.appids.release(appid) { return None; }
+        self.draw_geometry.forget(appid);
         self.appearances.remove(&appid);
         self.forget_overlay_id(appid);
         self.overlays.members.remove(&appid)
@@ -4542,6 +4708,9 @@ impl WireWorld {
             }
         }
         delta.write_sight(&mut w);
+        if flags & 0x40 != 0 {
+            self.write_eye_area(&mut w, x, y, z);
+        }
         let bounds = (self.width.saturating_sub(1), self.height.saturating_sub(1));
         delta.write_sub(&mut w, bounds);
         match mode {
@@ -4617,11 +4786,11 @@ impl WireWorld {
     /// Stock omits an extra when this origin is at the world edge instead of
     /// sending a zero field, but still clamps the value it writes.
     fn view_origin(&self, x: u16, y: u16, view: Viewport) -> (i32, i32) {
-        let width = i32::from(view.view_w) + 2;
-        let height = i32::from(view.view_h) + 2;
+        let left_half = (i32::from(view.view_w) + 1) / 2 + i32::from(view.margin[0]) - 2;
+        let bottom_half = (i32::from(view.view_h) + 1) / 2 + i32::from(view.margin[1]) - 2;
         (
-            i32::from(x) - (width - 1) / 2,
-            i32::from(y) - (height - 1) / 2,
+            i32::from(x) - left_half,
+            i32::from(y) - bottom_half,
         )
     }
 
@@ -4774,7 +4943,7 @@ impl WireWorld {
     /// `see_in_dark`, `see_invisible` or `client.pixel_*` changes while the
     /// eye stays put (byond-re 101e4d00). The object arrays are empty.
     pub fn vision_body(delta: &VisionDelta) -> Vec<u8> {
-        let delta = VisionDelta { bounds: false, ..*delta };
+        let delta = VisionDelta { bounds: false, area_changed: false, ..*delta };
         let mut w = Writer::with_capacity(32);
         w.u8(0x01 | delta.flags());
         delta.write_sight(&mut w);
@@ -4804,7 +4973,7 @@ impl WireWorld {
         mob: u32,
         eye_atom: u32,
     ) -> Vec<u8> {
-        let delta = VisionDelta { bounds: false, ..*delta };
+        let delta = VisionDelta { bounds: false, area_changed: false, ..*delta };
         let mut axes = 0;
         if let Some((px, py)) = delta.position_sent {
             if x != px { axes |= 0x02; }
@@ -4888,6 +5057,22 @@ impl WireWorld {
         }
     }
 
+    /// Compact area ref for the eye's turf (`0` for the implicit default area).
+    pub fn eye_area_ref(&self, x: u16, y: u16, z: u16) -> u32 {
+        let cell = (usize::from(z) * usize::from(self.height) + usize::from(y))
+            * usize::from(self.width)
+            + usize::from(x);
+        self.turf_area_index_at_cell(cell).filter(|&a| a != 0xffff).unwrap_or(0)
+    }
+
+    /// Area DM value for the eye's turf: tag 4 (area), compact area ref, and
+    /// its appearance id (matches stock `0x0007` flags `0x40`).
+    fn write_eye_area(&self, w: &mut Writer, x: u16, y: u16, z: u16) {
+        let area_ref = self.eye_area_ref(x, y, z);
+        let area_appid = self.area_appids.get(area_ref).unwrap_or(1);
+        w.u8(4).u32le(area_ref).u32le(area_appid);
+    }
+
     /// Snapshot of the eye/vision values `0x0007` carries. The two stock
     /// captures disagree on several of these, so they are world data.
     pub fn eye_state(&self) -> EyeState {
@@ -4964,6 +5149,8 @@ impl WireWorld {
         // the x fallback (101e4d00 lines 372-381).
         let axes = if initial {
             0
+        } else if delta.force_eye {
+            0x06
         } else {
             let mut bits = 0;
             if let Some((px, py)) = delta.position_sent {
@@ -4995,19 +5182,18 @@ impl WireWorld {
             // Stock centres the displayed view on the eye and clamps the origin
             // at the world edge, just like the larger map cache in 0x0061.
             let (ox, _) = self.view_origin(x, y, view);
-            let width = view.view_w.saturating_add(2);
+            let width = view.live_view_w();
             w.u16le((ox.max(0) as u16).min(self.width.saturating_sub(width)));
         }
         if flags & 0x10 != 0 {
             let (_, oy) = self.view_origin(x, y, view);
-            let height = view.view_h.saturating_add(2);
+            let height = view.live_view_h();
             w.u16le((oy.max(0) as u16).min(self.height.saturating_sub(height)));
 
         }
         delta.write_sight(&mut w);
         if flags & 0x40 != 0 {
-            // A DM list value: kind 4, then two refs, captured order (0, 1).
-            w.u8(4).u32le(0).u32le(1);
+            self.write_eye_area(&mut w, x, y, z);
         }
         // Vision bounds: the last tile the camera may reach, or 0xffff when
         // the whole map already fits the view.
@@ -5135,12 +5321,12 @@ impl WireWorld {
             let (ox, oy) = self.view_origin(x, y, view);
             if ox > 0 {
                 out[0] |= 0x02;
-                let width = view.view_w.saturating_add(2);
+                let width = view.live_view_w();
                 out.extend_from_slice(&((ox as u16).min(self.width.saturating_sub(width))).to_le_bytes());
             }
             if oy > 0 {
                 out[0] |= 0x04;
-                let height = view.view_h.saturating_add(2);
+                let height = view.live_view_h();
                 out.extend_from_slice(&((oy as u16).min(self.height.saturating_sub(height))).to_le_bytes());
             }
         }
@@ -5186,7 +5372,7 @@ impl WireWorld {
     pub fn visible_objects_with(&self, x: u16, y: u16, z: u16, view: Viewport) -> Vec<&WireObject> {
         let (ox, oy) = self.origin(x, y, view);
         let (cache_w, cache_h) = view.cache();
-        self.objects.in_rect(ox, oy, cache_w, cache_h, z)
+        self.objects.drawn_in_rect(ox, oy, cache_w, cache_h, z, self.draw_view(x, y, view))
     }
 
     /// The map cache rectangle `(origin x, origin y, width, height)` a client
@@ -5734,6 +5920,7 @@ mod tests {
             layered_appids: HashMap::new(),
             layered_missed: HashMap::new(),
             overlays: Default::default(),
+            draw_geometry: Default::default(),
         }
     }
 
@@ -6186,6 +6373,74 @@ mod tests {
     }
 
     #[test]
+    fn viewport_resize_worldstate_sets_eye_axes_and_f40_names_eye_area() {
+        let mut world = capture_world();
+        let plane = usize::from(world.width) * usize::from(world.height);
+        world.turf_area_index = vec![vec![5; plane]].into();
+        world.area_appids = vec![(0, 1), (5, 777)].into();
+        let view = world.viewport();
+        let me = world.preview_self();
+        let state = world.eye_state();
+
+        // Initial frame flags & 0x40 carries (tag=4, area_ref=5, area_appid=777).
+        let init_delta = VisionDelta { bounds: true, ..WireWorld::test_delta(&state, true, 4, 5) };
+        let init = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_SOUTH, true, view, &state, me, &init_delta, 77,
+            SelfRecordMode::Full, 0, 0,
+        );
+        assert_ne!(init[0] & 0x40, 0);
+        let needle = [4u8, 5, 0, 0, 0, 0x09, 0x03, 0, 0];
+        assert!(init.windows(needle.len()).any(|w| w == needle), "f40 must carry eye turf area ref and appid");
+
+        // Bounds resize with unchanged (x, y) forces 0x02|0x04 eye axes + descriptor
+        // and uses empty 11-byte self arrays when the mob did not move.
+        let resize_delta = VisionDelta {
+            position_sent: Some((4, 5)),
+            force_eye: true,
+            ..VisionDelta::default()
+        };
+        let resized = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_SOUTH, false, view, &state, me, &resize_delta, 77,
+            SelfRecordMode::Empty, 0, 0,
+        );
+        assert_eq!(resized[0] & 0x07, 0x07);
+        assert_eq!(u16::from_le_bytes([resized[1], resized[2]]), 4);
+        assert_eq!(u16::from_le_bytes([resized[5], resized[6]]), 5);
+        assert_eq!(resized[0] & 0x40, 0);
+        assert!(resized[resized.len() - 11..].iter().all(|&b| b == 0));
+
+        // Area change on a live step or teleport writes 0x40 + (4, area_ref, area_appid).
+        let area_delta = VisionDelta {
+            position_sent: Some((3, 5)),
+            area_changed: true,
+            ..VisionDelta::default()
+        };
+        let moved_area = world.worldstate_for_live_eye_mode(
+            4, 5, 0, DIR_EAST, false, view, &state, me, &area_delta, 77,
+            SelfRecordMode::Full, 0, 0,
+        );
+        assert_ne!(moved_area[0] & 0x40, 0);
+        assert!(moved_area.windows(needle.len()).any(|w| w == needle));
+        let teleported_area = world.teleport_worldstate_body_with_eye(
+            (4, 5, 0), (1, 1), view, me, &state, &area_delta, SelfRecordMode::Full, 0, 0,
+        );
+        assert_ne!(teleported_area[0] & 0x40, 0);
+        assert!(teleported_area.windows(needle.len()).any(|w| w == needle));
+
+        // WireHud splits placement_bodies and WireHudDiff::bodies at 72 ops per frame.
+        let hud = WireHud {
+            appearances: Vec::new(),
+            placements: (0..150u32).map(|i| WireHudPlacement {
+                object_id: i + 1, ref_id: i + 1, key: 1, ver: 1, appid: 10, kind: 2, icon: 0,
+            }).collect(),
+        };
+        let chunks = hud.placement_bodies(2);
+        assert_eq!(chunks.iter().map(Vec::len).collect::<Vec<_>>(), [72 * 14, 72 * 14, 6 * 14]);
+        let diff = WireHudDiff::between(None, &hud);
+        assert_eq!(diff.bodies.iter().map(Vec::len).collect::<Vec<_>>(), [72 * 14, 72 * 14, 6 * 14]);
+    }
+
+    #[test]
     fn compact_worldstate_frames_keep_the_explicit_eye_descriptor() {
         let world = capture_world();
         let view = world.viewport();
@@ -6481,6 +6736,37 @@ mod tests {
     }
 
     #[test]
+    fn animated_filter_endpoints_keep_slots_removed_before_publication() {
+        crate::runtime::with_test_vm(|vm| {
+            let owner = vm.heap().alloc(4, &[]);
+            // At send time the owner has no filters and neither filter id
+            // names a live heap object. The two captured slots remain ordered.
+            let blur = Val { tag: 6, data: vm.alloc_name("blur") };
+            let size = vm.alloc_name("size");
+            let tag = vm.alloc_name("__filter_tag");
+            let slot = |tag_value, value| vec![
+                (vm.type_field, blur), (size, Val::num(value)), (tag, Val::num(tag_value)),
+            ].into();
+            let from = [(500, slot(1.0, 1.0)), (501, slot(2.0, 2.0))];
+            let to = [(500, slot(1.0, 4.0)), (501, slot(2.0, 2.0))];
+            let owner_fields = vm.fields_of(owner);
+            let plan = AppearanceFieldPlan::new(vm);
+            let prepared = vm.engine.jobs.with_frozen_world(vm.world.shared(), |world, _| {
+                plan.prepare(world, owner, Some(&owner_fields))
+            });
+            for (snapshot, first_size) in [(&from, 1.0), (&to, 4.0)] {
+                let source = RecordedAppearance { vm, object: owner, fields: &owner_fields, filters: snapshot };
+                let source = PreparedAppearanceSource { source: &source, object: owner, fields: prepared.as_ref() };
+                let records = filters_any(&source, &[], owner).unwrap();
+                let mut expected = vec![slots(1, &[("size", first_size)]), slots(1, &[("size", 2.0)])];
+                expected[1].flags = 2;
+                assert_eq!(records, expected);
+            }
+            assert_eq!(filters_any(vm, &[], owner), None);
+        });
+    }
+
+    #[test]
     fn filter_records_send_every_slot_of_the_type() {
         // drop_shadow with nothing given: the engine defaults, colour #00000080.
         let r = slots(3, &[]);
@@ -6638,5 +6924,178 @@ mod tests {
             vm.world.dynamic_fields.borrow_mut().insert(hub_id, Val::null());
             assert_eq!(live_world_hub(vm), "");
         });
+    }
+
+    #[test]
+    fn offscreen_boot_areas_keep_bindings_without_leaking_into_unrelated_grids() {
+        use crate::runtime::{TestClassDefault, with_custom_classes_vm};
+        with_custom_classes_vm(
+            &[("/turf/floor", "/turf"), ("/area/remote", "/area")],
+            &[
+                ("/turf/floor", "name", TestClassDefault::Text("remote turf")),
+                ("/area/remote", "name", TestClassDefault::Text("remote area")),
+            ],
+            |vm| {
+                vm.view_size = (7, 7);
+                let _default_area = vm.heap().alloc(vm.world.default_area, &[]);
+                let turf_class = vm.class_paths.iter().position(|p| p == "/turf/floor").unwrap() as u32;
+                let area_class = vm.class_paths.iter().position(|p| p == "/area/remote").unwrap() as u32;
+                let remote_area = vm.heap().alloc(area_class, &[]);
+                let remote_turf = vm.heap().alloc(
+                    turf_class,
+                    &[(vm.world.loc_id_spatial, Val::object(remote_area))],
+                );
+                {
+                    let mut grid = vm.world.grid.borrow_mut();
+                    grid.dimensions = (96, 24, 1);
+                    grid.turfs = vec![0; 96 * 24];
+                    grid.turfs[11 * 96 + 29] = remote_turf;
+                }
+                let world = from_vm(vm, &[], None);
+                let area_index = *world.area_index.get(&remote_area).expect("indexed at boot");
+                assert_ne!(area_index, 0);
+                assert_eq!(world.turf_area_index_at_cell(11 * 96 + 29), Some(area_index));
+                let area_appid = world.area_appids.get(area_index).expect("bound in snapshot");
+                let body = world.appearance_body(area_appid).expect("area body stored");
+                assert!(body.windows(12).any(|w| w == b"remote area\0"));
+                // A viewport away from (29, 11) must not bind the offscreen area.
+                let mut bound = HashSet::new();
+                let _ = world.turf_grid_body_bound(51, 11, 0, world.viewport(), &mut bound);
+                assert!(bound.contains(&0));
+                assert!(!bound.contains(&area_index));
+            },
+        );
+    }
+
+    #[test]
+    fn image_appearance_serializes_overlays_underlays_and_pointers() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut world = capture_world();
+            let frame = vm.standalone_frame(crate::runtime::WORLD, 0);
+            let image_class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let icon_id = vm.alloc_name("icon");
+            let state_id = vm.alloc_name("icon_state");
+            let plane_id = vm.alloc_name("plane");
+            let layer_id = vm.alloc_name("layer");
+            let overlays_id = vm.alloc_name("overlays");
+            let underlays_id = vm.alloc_name("underlays");
+            let ptr_id = vm.alloc_name("mouse_over_pointer");
+
+            let resource = vm.icon_store.cache_resource("aerial.png".into(), vec![1, 2, 3]);
+            vm.icon_store.set_client_ordinal(resource.data, 777);
+
+            let leaf = vm.heap().alloc(obj_class, &[
+                (state_id, Val { tag: 6, data: vm.alloc_string("basalt".into()) }),
+                (plane_id, Val::num(-32767.0)),
+            ]);
+            let leaf_app = vm.read_appearance(&frame, Val::object(leaf));
+            let nested_list = vm.lists().create(vec![leaf_app], false);
+            let group = vm.heap().alloc(obj_class, &[
+                (icon_id, resource),
+                (plane_id, Val::num(-32767.0)),
+                (overlays_id, Val { tag: 0x28, data: nested_list }),
+            ]);
+            let group_app = vm.read_appearance(&frame, Val::object(group));
+            let under = vm.heap().alloc(obj_class, &[
+                (state_id, Val { tag: 6, data: vm.alloc_string("under".into()) }),
+                (plane_id, Val::num(-32767.0)),
+            ]);
+            let under_app = vm.read_appearance(&frame, Val::object(under));
+
+            let img_ov = vm.lists().create(vec![group_app], false);
+            let img_ul = vm.lists().create(vec![under_app], false);
+            let image = vm.heap().alloc(image_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: image_class }),
+                (plane_id, Val::num(-19.0)),
+                (layer_id, Val::num(10.11)),
+                (overlays_id, Val { tag: 0x28, data: img_ov }),
+                (underlays_id, Val { tag: 0x28, data: img_ul }),
+                (ptr_id, Val::num(2.0)),
+            ]);
+
+            let fields = vm.fields_of(image);
+            let recorded = RecordedAppearance { vm, object: image, fields: &fields, filters: &[] };
+            let mut sink = LiveOverlays::new(&mut world);
+            let body = image_appearance_body(&recorded, &[], image, 0, &mut sink).expect("body");
+            drop(sink);
+            let (parent_id, parent_body, _) = world.intern_appearance(body);
+            world.finish_overlay_publication();
+
+            let parent = AppearanceRecord::decode(&parent_body, false).expect("decode parent");
+            assert_eq!(parent.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(1)]);
+            let drop_ptr_id = vm.alloc_name("mouse_drop_pointer");
+            vm.heap().set(image, drop_ptr_id, Val::num(0.0));
+            let cleared_fields = vm.fields_of(image);
+            let cleared_rec = RecordedAppearance { vm, object: image, fields: &cleared_fields, filters: &[] };
+            let mut cleared_sink = LiveOverlays::new(&mut world);
+            let cleared_body = image_appearance_body(&cleared_rec, &[], image, 0, &mut cleared_sink).expect("cleared");
+            drop(cleared_sink);
+            let cleared = AppearanceRecord::decode(&cleared_body, false).expect("decode cleared");
+            assert_eq!(cleared.pointers, [Pointer::Number(2), Pointer::Number(0), Pointer::Number(0)]);
+            world.finish_overlay_publication();
+            assert_eq!(parent.overlays.len(), 1);
+            assert_eq!(parent.underlays.len(), 1);
+            let ov_id = parent.overlays[0];
+            let ul_id = parent.underlays[0];
+            let ov = AppearanceRecord::decode(world.appearance_body(ov_id).expect("overlay stored"), false).unwrap();
+            assert_eq!(ov.icon, 777);
+            assert_eq!(ov.overlays.len(), 1);
+            let leaf_id = ov.overlays[0];
+            let decoded_leaf = AppearanceRecord::decode(world.appearance_body(leaf_id).expect("nested stored"), false).unwrap();
+            assert_eq!(decoded_leaf.icon_state, "basalt");
+            let decoded_ul = AppearanceRecord::decode(world.appearance_body(ul_id).expect("underlay stored"), false).unwrap();
+            assert_eq!(decoded_ul.icon_state, "under");
+
+            // Releasing the image appearance drops its children cleanly after publication.
+            world.release_appearance(parent_id);
+            world.finish_overlay_publication();
+            assert!(world.appearance_body(parent_id).is_none());
+            assert!(world.appearance_body(ov_id).is_none());
+            assert!(world.appearance_body(leaf_id).is_none());
+            assert!(world.appearance_body(ul_id).is_none());
+        });
+    }
+
+    #[test]
+    fn overscan_margin_and_asymmetric_bounds_match_stock_rules() {
+        // Growth, 1-tile hysteresis, and >=2-tile shrink per side.
+        let m = overscan_margin(BASE_MARGIN, 32, 32, 0, 1, 0, 0);
+        assert_eq!(m, [2, 2, 3, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 0, 0, 0), [2, 2, 3, 2]);
+        let m = overscan_margin(m, 32, 32, 0, 64, 0, 0);
+        assert_eq!(m, [2, 2, 4, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 32, 0, 0), [2, 2, 4, 2]);
+        assert_eq!(overscan_margin(m, 32, 32, 0, 0, 0, 0), [2, 2, 2, 2]);
+
+        // Shake sequence from probe_item17 Visit 2:
+        let m = overscan_margin(BASE_MARGIN, 32, 32, 0, 16, -16, 0);
+        assert_eq!(m, [2, 3, 3, 2]);
+        let m = overscan_margin(m, 32, 32, 0, 32, 0, 32);
+        assert_eq!(m, [2, 3, 3, 3]);
+        let m = overscan_margin(m, 32, 32, -33, 0, 0, 0);
+        assert_eq!(m, [4, 3, 3, 3]);
+        let m = overscan_margin(m, 32, 32, 0, 64, -64, 0);
+        assert_eq!(m, [2, 4, 4, 3]);
+        let m = overscan_margin(m, 32, 32, 0, 0, 0, 0);
+        assert_eq!(m, [2, 2, 2, 3]);
+
+        // Asymmetric 0x003e words, cache origin, and view origin (80x80, view 19x15, eye 39,39).
+        let mut world = capture_world();
+        world.resize_grid(80, 80, 1);
+        let right4 = Viewport::from_view(19, 15).with_margin([2, 2, 4, 2]);
+        let words = |body: Vec<u8>| -> Vec<u16> {
+            body.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect()
+        };
+        assert_eq!(words(world.bounds_body_with(true, right4)),
+            vec![80, 80, 33, 27, 25, 19, 19, 15, 2, 2, 4, 2]);
+        assert_eq!(world.cache_rect(39, 39, right4), (24, 26, 33, 27));
+        assert_eq!(world.view_origin_clamped(39, 39, right4), Some((28, 30)));
+
+        let left4 = Viewport::from_view(19, 15).with_margin([4, 2, 2, 2]);
+        assert_eq!(words(world.bounds_body_with(true, left4)),
+            vec![80, 80, 33, 27, 25, 19, 19, 15, 4, 2, 2, 2]);
+        assert_eq!(world.cache_rect(39, 39, left4), (22, 26, 33, 27));
+        assert_eq!(world.view_origin_clamped(39, 39, left4), Some((26, 30)));
     }
 }

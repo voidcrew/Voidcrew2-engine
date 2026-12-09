@@ -196,6 +196,7 @@ fn fixture(
                 .unwrap()
                 .clone();
             server.pending_image_frames.push(PendingImageFrame {
+                added_at: None,
                 order: 20,
                 conn: 20,
                 frame: Out::Create {
@@ -218,7 +219,7 @@ fn fixture(
                 10.0,
                 &HashMap::new(),
             );
-            server.flush_image_frames();
+            server.flush_image_frames(9.5);
         }
         if pass == 2 && clients >= 3 {
             server.clients[2].publish(|link| {
@@ -311,22 +312,24 @@ fn recorded_map_streams() {
     // Digest of each complete queue stream captured before splitting the sender.
     // The two teleports of mob 800 retain their eye word (zero), and 0x003b
     // client_config reports local=0/0 for guest loopback links as stock DD does.
+    // Checkpoint digests include `ClientView`'s Debug representation, which now
+    // records per-side overscan `margin: [u16; 4]`.
     use sha1::{Digest, Sha1};
     for (id, expected_stream, expected_checkpoints) in [
         (
             20,
             "0b119afc52b6d49da68503da3d483fee8ea56afa",
-            "9e7d6d0e0a3ee38d6e3992e4fafce3da3fb2b90e",
+            "e3ef73d913e5ee888881ebff46b02324ee8e1ea2",
         ),
         (
             21,
             "f06f10622dab7bd9811310fcb5e271eb0feab6fc",
-            "a87b8ecce00b8e62e4f581af686df954a268af3b",
+            "6468032dec7f0063293d49e1cad8cdcdb6aa9d82",
         ),
         (
             22,
             "09ae67b4e6acacf2714c3b88b87c5fe34aa3227f",
-            "40d9fb7356708f7df46a88d58249b963ecd3aadf",
+            "9d584e38f9e168126ebec8dcbf2445bb712a38b0",
         ),
     ] {
         let mut stream = Sha1::new();

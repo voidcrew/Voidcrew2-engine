@@ -1,0 +1,72 @@
+/world
+	fps = 20
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 3
+	sleep_offline = 0
+	mob = /mob/tester
+	turf = /turf/check_tile
+
+/turf/check_tile
+	icon = 'icon.dmi'
+
+/obj/turf_token
+	icon = 'icon.dmi'
+
+var/global/control_start
+var/global/visits = 0
+
+/proc/turf_step(x, y, duration, reset_alpha)
+	var/turf/t = locate(x, y, 1)
+	animate(t, alpha = 241, time = duration)
+	var/endpoint = t.alpha
+	if(reset_alpha)
+		t.alpha = 255
+	return "[endpoint]/[t.alpha]"
+
+/proc/start_tile_pair(x, y)
+	var/turf/t = locate(x, y, 1)
+	animate(t, pixel_x = 3, alpha = 231, time = 4)
+	animate(pixel_x = -3, time = 2)
+
+/mob/tester/proc/control_lifetime()
+	// IDs 28..33 cross a sleeping DM reference with a mapped object or held image.
+	var/turf/held_empty = locate(2, 4, 1)
+	var/turf/held_occupied = locate(4, 4, 1)
+	new /obj/turf_token(held_occupied)
+	new /obj/turf_token(locate(5, 4, 1))
+	client.images += image('icon.dmi', locate(6, 4, 1))
+	client.images += image('icon.dmi', locate(7, 4, 1))
+	new /obj/turf_token(locate(7, 4, 1))
+	src << output("WP226 control-lifetime [world.time]", "rdmark")
+	for(var/x in list(5, 3, 6, 4, 7, 2))
+		start_tile_pair(x, 4)
+	sleep(28)
+	src << output("WP226 control-lifetime-held [held_empty.x] [held_occupied.x]", "rdmark")
+
+/mob/tester/Login()
+	. = ..()
+	loc = locate(5, 5, 1)
+	visits++
+	src << output("WP226 control-join [visits] age [world.time - control_start]", "rdmark")
+	if(visits == 1)
+		spawn(6)
+			control_lifetime()
+		spawn(6)
+			src << output("WP226 control-live [world.time]", "rdmark")
+			turf_step(6, 5, 14, TRUE)
+			turf_step(7, 5, 14, FALSE)
+			sleep(30)
+			src << output("WP226 control-after-expiry [world.time]", "rdmark")
+
+/world/New()
+	..()
+	control_start = world.time
+	var/list/results = list()
+	// IDs 39,10,38,16 distinguish reverse invocation from reverse map traversal.
+	results += turf_step(4, 5, 14, FALSE)
+	results += turf_step(2, 2, 3, TRUE)
+	results += turf_step(3, 5, 14, TRUE)
+	results += turf_step(8, 2, 3, FALSE)
+	text2file("T1=[jointext(results, ",")]", "oracle_terrain_lifetime.txt")

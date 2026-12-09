@@ -1,0 +1,144 @@
+/world
+	maxx = 96
+	maxy = 24
+	maxz = 1
+	view = 3
+	fps = 10
+	turf = /turf/floor
+
+/turf/floor
+	icon = 'tile.dmi'
+
+/turf/floor/shared
+	name = "shared turf"
+/turf/floor/threshold
+	name = "threshold turf"
+/area/shared
+	name = "shared area"
+/area/threshold
+	name = "threshold area"
+
+/obj/sample
+	icon = 'tile.dmi'
+	var/const/shift = 22 * 32
+
+/obj/sample/proc/configure(mode)
+	name = "extent-[mode]"
+	switch(mode)
+		if("plain")
+			return
+		if("pixel", "resize")
+			pixel_x = shift
+		if("fixed")
+			pixel_w = shift
+		if("limit")
+			pixel_x = 32
+		if("over-limit")
+			pixel_x = 33
+		if("chunk-only")
+			pixel_x = 96
+		if("collision")
+			bound_width = shift + 32
+		if("matrix")
+			transform = matrix(1, 0, shift, 0, 1, 0)
+		if("maptext")
+			maptext = "label"
+			maptext_x = shift
+		if("big")
+			var/icon/big = icon(icon)
+			big.Scale(shift + 32, 32)
+			icon = big
+		if("nested", "under", "locked", "child-locked", "filtered")
+			var/mutable_appearance/leaf = new
+			leaf.icon = icon
+			leaf.pixel_w = shift
+			if(mode == "child-locked")
+				leaf.appearance_flags = TILE_BOUND
+			var/mutable_appearance/group = new
+			group.overlays = list(leaf)
+			if(mode == "under")
+				underlays = list(group)
+			else
+				overlays = list(group)
+			if(mode == "locked")
+				appearance_flags |= TILE_BOUND
+			if(mode == "filtered")
+				filters = filter(type = "blur", size = 8)
+		if("vis")
+			var/obj/child = new
+			child.icon = icon
+			child.pixel_w = shift
+			vis_contents += child
+
+/mob/Login()
+	loc = locate(52, 12, 1)
+	..()
+
+/client/var/list/samples
+/client/Topic(href, list/args)
+	if(!args["extent"])
+		return ..()
+	switch(args["extent"])
+		if("setup")
+			samples = list()
+			for(var/mode in list("plain", "pixel", "fixed", "collision", "matrix", "maptext", "big", "nested", "under", "locked", "child-locked", "filtered", "vis", "resize", "limit", "over-limit", "chunk-only"))
+				// x=31 plus 33px crosses the boundary into the eye's chunk by one pixel.
+				var/x_position = 30
+				switch(mode)
+					if("limit", "over-limit")
+						x_position = 31
+					if("resize")
+						x_position = 29
+					if("vis")
+						x_position = 28
+				var/obj/sample/o = new(locate(x_position, 12, 1))
+				o.configure(mode)
+				samples += o
+		if("near")
+			mob.loc = locate(30, 12, 1)
+		if("far")
+			mob.loc = locate(86, 12, 1)
+		if("return")
+			mob.loc = locate(52, 12, 1)
+		if("shrink", "grow")
+			for(var/obj/sample/o in samples)
+				if(o.name == "extent-vis")
+					var/obj/child = o.vis_contents[1]
+					child.pixel_w = args["extent"] == "grow" ? 22 * 32 : 0
+				if(o.name == "extent-resize")
+					o.pixel_x = args["extent"] == "grow" ? 22 * 32 : 0
+		if("remove-one")
+			// Several surviving shapes share the turf of the removed shape.
+			for(var/obj/sample/o in samples)
+				if(o.name == "extent-pixel")
+					del(o)
+					break
+		if("remove")
+			for(var/obj/sample/o in samples)
+				del(o)
+	src << output("RD_MARK [args["extent"]]", "rdmark")
+
+/proc/t1()
+	var/obj/sample/o = new(locate(30, 12, 1))
+	o.configure("pixel")
+	. = "[o.x]|[o.y]|[o.pixel_x]"
+	del(o)
+
+/proc/t2()
+	var/obj/sample/o = new
+	o.configure("nested")
+	var/mutable_appearance/group = new(o.overlays[1])
+	var/mutable_appearance/leaf = new(group.overlays[1])
+	return "[length(group.overlays)]|[leaf.pixel_w]"
+
+/proc/t3()
+	var/turf/floor/shared/shared = new(locate(30, 12, 1))
+	var/turf/floor/threshold/threshold = new(locate(31, 12, 1))
+	var/area/shared/shared_room = new
+	var/area/threshold/threshold_room = new
+	shared_room.contents += shared
+	threshold_room.contents += threshold
+	return "[world.maxx]x[world.maxy]|[shared.name]|[shared.loc.name]|[threshold.name]|[threshold.loc.name]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]", "oracle_drawextent.txt")

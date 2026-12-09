@@ -1,0 +1,76 @@
+/proc/t1()
+	var/mutable_appearance/look = new
+	look.filters = list("type" = "blur", "size" = 12)
+	var/obj/o = new
+	o.appearance = look
+	return "[length(look.filters)]|[length(o.filters)]|[o.filters[1]?.size]"
+
+/proc/t2()
+	var/obj/o = new
+	o.filters = list("type" = "blur", "size" = 12)
+	return "[length(o.filters)]|[o.filters[1]?.size]"
+
+/proc/t3()
+	var/obj/o = new
+	var/list/params = list("type" = "blur", "size" = 6, "name" = "edge")
+	o.vars["filters"] = list(null, "skip", params, 888, filter(type="outline"), list(params.Copy()))
+	return "[length(o.filters)]|[o.filters["edge"]?.size]"
+
+/proc/t4()
+	var/obj/o = new
+	var/F = filter(type = "blur")
+	o.filters = list(list(list(F)))
+	return length(o.filters)
+
+/proc/t5()
+	var/obj/o = new
+	var/F = filter(type = "blur")
+	o.filters = list(F, "unknown" = 1)
+	return length(o.filters)
+
+/proc/t6()
+	var/obj/o = new
+	o.filters = list("type" = "wrong")
+	return length(o.filters)
+
+/proc/t7()
+	var/obj/o = new
+	o.filters = filter(type = "blur", size = 7)
+	var/dm_filter/old = o.filters[1]
+	var/caught = 0
+	try
+		o.filters = list(filter(type = "outline"), list("type" = "blur", "bad_key" = 1))
+	catch(var/exception/e)
+		caught = 1
+	var/writable = 1
+	try
+		old.size = 9
+	catch(var/exception/write_error)
+		writable = 0
+	return "[caught]|[length(o.filters)]|[o.filters[1]?.type]|[writable]"
+
+/proc/t8()
+	var/obj/o = new
+	o.filters += list("type" = "blur", "size" = 4)
+	return "[length(o.filters)]|[length(o.filters) ? o.filters[1].size : 0]"
+
+/proc/t9()
+	var/mutable_appearance/look = new
+	look.filters = list("type" = "color", "color" = list(0, 1, 0, 0, 1, 0, 0, 0, 1))
+	var/obj/o = new
+	o.appearance = look
+	var/dm_filter/f = o.filters[1]
+	var/list/m = f.color
+	return "[length(m)]|[m[2]]"
+
+/proc/t10()
+	var/obj/o = new
+	var/alist/p = alist("type" = "blur", "size" = 19)
+	o.filters = p
+	return "[length(o.filters)]|[o.filters[1]?.size]"
+
+/world/New()
+	var/out = ""
+	for(var/i in 1 to 10)
+		out += "T[i]=[call("/proc/t[i]")()]\n"
+	text2file(out, "oracle_filterparams.txt")

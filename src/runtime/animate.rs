@@ -20,7 +20,7 @@
 
 use super::state::*;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 
 pub(crate) const ANIMATION_END_NOW: u32 = 0x1;
@@ -63,6 +63,8 @@ pub(crate) type StepFields = Fields;
 /// appearance that actually differs in the filter.
 pub(crate) type FilterSnapshot = Vec<(u32, Fields)>;
 
+pub(crate) type ClientMatrices = [Option<[f32; 6]>; 2];
+
 /// Pruning runs at least once per this many animate() calls, so a run with no net loop
 /// (probes, run-to-completion) keeps only live sequences.
 const PRUNE_EVERY: u32 = 256;
@@ -82,6 +84,14 @@ pub(crate) struct AnimStep {
     /// atom step; `Some` when animate() targeted a filter.
     pub(crate) from_filters: Option<Rc<FilterSnapshot>>,
     pub(crate) to_filters: Option<Rc<FilterSnapshot>>,
+    /// Private desktop transform at each endpoint. A plain transform-only
+    /// call goes through /client's var setter and keeps its displayed matrix.
+    pub(crate) client_matrices: Option<Rc<ClientMatrices>>,
+    /// Min/max effective client pixel offsets `[min_x, max_x, min_y, max_y]`
+    /// (`pixel_x + pixel_w`, `pixel_y + pixel_z`) across `from`/`to`, retained
+    /// after `take_animations_where` drops the field snapshots so `0x003e`
+    /// overscan margins stay widened for the full sequence + 3.5-tick grace.
+    pub(crate) client_pixel_bounds: Option<[i32; 4]>,
     /// This step's time, in deciseconds.
     pub(crate) time: f32,
     /// On a sequence's first step: the sequence's total time.
@@ -140,6 +150,10 @@ pub(crate) struct AnimRegistry {
 }
 
 impl AnimRegistry {
+    pub(crate) fn client_matrix(&self, object: u32) -> Option<[f32; 6]> {
+        self.inner.borrow().client_matrices.get(&object).copied()
+    }
+
     pub(crate) fn assert_idle(&self) {
         drop(self.inner.borrow_mut());
     }
@@ -172,9 +186,11 @@ impl AnimRegistry {
 
     pub(crate) fn step_bytes(&self) -> usize {
         let registry = self.inner.borrow();
-        crate::engine::memory::map_bytes(&registry.objects) + registry.objects.values().map(|anim| {
+        crate::engine::memory::map_bytes(&registry.objects)
+            + crate::engine::memory::map_bytes(&registry.client_matrices) + registry.objects.values().map(|anim| {
             crate::engine::memory::vec_bytes(&anim.steps)
                 + anim.steps.iter().filter_map(|s| s.command.as_ref()).map(String::capacity).sum::<usize>()
+                + anim.steps.iter().filter(|s| s.client_matrices.is_some()).count() * size_of::<ClientMatrices>()
         }).sum::<usize>()
     }
 
@@ -201,9 +217,16 @@ struct ObjAnim {
 pub(crate) struct AnimUpdate {
     pub(crate) object: u32,
     pub(crate) steps: Vec<AnimStep>,
-    /// An animate() call changed the list (DD then refreshes the object for every
-    /// client that sees it); false when only pruning dropped finished sequences.
-    pub(crate) by_call: bool,
+    pub(crate) cause: UpdateCause,
+}
+
+/// If several changes happened before dispatch, an explicit call takes priority.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum UpdateCause {
+    #[default]
+    Pruned,
+    Expired,
+    Call,
 }
 
 #[derive(Default)]
@@ -213,17 +236,34 @@ struct Registry {
     /// not the atom that owns the step list.
     last: Option<(Target, u32)>,
     objects: HashMap<u32, ObjAnim>,
+    /// /client has no transform var of its own. The appearance setter used by
+    /// multi-var and relative calls can nevertheless transform its desktop.
+    client_matrices: HashMap<u32, [f32; 6]>,
     seq: u16,
     next_uid: u64,
-    /// Objects whose list changed, and whether an animate() call changed it.
-    dirty: std::collections::BTreeMap<u32, bool>,
+    dirty: std::collections::BTreeMap<u32, UpdateCause>,
+    /// Earliest published finite sequence end per target. World time is nonnegative,
+    /// so its f64 bits preserve order and allow replacing an object's deadline exactly.
+    ends: BTreeSet<(u64, u32)>,
+    end_by_object: HashMap<u32, u64>,
     flushes: u32,
     calls: u32,
 }
 
 impl Registry {
-    fn mark(&mut self, object: u32, by_call: bool) {
-        *self.dirty.entry(object).or_insert(false) |= by_call;
+    fn mark(&mut self, object: u32, cause: UpdateCause) {
+        let entry = self.dirty.entry(object).or_default();
+        *entry = (*entry).max(cause);
+    }
+
+    fn schedule_end(&mut self, object: u32, end: Option<u64>) {
+        if let Some(old) = self.end_by_object.remove(&object) {
+            self.ends.remove(&(old, object));
+        }
+        if let Some(end) = end {
+            self.ends.insert((end, object));
+            self.end_by_object.insert(object, end);
+        }
     }
 }
 
@@ -295,6 +335,7 @@ struct Target {
     write: u32,
     /// Object that owns the step list (the filter's owner).
     owner: u32,
+    client: bool,
 }
 
 impl Vm<'_> {
@@ -311,6 +352,7 @@ impl Vm<'_> {
     /// next publication so already published endpoints get their normal grace.
     pub(crate) fn forget_animation_target(&self, id: u32) {
         let mut registry = self.world.animations.inner.borrow_mut();
+        if !registry.client_matrices.is_empty() { registry.client_matrices.remove(&id); }
         if registry.last.is_some_and(|(target, _)| target.owner == id || target.write == id)
             && let Some((target, _)) = registry.last.take()
             && target.write != id {
@@ -318,7 +360,7 @@ impl Vm<'_> {
         }
         if let Some(mut anim) = registry.objects.remove(&id) {
             clear_steps(&self.world.ref_counts, &mut anim.steps);
-            registry.dirty.insert(id, false);
+            registry.dirty.insert(id, UpdateCause::Pruned);
         }
     }
 
@@ -332,7 +374,7 @@ impl Vm<'_> {
         let mut r = self.world.animations.inner.borrow_mut();
         if let Some(mut old) = r.objects.remove(&target.owner) && !old.steps.is_empty() {
             clear_steps(&f.world.ref_counts, &mut old.steps);
-            r.mark(target.owner, true);
+            r.mark(target.owner, UpdateCause::Call);
         }
         Ok(())
     }
@@ -351,6 +393,38 @@ impl Vm<'_> {
         self.world.animations.inner.borrow().dirty.keys().any(|&object| self.is_image_object(object))
     }
 
+    /// Visit the retained `[min_x, max_x, min_y, max_y]` client pixel bounds of
+    /// every active (non-superseded, not yet past the 3.5-tick expiry cutoff)
+    /// animation step on `object`.
+    pub(crate) fn for_each_active_client_pixel_bounds(
+        &self,
+        object: u32,
+        mut visit: impl FnMut([i32; 4]),
+    ) {
+        let send_cutoff = self.world.time.get() - 3.5;
+        let r = self.world.animations.inner.borrow();
+        let Some(anim) = r.objects.get(&object) else { return };
+        let steps = &anim.steps;
+        let mut i = 0;
+        while i < steps.len() {
+            let mut end = i + 1;
+            while end < steps.len() && !steps[end].is_head() {
+                end += 1;
+            }
+            let head = &steps[i];
+            let retired = head.flags & STEP_SUPERSEDED != 0
+                || (head.end >= 0.0 && head.end <= send_cutoff);
+            if !retired {
+                for step in &steps[i..end] {
+                    if let Some(bounds) = step.client_pixel_bounds {
+                        visit(bounds);
+                    }
+                }
+            }
+            i = end;
+        }
+    }
+
     fn take_animations_where(&self, images_only: bool) -> Vec<AnimUpdate> {
         let now = self.world.time.get();
         let mut r = self.world.animations.inner.borrow_mut();
@@ -358,16 +432,37 @@ impl Vm<'_> {
         if r.flushes % 256 == 0 {
             self.prune_animations(&mut r, now);
         }
+        // A connected viewer gets an empty fresh frame when the last sequence
+        // ages out. Visit due targets each pass without scanning all animations.
+        let send_cutoff = now - 3.5;
+        while let Some(&(end, object)) = r.ends.first() {
+            if f64::from_bits(end) > send_cutoff { break; }
+            r.schedule_end(object, None);
+            if let Some(anim) = r.objects.get_mut(&object) {
+                let changed = prune_sequences_where(&self.world.ref_counts, &mut anim.steps,
+                    |time| time <= send_cutoff);
+                let finished = anim.steps.is_empty();
+                if finished { r.objects.remove(&object); }
+                if changed { r.mark(object, if finished { UpdateCause::Expired } else { UpdateCause::Pruned }); }
+            }
+        }
         let dirty = std::mem::take(&mut r.dirty);
         let (selected, deferred): (std::collections::BTreeMap<_, _>, _) = dirty.into_iter()
             .partition(|(object, _)| !images_only || self.is_image_object(*object));
         r.dirty = deferred;
-        selected.into_iter().map(|(object, by_call)| {
+        selected.into_iter().map(|(object, cause)| {
+            let mut next_end = None;
             let steps = match r.objects.get_mut(&object) {
                 Some(anim) => {
                     let mut end = anim.steps.first().map_or(0.0, |step| step.end);
-                    anim.steps.iter_mut().map(|step| {
-                        if step.is_head() { end = step.end; }
+                    anim.steps.iter_mut().enumerate().map(|(i, step)| {
+                        if i == 0 || step.is_head() {
+                            end = step.end;
+                            if end >= 0.0 && end.is_finite() {
+                                let bits = end.abs().to_bits();
+                                next_end = Some(next_end.map_or(bits, |old: u64| old.min(bits)));
+                            }
+                        }
                         // Appending or ending a loop can revise the head after an
                         // intermediate step was recorded. Its endpoints must
                         // survive through the last iteration of the whole chain.
@@ -378,12 +473,14 @@ impl Vm<'_> {
                         step.to = None;
                         step.from_filters = None;
                         step.to_filters = None;
+                        step.client_matrices = None;
                         published
                     }).collect()
                 }
                 None => Vec::new(),
             };
-            AnimUpdate { object, steps, by_call }
+            r.schedule_end(object, next_end);
+            AnimUpdate { object, steps, cause }
         }).collect()
     }
 
@@ -403,7 +500,9 @@ impl Vm<'_> {
             };
             let keep = !anim.steps.is_empty();
             if expired || !keep {
-                dirty.entry(id).or_insert(false);
+                let cause = if alive && expired && !keep { UpdateCause::Expired } else { UpdateCause::Pruned };
+                let entry = dirty.entry(id).or_default();
+                *entry = (*entry).max(cause);
             }
             keep
         });
@@ -509,11 +608,12 @@ impl Vm<'_> {
             if let Some(class) = f.heap().class_of(object.data) {
                 if self.is_filter(object) {
                     let owner = self.filter_owner(object).unwrap_or(object.data);
-                    return Ok(Target { write: object.data, owner });
+                    return Ok(Target { write: object.data, owner, client: false });
                 }
                 let atom = matches!(f.world.class_tags.get(class as usize), Some(0x08..=0x0B));
-                if atom || self.is_image_family(class) || self.class_is_client(class) {
-                    return Ok(Target { write: object.data, owner: object.data });
+                let client = !atom && self.class_is_client(class);
+                if atom || client || self.is_image_family(class) {
+                    return Ok(Target { write: object.data, owner: object.data, client });
                 }
                 // A datum: dd.exe names its own datum type code.
                 return Err(format!("invalid object type 33:{}", object.data));
@@ -535,7 +635,15 @@ impl Vm<'_> {
         let (target, mut chain) = match args.object {
             Some(object) => {
                 let target = self.animate_target(f, object)?;
-                (target, continue_flag)
+                let same_owner = last_alive.is_some_and(|(prev, _)| prev.owner == target.owner);
+                // Switching between an owner and one of its filters (or between two
+                // distinct filters on the same owner) continues the same sequence in
+                // dd.exe (DM ref "animate proc / Filters"), whereas repeating the exact
+                // same filter or atom explicitly starts a new sequence.
+                let filter_switch = last_alive.is_some_and(|(prev, _)| {
+                    prev.owner == target.owner && prev.write != target.write
+                });
+                (target, (continue_flag && same_owner) || filter_switch)
             }
             None => {
                 let Some((target, _)) = last_alive else {
@@ -568,9 +676,6 @@ impl Vm<'_> {
                 }
             }
         }
-        if args.tag.is_some() {
-            chain = false;
-        }
         let tag = match args.tag {
             Some(v) if v.tag == 0x06 => v.data + 1,
             Some(v) if v.tag != 0x00 => self.alloc_string(self.render_val(&v)) + 1,
@@ -579,6 +684,9 @@ impl Vm<'_> {
         let mut flags = args.flags & !ANIMATION_CONTINUE;
         if tag != 0 {
             flags |= ANIMATION_PARALLEL;
+        }
+        if args.tag.is_some() || flags & (ANIMATION_PARALLEL | ANIMATION_END_NOW) != 0 {
+            chain = false;
         }
         if flags & ANIMATION_SLICE != 0 {
             // DD's slice branch writes no vars: it adds or updates a slice node at the
@@ -611,25 +719,60 @@ impl Vm<'_> {
             }
             r.calls = r.calls.wrapping_add(1);
         }
+        let read_client_pixels = |owner: u32| -> (i32, i32) {
+            let num = |name: &str| -> i32 {
+                self.field_by_name(Val::object(owner), name)
+                    .filter(|v| v.tag == 0x2a)
+                    .map_or(0, |v| i32::from(v.as_f32().clamp(-32768.0, 32767.0) as i16))
+            };
+            (num("pixel_x") + num("pixel_w"), num("pixel_y") + num("pixel_z"))
+        };
+        let from_px = target.client.then(|| read_client_pixels(target.owner));
         let filter_step = target.write != target.owner;
         let from = self.fields_of(target.owner);
-        let from_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
+        // Freeze attached filter fields on owner steps too: a chained filter
+        // animate() in the same tick mutates those filter objects before the
+        // net loop builds the earlier steps' endpoint appearances.
+        let from_filters = self.filter_snapshot_opt(target.owner);
         self.exec.animate_call.set(call_id);
         self.exec.animate_write.set(true);
         let written = self.animate_write(f, target, &args, flags, depth);
         self.exec.animate_write.set(false);
         self.exec.animate_call.set(0);
         written?;
+        let client_pixel_bounds = from_px.map(|(fx, fy)| {
+            let (tx, ty) = read_client_pixels(target.owner);
+            [fx.min(tx), fx.max(tx), fy.min(ty), fy.max(ty)]
+        });
         let to = self.fields_of(target.owner);
-        let to_filters = filter_step.then(|| Rc::new(self.filter_snapshot(target.owner)));
+        let to_filters = if filter_step || args.source.is_some() {
+            self.filter_snapshot_opt(target.owner)
+        } else {
+            from_filters.clone()
+        };
+        let client_matrices = if target.client {
+            let mut registry = self.world.animations.inner.borrow_mut();
+            let before = registry.client_matrices.get(&target.owner).copied();
+            let appearance_write = args.vars.len() >= 2 || flags & ANIMATION_RELATIVE != 0;
+            let after = if args.source.is_some()
+                || (appearance_write && args.vars.iter().any(|(name, _)| name == "transform")) {
+                let matrix = self.field_by_name(Val::object(target.owner), "transform")
+                    .and_then(|value| self.matrix_components(f, value))
+                    .filter(|m| *m != [1., 0., 0., 0., 1., 0.]);
+                if let Some(m) = matrix { registry.client_matrices.insert(target.owner, m); }
+                else { registry.client_matrices.remove(&target.owner); }
+                matrix
+            } else { before };
+            (before.is_some() || after.is_some()).then(|| Rc::new([before, after]))
+        } else { None };
         // dd.exe publishes one appearance change per animate() call, after all
-        // of its vars have taken their final values. Deferred per-var writes in
+        // of its vars have taken their final values (including filter animations
+        // targeting an image's attached filters). Deferred per-var writes in
         // image_write_done are skipped while ANIMATE_WRITE is set.
-        if target.write == target.owner
-            && self.is_image_object(target.owner)
-            && !from.entries().eq(to.entries())
-        {
-            self.record_image_update(target.owner, to.clone(), call_id);
+        let fields_changed = target.write == target.owner && !from.entries().eq(to.entries());
+        let filters_changed = !same_filter_snapshot(&from_filters, &to_filters);
+        if self.is_image_object(target.owner) && (fields_changed || filters_changed) {
+            self.record_image_update_with_filters(target.owner, to.clone(), to_filters.clone(), call_id);
         }
         let now = self.world.time.get() + self.world.animation_clock_gap.get();
         let command = args.command.filter(|v| v.tag != 0x00).map(|v| self.render_val(&v));
@@ -653,11 +796,13 @@ impl Vm<'_> {
                 to: Some(Rc::new(to)),
                 from_filters,
                 to_filters,
+                client_matrices,
+                client_pixel_bounds,
                 time: step_time,
                 duration: step_time,
                 loops: 1,
                 easing: args.easing,
-                flags: flags & !(ANIMATION_RELATIVE | ANIMATION_END_NOW),
+                flags: flags & !ANIMATION_RELATIVE,
                 start: now,
                 end: -1.0,
                 // DD only assigns a sequence id when the call starts a new
@@ -672,13 +817,16 @@ impl Vm<'_> {
             if step.command.is_some() {
                 step.flags |= STEP_HAS_COMMAND;
             }
-            if chain && flags & ANIMATION_PARALLEL == 0
+            if chain && flags & (ANIMATION_PARALLEL | ANIMATION_END_NOW) == 0
                 && let Some(head) = last_head(&mut anim.steps)
             {
                 // Another step of the same sequence: it lengthens the sequence.
                 head.duration += step_time;
                 if head.loops > 0 {
                     head.end = head.start + f64::from(head.loops) * f64::from(head.duration);
+                }
+                if flags & ANIMATION_END_LOOP != 0 {
+                    end_loop(head, now);
                 }
                 // The head owns the current expiry. The net layer reads it
                 // for all steps on publication. The sequence id is not copied: DD's
@@ -688,10 +836,11 @@ impl Vm<'_> {
                     head.flags |= SEQ_HAS_COMMAND;
                 }
                 step.tag = head.tag;
-                step.flags &= !(ANIMATION_PARALLEL | ANIMATION_END_LOOP);
+                step.flags &= !ANIMATION_PARALLEL;
                 for_each_step_value(&step, |v| super::refcount::counted::track_add(&f.world.ref_counts, v));
                 anim.steps.push(step);
             } else {
+                step.continued = false;
                 // Only a new sequence takes the next global sequence id.
                 *seq = seq.wrapping_add(1);
                 if *seq == 0 {
@@ -713,7 +862,7 @@ impl Vm<'_> {
                 for_each_step_value(&step, |v| super::refcount::counted::track_add(&f.world.ref_counts, v));
                 anim.steps.push(step);
             }
-            *dirty.entry(target.owner).or_insert(false) |= true;
+            dirty.insert(target.owner, UpdateCause::Call);
         }
         if debug_enabled() {
             eprintln!("[animate] object={} chain={chain} flags={flags:#x} time={}", target.owner, args.time);
@@ -740,7 +889,7 @@ impl Vm<'_> {
         if anim.steps.is_empty() {
             r.objects.remove(&owner);
         }
-        r.mark(owner, true);
+        r.mark(owner, UpdateCause::Call);
     }
 
     pub(crate) fn fields_of(&self, object: u32) -> Fields {
@@ -752,7 +901,7 @@ impl Vm<'_> {
     /// The fields of every filter attached to `owner`. Filter writes change the
     /// filter object, so these are the only record of a filter animation step's
     /// before/after look.
-    fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
+    pub(crate) fn filter_snapshot(&self, owner: u32) -> FilterSnapshot {
         let list = self.heap().allocated_own(owner, self.filters_id());
         let Some(list) = list.filter(|value| value.tag == 0x28) else { return Vec::new() };
         let ids: Vec<u32> = self.lists().items(list.data).into_iter()
@@ -761,6 +910,11 @@ impl Vm<'_> {
             .collect();
         ids.into_iter().filter(|&id| id < self.heap().arena_len())
             .map(|id| (id, self.fields_of(id))).collect()
+    }
+
+    pub(crate) fn filter_snapshot_opt(&self, owner: u32) -> Option<Rc<FilterSnapshot>> {
+        let snap = self.filter_snapshot(owner);
+        (!snap.is_empty()).then(|| Rc::new(snap))
     }
 
     /// Give the target its final values.
@@ -889,6 +1043,19 @@ impl Vm<'_> {
     }
 }
 
+/// Whether two optional filter snapshots contain identical filter ids and fields.
+fn same_filter_snapshot(a: &Option<Rc<FilterSnapshot>>, b: &Option<Rc<FilterSnapshot>>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            Rc::ptr_eq(a, b)
+                || (a.len() == b.len()
+                    && a.iter().zip(b.iter()).all(|((ia, fa), (ib, fb))| ia == ib && fa.entries().eq(fb.entries())))
+        }
+        _ => false,
+    }
+}
+
 /// The last sequence's first step.
 fn last_head(steps: &mut [AnimStep]) -> Option<&mut AnimStep> {
     let index = steps.iter().rposition(AnimStep::is_head).or(if steps.is_empty() { None } else { Some(0) })?;
@@ -937,10 +1104,14 @@ fn remove_sequences_at(
 /// A plain successor can finish before the next animate() call. Remove its
 /// superseded predecessors in the same pass, while its start is still known.
 fn prune_elapsed_sequences(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>, now: f64) -> bool {
-    let cutoff = now - 3.5;
-    let successor = steps.iter().rposition(|s| s.flags & SEQ_HEAD != 0 && s.start < cutoff);
+    prune_sequences_where(counts, steps, |time| time < now - 3.5)
+}
+
+fn prune_sequences_where(counts: &RefCell<super::refcount::RefCounts>, steps: &mut Vec<AnimStep>,
+                         elapsed: impl Fn(f64) -> bool) -> bool {
+    let successor = steps.iter().rposition(|s| s.flags & SEQ_HEAD != 0 && elapsed(s.start));
     remove_sequences_at(counts, steps, |index, head| {
-        (head.end >= 0.0 && head.end < cutoff)
+        (head.end >= 0.0 && elapsed(head.end))
             || (head.flags & STEP_SUPERSEDED != 0 && successor.is_some_and(|next| index < next))
     })
 }
@@ -1077,6 +1248,8 @@ mod tests {
             to: None,
             from_filters: None,
             to_filters: None,
+            client_matrices: None,
+            client_pixel_bounds: None,
             time: 1.0,
             duration: 1.0,
             loops: 1,
@@ -1104,14 +1277,14 @@ mod tests {
                 registry.objects.insert(id, ObjAnim {
                     created: vm.creation_of(id), steps: vec![step(0, 0, 0.0, -1.0)],
                 });
-                registry.mark(id, true);
+                registry.mark(id, UpdateCause::Call);
             }
-            registry.last = Some((Target { write: child, owner: child }, vm.creation_of(child)));
+            registry.last = Some((Target { write: child, owner: child, client: false }, vm.creation_of(child)));
             drop(registry);
             vm.delete_movable(&f, parent);
             let updates = vm.take_animations();
             assert_eq!(updates.len(), 2);
-            assert!(updates.iter().all(|u| u.steps.is_empty() && !u.by_call));
+            assert!(updates.iter().all(|u| u.steps.is_empty() && u.cause == UpdateCause::Pruned));
             assert!(vm.world.animations.inner.borrow().last.is_none());
         });
     }
@@ -1129,11 +1302,41 @@ mod tests {
             ];
             let mut registry = vm.world.animations.inner.borrow_mut();
             registry.objects.insert(id, ObjAnim { created, steps });
-            registry.mark(id, true);
+            registry.mark(id, UpdateCause::Call);
             drop(registry);
             let updates = vm.take_animations();
             let ends: Vec<_> = updates[0].steps.iter().map(|step| step.end).collect();
             assert_eq!(ends, [24.0, 24.0, 24.0, 30.0, 30.0]);
+        });
+    }
+
+    #[test]
+    fn last_sequence_expiry_publishes_one_empty_list_after_its_current_deadline() {
+        crate::runtime::with_test_vm(|vm| {
+            let id = vm.heap().alloc(0, &[]);
+            let mut r = vm.world.animations.inner.borrow_mut();
+            r.objects.insert(id, ObjAnim {
+                created: vm.creation_of(id), steps: vec![step(0, 0, 0.0, 8.0)],
+            });
+            r.mark(id, UpdateCause::Call);
+            drop(r);
+            assert_eq!(vm.take_animations()[0].steps.len(), 1);
+            // Appending extends the head. Its old expiry must not stop the client.
+            let mut r = vm.world.animations.inner.borrow_mut();
+            r.objects.get_mut(&id).unwrap().steps[0].end = 18.0;
+            r.mark(id, UpdateCause::Call);
+            drop(r);
+            assert_eq!(vm.take_animations()[0].steps.len(), 1);
+            vm.world.time.set(12.0);
+            assert!(vm.take_animations().is_empty());
+            vm.world.time.set(21.0);
+            assert!(vm.take_animations().is_empty());
+            vm.world.time.set(21.5);
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            assert_eq!(updates[0].object, id);
+            assert!(updates[0].cause == UpdateCause::Expired && updates[0].steps.is_empty());
+            assert!(vm.take_animations().is_empty());
         });
     }
 
@@ -1169,7 +1372,7 @@ mod tests {
             let updates = vm.take_animations();
             assert_eq!(updates.len(), 1);
             assert_eq!(updates[0].object, id);
-            assert!(!updates[0].by_call);
+            assert_eq!(updates[0].cause, UpdateCause::Pruned);
             assert_eq!(updates[0].steps.len(), 1);
             assert_eq!(updates[0].steps[0].uid, 3);
             assert!(vm.take_animations().is_empty());
@@ -1224,5 +1427,142 @@ mod tests {
         start_sequence(&Default::default(), &mut steps, &mut new, ANIMATION_END_LOOP, 0, 5.0, &mut delay);
         assert_eq!(steps[0].end, 8.0);
         assert_eq!(delay, 3.0);
+    }
+
+    fn test_make_filter(vm: &Vm<'_>, f: &Frame, kind: &str, size: f32) -> Val {
+        let args = vm.lists().create(vec![], false);
+        vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("type") }, Val { tag: 6, data: vm.alloc_name(kind) });
+        vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("size") }, Val::num(size));
+        vm.make_filter(f, Val { tag: 0x28, data: args }).unwrap()
+    }
+
+    fn test_attach_filters(vm: &Vm<'_>, f: &Frame, owner: u32, filters: Vec<Val>) -> Vec<Val> {
+        let raw = vm.lists().create(filters, false);
+        let list = vm.filters_list_for(f, owner, Val { tag: 0x28, data: raw }).unwrap();
+        let filters_id = vm.filters_id();
+        vm.heap().set(owner, filters_id, list);
+        vm.lists().items(list.data)
+    }
+
+    fn test_animate(vm: &Vm<'_>, f: &mut Frame, target: Option<Val>, vars: &[(&str, Val)], time: f32, loops: i32, flags: u32) {
+        let pos = target.into_iter().collect();
+        let args = vm.lists().create(pos, false);
+        for &(name, value) in vars {
+            vm.lists().set(args, Val { tag: 6, data: vm.alloc_name(name) }, value);
+        }
+        vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("time") }, Val::num(time));
+        if loops != 0 {
+            vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("loop") }, Val::num(loops as f32));
+        }
+        if flags != 0 {
+            vm.lists().set(args, Val { tag: 6, data: vm.alloc_name("flags") }, Val::num(flags as f32));
+        }
+        vm.animate_op(f, Val { tag: 0x28, data: args }, 0).unwrap();
+    }
+
+    #[test]
+    fn filter_switch_continues_owner_sequence_and_freezes_earlier_filter_snapshots() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let class = vm.class_paths.iter().position(|p| p == "/image").unwrap() as u32;
+            let image = vm.heap().alloc(class, &[(vm.type_field, Val { tag: 0x3f, data: class })]);
+            let f1_tpl = test_make_filter(vm, &f, "outline", 1.0);
+            let f2_tpl = test_make_filter(vm, &f, "drop_shadow", 2.0);
+            let attached = test_attach_filters(vm, &f, image, vec![f1_tpl, f2_tpl]);
+            let (f1, f2) = (attached[0], attached[1]);
+            let dim = Val { tag: 6, data: vm.alloc_name("#9a7622") };
+            let bright = Val { tag: 6, data: vm.alloc_name("#ffcc44") };
+
+            test_animate(vm, &mut f, Some(Val::object(image)), &[("alpha", Val::num(110.0))], 8.0, -1, 0);
+            test_animate(vm, &mut f, None, &[("alpha", Val::num(255.0))], 8.0, 0, 0);
+            test_animate(vm, &mut f, Some(f1), &[("color", dim)], 8.0, -1, 0);
+            test_animate(vm, &mut f, None, &[("color", bright)], 8.0, 0, 0);
+            test_animate(vm, &mut f, Some(f2), &[("size", Val::num(0.0))], 8.0, -1, 0);
+            test_animate(vm, &mut f, None, &[("size", Val::num(4.0))], 8.0, 0, 0);
+
+            let size_id = vm.alloc_name("size");
+            let snap_f2_size = |snap: &Option<Rc<FilterSnapshot>>| -> f32 {
+                snap.as_ref().unwrap()[1].1.entries().find(|&(k, _)| k == size_id).unwrap().1.as_f32()
+            };
+            let updates = vm.take_animations();
+            assert_eq!(updates.len(), 1);
+            let steps = &updates[0].steps;
+            assert_eq!(steps.len(), 6);
+            assert_eq!(steps[0].loops, -1);
+            assert!(!steps[0].continued);
+            for s in &steps[1..] {
+                assert!(s.continued);
+                assert_eq!(s.loops, 1);
+                assert_eq!(s.flags & (SEQ_HEAD | ANIMATION_PARALLEL), 0);
+            }
+            // Earlier owner steps keep drop_shadow size 2.0 even though step 5 wrote 4.0.
+            assert_eq!(snap_f2_size(&steps[0].from_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[0].to_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[1].to_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[4].from_filters), 2.0);
+            assert_eq!(snap_f2_size(&steps[4].to_filters), 0.0);
+            assert_eq!(snap_f2_size(&steps[5].from_filters), 0.0);
+            assert_eq!(snap_f2_size(&steps[5].to_filters), 4.0);
+
+            // Held-image modifies are emitted for all six calls, including filter writes.
+            let image_events = vm.take_animate_image_events();
+            assert_eq!(image_events.len(), 6);
+            let sizes: Vec<f32> = image_events.iter().map(|e| match e {
+                super::super::ImageEvent::Update { filters, .. } => snap_f2_size(filters),
+                _ => panic!("expected image update"),
+            }).collect();
+            assert_eq!(sizes, vec![2.0, 2.0, 2.0, 2.0, 0.0, 4.0]);
+        });
+    }
+
+    #[test]
+    fn filter_chaining_respects_same_target_end_now_parallel_and_end_loop() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut f = vm.standalone_frame(Val::null(), 0);
+            let mk = |vm: &Vm<'_>, f: &Frame| {
+                let obj = vm.heap().alloc(3, &[]);
+                let f1 = test_make_filter(vm, f, "blur", 1.0);
+                let attached = test_attach_filters(vm, f, obj, vec![f1]);
+                (obj, attached[0])
+            };
+            // Same filter explicitly passed twice starts a new superseding sequence.
+            let (_o_same, f_same) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(f_same), &[("size", Val::num(3.0))], 5.0, 0, 0);
+            test_animate(vm, &mut f, Some(f_same), &[("size", Val::num(6.0))], 4.0, 0, 0);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 2);
+            assert!(!steps[1].continued);
+            assert_ne!(steps[1].flags & SEQ_HEAD, 0);
+
+            // ANIMATION_END_NOW replaces the owner sequence instead of chaining.
+            let (o_end, f_end) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(Val::object(o_end)), &[("alpha", Val::num(100.0))], 5.0, -1, 0);
+            test_animate(vm, &mut f, Some(f_end), &[("size", Val::num(5.0))], 4.0, 0, ANIMATION_END_NOW);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 1);
+            assert!(!steps[0].continued);
+            assert_ne!(steps[0].flags & ANIMATION_END_NOW, 0);
+
+            // ANIMATION_PARALLEL starts a parallel sequence instead of chaining.
+            let (o_par, f_par) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(Val::object(o_par)), &[("alpha", Val::num(100.0))], 5.0, -1, 0);
+            test_animate(vm, &mut f, Some(f_par), &[("size", Val::num(5.0))], 4.0, -1, ANIMATION_PARALLEL);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 2);
+            assert!(!steps[1].continued);
+            assert_ne!(steps[1].flags & ANIMATION_PARALLEL, 0);
+            assert_eq!(steps[1].loops, -1);
+
+            // ANIMATION_END_LOOP chains onto the head and ends its loop.
+            let (o_loop, f_loop) = mk(vm, &f);
+            test_animate(vm, &mut f, Some(Val::object(o_loop)), &[("alpha", Val::num(100.0))], 5.0, -1, 0);
+            test_animate(vm, &mut f, Some(f_loop), &[("size", Val::num(5.0))], 4.0, 0, ANIMATION_END_LOOP);
+            let steps = &vm.take_animations()[0].steps;
+            assert_eq!(steps.len(), 2);
+            assert!(steps[1].continued);
+            assert_ne!(steps[0].flags & SEQ_END_LOOP, 0);
+            assert_ne!(steps[1].flags & ANIMATION_END_LOOP, 0);
+            assert_eq!(steps[1].flags & SEQ_HEAD, 0);
+        });
     }
 }

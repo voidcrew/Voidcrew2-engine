@@ -1,0 +1,140 @@
+/world
+	maxx = 20
+	maxy = 20
+	maxz = 1
+	view = 5
+	fps = 10
+	turf = /turf/floor
+
+/turf/floor
+	icon = 'tile.dmi'
+
+/mob/Login()
+	loc = locate(10, 10, 1)
+	..()
+
+/proc/make_chunk_ma()
+	var/mutable_appearance/leaf = new
+	leaf.icon = 'tile.dmi'
+	leaf.plane = FLOAT_PLANE
+	leaf.pixel_w = -32
+	leaf.pixel_z = 32
+
+	var/mutable_appearance/grandchild = new
+	grandchild.icon = 'tile.dmi'
+	grandchild.plane = FLOAT_PLANE
+	grandchild.color = "#ff0000"
+	grandchild.pixel_w = 16
+
+	var/mutable_appearance/nested = new
+	nested.icon = 'tile.dmi'
+	nested.plane = FLOAT_PLANE
+	nested.pixel_w = 32
+	nested.overlays = list(grandchild)
+
+	var/mutable_appearance/under = new
+	under.icon = 'tile.dmi'
+	under.plane = FLOAT_PLANE
+	under.color = "#00ff00"
+	under.pixel_w = 64
+
+	var/mutable_appearance/group = new
+	group.plane = -19
+	group.layer = 10.11
+	group.mouse_opacity = 0
+	group.appearance_flags = KEEP_TOGETHER
+	group.overlays = list(leaf, nested)
+	group.underlays = list(under)
+	return group
+
+/proc/make_aerial_ma()
+	var/icon/dyn = icon('tile.dmi')
+	dyn.Scale(16, 16)
+	dyn.Blend("#88aa44", ICON_MULTIPLY)
+	var/mutable_appearance/country = new
+	country.icon = dyn
+	country.plane = FLOAT_PLANE
+	country.pixel_w = -8
+	country.pixel_z = -8
+	country.transform = matrix().Scale(2)
+	var/mutable_appearance/far = new
+	far.plane = -19
+	far.layer = 10.02
+	far.mouse_opacity = 0
+	far.overlays = list(country)
+	return far
+
+/proc/make_shadow_ma()
+	var/mutable_appearance/sq1 = new
+	sq1.icon = 'tile.dmi'
+	sq1.plane = FLOAT_PLANE
+	sq1.color = "#000000"
+	sq1.pixel_w = -16
+	var/mutable_appearance/sq2 = new
+	sq2.icon = 'tile.dmi'
+	sq2.plane = FLOAT_PLANE
+	sq2.color = "#000000"
+	sq2.pixel_w = 16
+	var/mutable_appearance/shadow = new
+	shadow.plane = -19
+	shadow.layer = 11
+	shadow.mouse_opacity = 0
+	shadow.appearance_flags = KEEP_TOGETHER
+	shadow.overlays = list(sq1, sq2)
+	shadow.filters = list("type" = "blur", "size" = 12)
+	return shadow
+
+/client/var/list/held_imgs
+
+/client/Topic(href, list/args)
+	if(!args["imgov"])
+		return ..()
+	var/turf/anchor = mob.loc
+	switch(args["imgov"])
+		if("setup")
+			held_imgs = list()
+			var/image/chunk = image(loc = anchor)
+			chunk.appearance = make_chunk_ma()
+			chunk.loc = anchor
+			chunk.pixel_w = -64
+			held_imgs += chunk
+
+			var/image/aerial = image(loc = anchor)
+			aerial.appearance = make_aerial_ma()
+			aerial.loc = anchor
+			held_imgs += aerial
+
+			var/image/shadow = image(loc = anchor)
+			shadow.appearance = make_shadow_ma()
+			shadow.loc = anchor
+			shadow.alpha = 0
+			animate(shadow, transform = matrix().Scale(2), alpha = 140, time = 2, flags = ANIMATION_LINEAR_TRANSFORM)
+			animate(alpha = 0, time = 2, flags = ANIMATION_LINEAR_TRANSFORM)
+			held_imgs += shadow
+
+			var/image/ptr = image('tile.dmi', loc = anchor)
+			ptr.plane = -19
+			ptr.layer = 12
+			ptr.mouse_over_pointer = 2
+			held_imgs += ptr
+
+			images += held_imgs
+		if("remove")
+			if(held_imgs)
+				images -= held_imgs
+				held_imgs = null
+	src << output("RD_MARK [args["imgov"]]", "rdmark")
+
+/proc/t1()
+	var/image/chunk = image(loc = locate(10, 10, 1))
+	chunk.appearance = make_chunk_ma()
+	var/mutable_appearance/nested = new(chunk.overlays[2])
+	return "[length(chunk.overlays)]|[length(chunk.underlays)]|[length(nested.overlays)]"
+
+/proc/t2()
+	var/image/shadow = image(loc = locate(10, 10, 1))
+	shadow.appearance = make_shadow_ma()
+	return "[length(shadow.overlays)]|[length(shadow.filters)]"
+
+/world/New()
+	text2file("T1=[t1()]\nT2=[t2()]", "oracle_imageoverlays.txt")

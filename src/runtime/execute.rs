@@ -5860,7 +5860,8 @@ impl<'a> Vm<'a> {
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
                     let client = match self.wire_targets(&player) {
-                        Some(clients) if clients.len() == 1 => Some(clients[0]),
+                        Some(clients) if clients.len() == 1
+                            && !self.world.clients_in_new_pre_parent.borrow().contains(&clients[0]) => Some(clients[0]),
                         _ => None,
                     };
                     match client {
@@ -5899,7 +5900,8 @@ impl<'a> Vm<'a> {
                     let control = stack.pop().unwrap_or(Val::null());
                     let player = stack.pop().unwrap_or(Val::null());
                     let client = match self.wire_targets(&player) {
-                        Some(clients) if clients.len() == 1 => Some(clients[0]),
+                        Some(clients) if clients.len() == 1
+                            && !self.world.clients_in_new_pre_parent.borrow().contains(&clients[0]) => Some(clients[0]),
                         _ => None,
                     };
                     match client {
@@ -7490,7 +7492,7 @@ impl<'a> Vm<'a> {
             && let Some(owner) = field_target(f)
             && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
         {
-            let list = self.filters_list_for(f, owner as u32, value);
+            let list = self.filters_list_for(f, owner as u32, value)?;
             set_var(f, var, list);
             return Ok(());
         }
@@ -8220,7 +8222,7 @@ impl<'a> Vm<'a> {
                 if name == self.filters_id()
                     && (value.tag == 0x00 || value.tag == 0x28 || self.is_filter(value))
                 {
-                    let list = self.filters_list_for(f, owner, value);
+                    let list = self.filters_list_for(f, owner, value)?;
                     vars_set(f, proxy, name, list);
                     return Ok(());
                 }

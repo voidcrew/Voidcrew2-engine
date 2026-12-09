@@ -1,0 +1,9 @@
+mark setup
+topic ?imgov=setup
+wait-mark setup 5
+idle 2
+mark remove
+topic ?imgov=remove
+wait-mark remove 5
+idle 1
+stop

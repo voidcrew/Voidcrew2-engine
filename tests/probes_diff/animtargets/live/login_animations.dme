@@ -1,0 +1,68 @@
+/world
+	fps = 20
+	maxx = 9
+	maxy = 9
+	maxz = 1
+	view = 3
+	sleep_offline = 0
+	mob = /mob/tester
+
+/obj/screen_piece
+	icon = 'icon.dmi'
+
+/obj/world_piece
+	icon = 'icon.dmi'
+
+var/global/visits = 0
+var/global/obj/world_piece/boot_obj
+
+/world/New()
+	. = ..()
+	boot_obj = new(locate(6,5,1))
+	boot_obj.name = "boot-obj"
+	animate(boot_obj, alpha = 100, time = 20, loop = -1)
+	animate(alpha = 255, time = 20)
+	text2file("T1=[boot_obj.alpha]", "oracle_login_animations.txt")
+
+/client/New()
+	visits++
+	var/obj/screen_piece/h_loop = new
+	h_loop.name = "hud-login-loop-[visits]"
+	h_loop.screen_loc = "1,1"
+	var/obj/screen_piece/pm = new
+	pm.name = "pm-login-[visits]"
+	pm.appearance_flags |= PLANE_MASTER
+	pm.plane = 2
+	pm.screen_loc = "CENTER"
+	var/obj/screen_piece/h_short = new
+	h_short.name = "hud-short-[visits]"
+	h_short.screen_loc = "2,1"
+	screen += list(h_loop, pm, h_short)
+	animate(h_loop, alpha = 110, time = 10, loop = -1)
+	animate(alpha = 255, time = 10)
+	animate(pm, transform = matrix() * 2, time = 10, loop = -1)
+	animate(transform = null, time = 10)
+	animate(h_short, alpha = 80, time = 15)
+	animate(src, pixel_x = 6, time = 12)
+	animate(pixel_x = 0, time = 12)
+	var/image/img = image('icon.dmi', locate(6,5,1))
+	img.name = "img-login-[visits]"
+	animate(img, alpha = 120, time = 15, loop = -1)
+	animate(alpha = 255, time = 15)
+	images += img
+	. = ..()
+	sleep(2)
+	var/obj/screen_piece/h_after_sleep = new
+	h_after_sleep.name = "hud-after-sleep-[visits]"
+	h_after_sleep.screen_loc = "4,1"
+	screen += h_after_sleep
+	animate(h_after_sleep, alpha = 70, time = 10, loop = -1)
+	animate(alpha = 255, time = 10)
+
+/mob/tester/Login()
+	. = ..()
+	loc = locate(5,5,1)
+	if(visits == 1)
+		animate(src, alpha = 140, time = 20, loop = -1)
+		animate(alpha = 255, time = 20)
+	src << output("ITEM11 login-[visits]", "rdmark")

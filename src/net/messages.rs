@@ -29,6 +29,8 @@ pub const S2C_HANDSHAKE: u16 = 0x0001;
 pub const S2C_WORLDSTATE: u16 = 0x0007;
 pub const S2C_INVIEW: u16 = 0x0008;
 pub const S2C_REFBIND: u16 = 0x0009;
+/// Inventory delta for `usr.contents`: removed/added obj and mob refs.
+pub const S2C_CONTENTS: u16 = 0x000a;
 /// Obj-table appearance bind, the `0x0009` shape for the obj table.
 pub const S2C_OBJBIND: u16 = 0x0024;
 /// "Gone" answers to the atom-table poll: free these mob / obj ids.
@@ -43,6 +45,9 @@ pub const S2C_TEXT_OUTPUT: u16 = 0x0027;
 pub const S2C_TURFGRID: u16 = 0x0020;
 /// Targeted turf/area cell refresh: `[count][cells][looks RLE][regs RLE]`.
 pub const S2C_CELL_REFRESH: u16 = 0x00f1;
+pub const S2C_REMOTE_REMOVE: u16 = 0x00c9;
+pub const S2C_REMOTE_TURFS: u16 = 0x00ca;
+pub const S2C_REMOTE_AREAS: u16 = 0x00cb;
 /// vis_contents of turfs, objs and mobs (`super::vis`).
 pub const S2C_VIS_REFRESH: u16 = 0x00d8;
 pub const S2C_CLIENTBIND: u16 = 0x0038;
@@ -56,6 +61,39 @@ pub const S2C_FLICK_STATE: u16 = 0x006c;
 // s2c 0x001e is the world-reboot frame (DreamSeeker reconnects on it); a kick
 // is a plain socket shutdown.
 pub const WORLD_REBOOT: u16 = 0x001e;
+/// `0x000a` inventory delta for `usr.contents`:
+/// `[obj_rem_cnt u16][obj_rem_ref u32]*`
+/// `[obj_add_cnt u16][(obj_ref u32, appid u32)]*`
+/// `[mob_rem_cnt u16][mob_rem_ref u32]*`
+/// `[mob_add_cnt u16][(mob_ref u32, appid u32)]*`
+pub fn contents_delta(
+    obj_rem: &[u32],
+    obj_add: &[(u32, u32)],
+    mob_rem: &[u32],
+    mob_add: &[(u32, u32)],
+) -> Vec<u8> {
+    let cap = 8 + obj_rem.len() * 4 + obj_add.len() * 8 + mob_rem.len() * 4 + mob_add.len() * 8;
+    let mut w = Writer::with_capacity(cap);
+    let n = |len: usize| len.min(usize::from(u16::MAX)) as u16;
+    w.u16le(n(obj_rem.len()));
+    for &r in obj_rem.iter().take(usize::from(u16::MAX)) {
+        w.u32le(r);
+    }
+    w.u16le(n(obj_add.len()));
+    for &(r, appid) in obj_add.iter().take(usize::from(u16::MAX)) {
+        w.u32le(r).u32le(appid);
+    }
+    w.u16le(n(mob_rem.len()));
+    for &r in mob_rem.iter().take(usize::from(u16::MAX)) {
+        w.u32le(r);
+    }
+    w.u16le(n(mob_add.len()));
+    for &(r, appid) in mob_add.iter().take(usize::from(u16::MAX)) {
+        w.u32le(r).u32le(appid);
+    }
+    w.into_vec()
+}
+
 /// `[reason u16]` (+ `[version u32]` for reasons 4 and 5), then DD ends the link.
 pub const S2C_QUIT: u16 = 0x0000;
 /// An established DreamSeeker asks to close this one link.

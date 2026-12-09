@@ -433,7 +433,8 @@ def worldstate_head(body):
         tag = r.u8()
         if tag != 4:
             raise Short()
-        r.take(8)
+        out["area_ref"] = r.u32()
+        out["area_look"] = r.u32()
     if flags & 0x80:
         sub = r.u8()
         out["sub_flags"] = sub
@@ -482,3 +483,26 @@ def flick(body):
     ref = r.u32()
     aux = r.u16() if r.left() >= 2 else 0
     return dict(mode=mode, ordinal=ordinal, kind=kind, ref=ref, aux=aux)
+
+
+def resource_offer(body):
+    """0x009f: resource/file offer (pkt == 0) or data packet (pkt > 0)."""
+    r = R(body)
+    rid = r.u32()
+    request = r.u32()
+    pkt = r.u32()
+    out = dict(rid=rid, request=request, pkt=pkt)
+    if pkt != 0:
+        return out
+    out["total_packets"] = r.u32()
+    out["compressed"] = r.u8()
+    out["plain_size"] = r.u32()
+    out["kind"] = r.u8()
+    out["name"] = r.cstr()
+    out["action"] = r.cstr()
+    if not r.empty():
+        flag = r.u8()
+        out["flag"] = flag
+        if flag and r.left() >= 4:
+            out["compressed_size"] = r.u32()
+    return out

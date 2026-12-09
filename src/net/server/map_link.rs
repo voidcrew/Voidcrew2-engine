@@ -9,10 +9,11 @@ impl MapLink {
         appid: u32,
         body: &[u8],
     ) -> bool {
-        if self.sent_refresh {
+        if self.sent_refresh || self.identity_bound_sent {
             if let Some(world) = world {
                 self.send_appearance(world, body);
             } else {
+                self.ensure_verbs_for_body(body);
                 self.send(S2C_APPEARANCE, body);
             }
             self.send(
@@ -35,7 +36,7 @@ impl MapLink {
         self.anim_pending.push(mob);
         // The new self may have been held as another client's mob.
         self.unhold(mob);
-        if self.sent_refresh {
+        if self.sent_refresh || self.selfref_sent {
             if had_old && old != me {
                 self.send_frames(WireWorld::offview_frames(
                     Table::Mob,
@@ -122,14 +123,17 @@ impl MapLink {
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
                 match world {
                     Some(world) => self.send_appearance(world, body),
-                    None => self.send(S2C_APPEARANCE, body),
+                    None => {
+                        self.ensure_verbs_for_body(body);
+                        self.send(S2C_APPEARANCE, body);
+                    }
                 }
                 self.sent_appids.insert(*appid);
                 appearances += 1;
             }
         }
-        if !diff.body.is_empty() {
-            self.send(S2C_HUD, &diff.body);
+        for body in &diff.bodies {
+            self.send(S2C_HUD, body);
         }
         // A generated snapshot only carries bodies that changed on this tick.
         // Keep the old bodies for placements that still reference them, or the
@@ -213,6 +217,17 @@ impl MapLink {
             .view_sent
             .as_ref()
             .map_or(false, |sent| sent.viewport() != viewport);
+        let only_bounds = bounds_changed
+            && !self.self_bare_pending
+            && self.view_sent.as_ref().is_some_and(|sent| {
+                sent.mob == view.mob
+                    && sent.eye == view.eye
+                    && sent.mob_mapped == view.mob_mapped
+                    && sent.dir == view.dir
+                    && sent.x == view.x
+                    && sent.y == view.y
+                    && sent.z == view.z
+            });
         if !self.sent_refresh {
             // New may have yielded before assigning client.mob. A later VM
             // view sync has now resolved its turf and staged the actual eye.
@@ -266,6 +281,9 @@ impl MapLink {
             // Of the eye block's values only the glide size is compared with
             // what was sent; eye_flags and view_mode ride on the next frame
             // that carries the eye block (byond-re 101e4d00).
+            if self.view_sent.as_ref().is_some_and(|old| old.eye_state.pixel != eye.pixel) {
+                self.sync_objects(world, None);
+            }
             let glided = self
                 .view_sent
                 .as_ref()
@@ -312,19 +330,25 @@ impl MapLink {
         }
         self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
         let mut bound = std::mem::take(&mut self.areas_bound);
-        self.send(
-            S2C_TURFGRID,
-            &world.turf_grid_body_bound(x, y, z, viewport, &mut bound),
-        );
+        let area_grid = world.turf_grid_body_bound(x, y, z, viewport, &mut bound);
         self.areas_bound = bound;
         let (ox, oy, w, h) = world.cache_rect(x, y, viewport);
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
+        self.sync_remote_anchors(world, Some(&area_grid));
         self.sync_objects(world, None);
         self.send_view_origin(world, x, y, viewport);
-        let delta = self.take_vision(&eye, Some(prev_position));
+        let mut delta = self.take_vision(&eye, Some(prev_position));
+        if bounds_changed {
+            delta.force_eye = true;
+        }
+        delta.area_changed = self.take_area_change(world, x, y, z);
         let self_appid = self.self_appearance_appid(Some(world), target.mob, dir);
-        let (record, mode) = self.take_self_record(Some(world), target.mob, target.eye);
+        let (record, mode) = if only_bounds {
+            (self.self_rec, SelfRecordMode::Empty)
+        } else {
+            self.take_self_record(Some(world), target.mob, target.eye)
+        };
         self.send(
             S2C_WORLDSTATE,
             &world.worldstate_for_live_eye_mode(
@@ -434,6 +458,8 @@ impl MapLink {
         }
         if !changed.is_empty() {
             self.sync_objects(world, Some(changed));
+        } else if !deleted.is_empty() && !self.remote_anchors.is_empty() {
+            self.sync_remote_anchors(world, None);
         }
     }
 
@@ -466,7 +492,8 @@ impl MapLink {
         self.follow_eye(world, x, y, z, view);
         self.send_view_origin(world, x, y, view);
         self.sync_objects(world, None);
-        let delta = self.take_vision(&eye, Some(prev));
+        let mut delta = self.take_vision(&eye, Some(prev));
+        delta.area_changed = self.take_area_change(world, x, y, z);
         let (record, mode) = self.take_self_record(Some(world), id, eye_atom);
         let worldstate = world.teleport_worldstate_body_with_eye(
             (x, y, z),
@@ -531,6 +558,7 @@ impl MapLink {
                     view_h: 0,
                     win_w: 0,
                     win_h: 0,
+                    margin: crate::net::wire::BASE_MARGIN,
                 },
                 |world| ClientView::new(world),
             )
@@ -588,7 +616,8 @@ impl MapLink {
         // Send any refreshed eye map record before the `0x0007` that may have
         // to replace the mob's self record because of it.
         self.sync_objects(snapshot, None);
-        let delta = self.take_vision(&eye, Some(prev_position));
+        let mut delta = self.take_vision(&eye, Some(prev_position));
+        delta.area_changed = self.take_area_change(snapshot, x, y, z);
         let (record, mode) = self.take_self_record(Some(snapshot), mob, eye_atom);
         self.send(
             S2C_WORLDSTATE,
@@ -642,9 +671,6 @@ impl MapLink {
                     self.send(S2C_IMAGE_DELETE, &delete_body(&ids));
                 }
                 self.send(S2C_IMAGE_CREATE, &image.body());
-                // DD sends an image's current animate() list right after the
-                // 0x0033 that introduces it (101ce100 / 101daaa0).
-                self.anim_pending.push(image.object);
             }
             Out::Modify(image) => {
                 self.ensure_look(looks, image.appid);
@@ -740,7 +766,7 @@ impl MapLink {
         object: u32,
         frame: &AnimFrame,
         send_time: f64,
-        image: Option<u32>,
+        published_target: Option<(u8, u32, u16)>,
     ) {
         use crate::net::animate::{S2C_ANIMATE, animate_body};
         if !self.sent_refresh {
@@ -748,7 +774,7 @@ impl MapLink {
         }
         let hud = self.hud_by_object.get(&object)
             .map(|p| (p.kind, p.ref_id, p.ver));
-        let target = hud
+        let target = (self.vm_client == Some(object)).then_some((5, 0, 0)).or(hud)
             .or_else(|| {
                 (self.self_mob == Some(object)).then_some((
                     3u8,
@@ -761,7 +787,7 @@ impl MapLink {
                 let key = self.held.get(&(table, reference))?.key;
                 Some((if table == Table::Mob { 3 } else { 2 }, reference, key))
             })
-            .or_else(|| image.map(|id| (0x0d, id, 0)));
+            .or(published_target);
         let Some((kind, reference, ver)) = target else {
             return;
         };

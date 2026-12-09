@@ -1,0 +1,33 @@
+mark setup
+topic ?extent=setup
+wait-mark setup 5
+idle 1
+mark near
+topic ?extent=near
+wait-mark near 5
+idle 1
+mark far
+topic ?extent=far
+wait-mark far 5
+idle 1
+mark return
+topic ?extent=return
+wait-mark return 5
+idle 1
+mark shrink
+topic ?extent=shrink
+wait-mark shrink 5
+idle 1
+mark grow
+topic ?extent=grow
+wait-mark grow 5
+idle 1
+mark remove-one
+topic ?extent=remove-one
+wait-mark remove-one 5
+idle 1
+mark remove
+topic ?extent=remove
+wait-mark remove 5
+idle 1
+stop
