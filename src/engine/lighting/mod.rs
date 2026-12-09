@@ -472,20 +472,34 @@ impl Vm<'_> {
         if let Some(reg) = registry {
             reg.borrow_mut().last_publication_ms = 0.;
         }
+        let liquid_reg = self.world.liquids.get();
+        let step_liquids = if let Some(reg) = liquid_reg {
+            let mut liq = reg.borrow_mut();
+            liq.reset_tick_timings();
+            liq.should_step_this_tick()
+        } else {
+            false
+        };
         if connections.is_empty()
             && !jobs.has_pending_frozen()
             && registry.is_none_or(|r| r.borrow().pending.is_empty())
+            && !step_liquids
         {
             return;
         }
 
         let mut guard = registry.map(RefCell::borrow_mut);
         let lights = guard.as_deref_mut();
+        let mut liq_guard = step_liquids.then(|| liquid_reg.unwrap().borrow_mut());
+        let liquids = liq_guard.as_deref_mut();
         jobs.run_window(
             self.world.shared(),
             connections,
             workers,
             move |read, cx| {
+                if let Some(liquids) = liquids {
+                    liquids.step_frozen(read, cx);
+                }
                 lights.map(|lights| {
                     if !lights.pending.is_empty() {
                         let start = std::time::Instant::now();

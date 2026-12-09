@@ -381,11 +381,11 @@ pub(crate) struct VarIds {
     pub(crate) overlays: u32,
     pub(crate) underlays: u32,
     pub(crate) transform: u32,
-    dir: u32,
+    pub(crate) dir: u32,
     pub(crate) layer: u32,
-    plane: u32,
-    icon: u32,
-    icon_state: u32,
+    pub(crate) plane: u32,
+    pub(crate) icon: u32,
+    pub(crate) icon_state: u32,
     empty: u32,
     pointers: [u32; 3],
     screen_loc: u32,
@@ -879,7 +879,7 @@ impl<'a> Vm<'a> {
     /// Intern an appearance from its var values. Vars at their default are left
     /// out, so the same look from different sources is one appearance; list vars
     /// are keyed and stored by their items, and a matrix by its components.
-    fn intern_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, bits: AppearanceBits) -> Val {
+    pub(crate) fn intern_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, bits: AppearanceBits) -> Val {
         let ids = self.appearance_var_ids();
         // DD materializes a run-time /icon as a cache resource when it becomes
         // an appearance icon (GetLocsAppearance 102005e0 ->

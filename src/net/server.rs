@@ -5969,7 +5969,11 @@ impl Server {
             let area = tiles.area_of(turf)
                 .and_then(|a| ensure_live_area(vm, &self.config.resources, world, a, &mut fresh))
                 .unwrap_or(0xffff);
-            let key = if exact { None } else { tiles.look(turf) };
+            let key = if exact {
+                None
+            } else {
+                tiles.look(turf).map(|k| (k, vm.world.liquid_visual_key(vm, turf)))
+            };
             let appid = if let Some(id) = key.and_then(|k| self.pending_tiles.looks.get(&k).copied()) {
                 world.appids.acquire(id);
                 id
@@ -5997,6 +6001,218 @@ impl Server {
             self.declare_vm_resources(vm);
             for turf in retry { self.apply_visual_mutation(vm, turf); }
         }
+    }
+
+    /// Flush visually dirty liquid cells and sea-level updates to the wire scene.
+    /// Runs before `flush_vm_object_deltas` and `flush_vis_contents` so both direct
+    /// viewers and stacked-level look-down (`vis_contents`) pick up updated liquid
+    /// overlays without mutating DM `turf.overlays`.
+    pub(crate) fn flush_liquid_visuals(&mut self, vm: &Vm<'_>) {
+        let Some(reg) = vm.world.liquids.get() else {
+            return;
+        };
+        if !reg.borrow().has_visual_dirty() {
+            return;
+        }
+        let start = std::time::Instant::now();
+        let (cells, sea_levels) = reg.borrow_mut().take_visual_dirty();
+        let Some(world_dims) = self.world.as_ref().map(|w| (w.width, w.height, w.depth)) else {
+            return;
+        };
+        let has_tiles = vm.world.tiles.is_some();
+        let mut to_refresh: Vec<(u16, u16, u16)> = Vec::new();
+
+        if !sea_levels.is_empty() {
+            let (w, h, d) = world_dims;
+            for z in sea_levels {
+                if z < 1 || z > d {
+                    continue;
+                }
+                if has_tiles {
+                    let masks = reg.borrow().sea_chunk_masks(z);
+                    for ((cx, cy), bits) in masks {
+                        self.pending_tiles.mark_chunk_mask(z, cx, cy, w, h, bits);
+                    }
+                    for i in 0..self.clients.len() {
+                        let Some((cx, cy, cz, cw, ch)) = self.clients[i].cache else {
+                            continue;
+                        };
+                        if !self.clients[i].sent_refresh || cz + 1 != z {
+                            continue;
+                        }
+                        let right = cx.saturating_add(cw).min(w);
+                        let top = cy.saturating_add(ch).min(h);
+                        for row in cy..top {
+                            for col in cx..right {
+                                if vm.world.liquid_is_sea_cell(vm, col + 1, row + 1, z) {
+                                    to_refresh.push((col + 1, row + 1, z));
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    for y in 1..=h {
+                        for x in 1..=w {
+                            if vm.world.liquid_is_sea_cell(vm, x, y, z) {
+                                to_refresh.push((x, y, z));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        for (x, y, z) in cells {
+            if x < 1
+                || y < 1
+                || z < 1
+                || x > world_dims.0
+                || y > world_dims.1
+                || z > world_dims.2
+            {
+                continue;
+            }
+            if has_tiles {
+                let cached = self
+                    .clients
+                    .iter()
+                    .any(|c| c.may_cache_cell(x - 1, y - 1, z - 1));
+                if !cached {
+                    self.pending_tiles.mark_liquid(z, x, y);
+                    continue;
+                }
+            }
+            to_refresh.push((x, y, z));
+        }
+
+        let mut refreshed = 0usize;
+        if !to_refresh.is_empty() {
+            to_refresh.sort_unstable();
+            to_refresh.dedup();
+            if has_tiles {
+                for &(x, y, z) in &to_refresh {
+                    let _ = self.pending_tiles.drain_view(z - 1, x - 1, y - 1, 1, 1);
+                }
+            }
+            refreshed = self.refresh_liquid_tiles(vm, &to_refresh);
+        }
+
+        let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+        reg.borrow_mut().record_visual_flush(refreshed, elapsed_ms);
+    }
+
+    fn refresh_liquid_tiles(&mut self, vm: &Vm<'_>, coords: &[(u16, u16, u16)]) -> usize {
+        let mut refreshed = 0usize;
+        let mut fresh = Vec::new();
+        let mut retry = Vec::new();
+        let mut updates: Vec<((u16, u16, u16), u32, u32, u32, Option<u32>)> = Vec::new();
+        {
+            let Some(world) = self.world.as_mut() else {
+                return 0;
+            };
+            let tiles = vm.world.tiles.as_deref();
+            for &(x, y, z) in coords {
+                let Some(turf) = (if tiles.is_some() {
+                    Some(crate::engine::tiles::tile_id(x, y, z))
+                } else {
+                    vm.turf_at(i32::from(x), i32::from(y), i32::from(z))
+                }) else {
+                    continue;
+                };
+                let Some(cell) = vm_turf_cell(vm, world, turf) else {
+                    continue;
+                };
+                let missed = vm.icon_store.missed_ordinals();
+                let area = if let Some(tiles) = tiles {
+                    tiles
+                        .area_of(turf)
+                        .and_then(|a| {
+                            ensure_live_area(vm, &self.config.resources, world, a, &mut fresh)
+                        })
+                        .unwrap_or(0xffff)
+                } else {
+                    vm.heap()
+                        .loc_of(turf)
+                        .filter(|&loc| live_object_kind(vm, loc) == Some(0x0b))
+                        .and_then(|a| {
+                            ensure_live_area(vm, &self.config.resources, world, a, &mut fresh)
+                        })
+                        .unwrap_or(0xffff)
+                };
+                let previous_area = world.turf_area_index_at_cell(cell).unwrap_or(0xffff);
+                let area_appid = world.area_appids.get(area);
+                let look_key = tiles
+                    .and_then(|t| t.look(turf))
+                    .map(|k| (k, vm.world.liquid_visual_key(vm, turf)));
+                let appid = if let Some(id) = look_key
+                    .and_then(|k| self.pending_tiles.looks.get(&k).copied())
+                {
+                    world.appids.acquire(id);
+                    id
+                } else {
+                    let Some(body) =
+                        map_body(vm, &self.config.resources, world, turf, 0, &mut fresh)
+                    else {
+                        continue;
+                    };
+                    let (id, _, reused) = world.intern_appearance(body);
+                    if reused {
+                        fresh.push(id);
+                    }
+                    if let Some(k) = look_key {
+                        world.appids.acquire(id);
+                        self.pending_tiles.looks.insert(k, id);
+                    }
+                    id
+                };
+                let previous = world.turf_appid_at_cell(cell);
+                if previous == Some(appid) {
+                    world.release_appearance(appid);
+                } else {
+                    if let Some(prev) = previous {
+                        world.release_appearance(prev);
+                    }
+                    world.set_turf_appid(cell, appid);
+                }
+                world.set_visual_appid(turf, appid);
+                world.set_turf_id(cell, turf);
+                world.set_turf_area_index(cell, area);
+                if vm.icon_store.missed_ordinals() != missed {
+                    retry.push(turf);
+                }
+                if previous != Some(appid) || area != previous_area {
+                    if let Some((wx, wy, wz)) = world.cell_wire_coords(cell) {
+                        updates.push(((wx, wy, wz), cell as u32, appid, area, area_appid));
+                        refreshed += 1;
+                    }
+                }
+            }
+        }
+        for id in fresh {
+            self.invalidate_appid(id);
+        }
+        if !updates.is_empty()
+            && let Some(world) = self.world.as_ref()
+        {
+            for ((wx, wy, wz), cell, appid, area, area_appid) in updates {
+                self.map_journal.cell(
+                    &mut self.clients,
+                    &world.appearances,
+                    (wx, wy, wz),
+                    cell,
+                    appid,
+                    area,
+                    area_appid,
+                );
+            }
+        }
+        if !retry.is_empty() {
+            self.declare_vm_resources(vm);
+            for turf in retry {
+                self.apply_visual_mutation(vm, turf);
+            }
+        }
+        refreshed
     }
 
     /// A newly visible large object can introduce a turf for which there has

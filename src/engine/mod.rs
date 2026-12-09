@@ -8,6 +8,7 @@ mod hull_lighting;
 mod aerial;
 pub(crate) mod jobs;
 pub(crate) mod lighting;
+pub(crate) mod liquids;
 pub(crate) mod level;
 pub(crate) mod metrics;
 pub(crate) mod memory;
@@ -114,6 +115,10 @@ const SYSTEMS: &[System] = &[System {
     name: "lighting",
     version: 2,
     entries: lighting::bridge::entries,
+}, System {
+    name: "liquids",
+    version: 1,
+    entries: liquids::bridge::entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {

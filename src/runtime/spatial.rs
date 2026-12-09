@@ -607,6 +607,7 @@ impl Vm<'_> {
         heap.replace(id, default_turf, &fields);
         f.world.dir_set.init_image_family(id, default_turf);
         f.world.light_turf_replaced(id);
+        f.world.liquid_turf_replaced(id);
         f.world.note_mutation(MapMutation::Visual(id));
         self.run_initializers(default_turf, v, depth, Some(f))?;
         if let Some(proc) = self.find_new_proc(default_turf) {

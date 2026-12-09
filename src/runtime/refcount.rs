@@ -1520,6 +1520,9 @@ impl<'a> Vm<'a> {
         self.client_images.try_borrow().map_err(|_| "client_images")?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit).ok_or("lifecycle hooks")?;
         self.engine.bands.roots(&mut visit).ok_or("level operation")?;
+        if let Some(liquids) = self.world.liquids.get() {
+            liquids.try_borrow().map_err(|_| "liquids")?.looks.visit_roots(&mut visit);
+        }
         self.regex_store.try_for_each_value(&mut visit).ok_or("regex cursors")?;
         self.world.byondapi.try_native_roots(&self.exec, &mut visit).ok_or("Byondapi jobs or references")?;
         self.world.animations.try_owner_roots(&mut visit).ok_or("animations")?;
@@ -2677,6 +2680,9 @@ impl<'a> Vm<'a> {
 
     fn for_each_borrowed_native_root(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         self.engine.bands.roots(&mut visit)?;
+        if let Some(liquids) = self.world.liquids.get() {
+            liquids.try_borrow().ok()?.looks.visit_roots(&mut visit);
+        }
         self.regex_store.try_for_each_value(&mut visit)?;
         self.savefiles.try_borrow().ok()?.for_each_operation_value(&mut visit);
         // Interned appearance values and animation snapshots are already in the
