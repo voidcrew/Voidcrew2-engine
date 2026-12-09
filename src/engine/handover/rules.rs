@@ -8,7 +8,9 @@ use super::class_name;
 use crate::engine::bridge::{self as api, BridgeCx};
 use crate::runtime::Val;
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, BTreeSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
 
@@ -21,6 +23,7 @@ pub(crate) struct CachedCapture {
     pub(crate) modified: Option<SystemTime>,
     pub(crate) doc: Arc<Value>,
     pub(crate) stale_tokens: Vec<String>,
+    pub(crate) pure_lists: Rc<RefCell<HashMap<usize, u32>>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -228,6 +231,7 @@ pub(super) struct ValidationSummary {
     pub(super) missing_areas: BTreeSet<String>,
     pub(super) missing_shared_particles: BTreeMap<String, Value>,
     pub(super) missing_materials: BTreeSet<String>,
+    pub(super) missing_human_npc_singletons: BTreeSet<String>,
     pub(super) missing_elements: Vec<Value>,
     pub(super) auto_static_globals: u64,
     pub(super) auto_cache_entries: u64,
@@ -246,6 +250,7 @@ impl ValidationSummary {
         !self.missing_areas.is_empty()
             || !self.missing_shared_particles.is_empty()
             || !self.missing_materials.is_empty()
+            || !self.missing_human_npc_singletons.is_empty()
             || !self.missing_elements.is_empty()
     }
 
@@ -262,6 +267,7 @@ impl ValidationSummary {
                 "areas": self.missing_areas.iter().cloned().collect::<Vec<_>>(),
                 "shared_particles": self.missing_shared_particles.values().cloned().collect::<Vec<_>>(),
                 "materials": self.missing_materials.iter().cloned().collect::<Vec<_>>(),
+                "human_npc_singletons": self.missing_human_npc_singletons.iter().cloned().collect::<Vec<_>>(),
                 "elements": self.missing_elements,
                 "auto_static_globals": self.auto_static_globals,
                 "auto_cache_entries": self.auto_cache_entries,

@@ -28,7 +28,9 @@ use crate::runtime::{
     PIXLOC_TAG, Pixloc, VEC_TAG, Val, Var, Vector, set_loc,
 };
 use serde_json::{Map, Value, json};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -546,7 +548,10 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
                 for &(_, fv) in &elem_fields {
                     if fv.tag == LIST && fv.data != NONE && list_store.is_live(fv.data) {
                         lists.insert(fv.data);
-                    } else if fv.tag == OBJ && heap.kind_of(fv.data) == 0x0d {
+                    } else if fv.tag == OBJ
+                        && (heap.kind_of(fv.data) == 0x0d
+                            || heap.class_of(fv.data).is_some_and(|c| cx.vm.is_image_family(c)))
+                    {
                         objs.insert(fv.data);
                         heap.own_fields(fv.data, &mut img_fields);
                         for &(_, ifv) in &img_fields {
@@ -682,6 +687,18 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
                         }
                     }
                 }
+            }
+        }
+    }
+    // 9. GLOB.human_npc_singletons -> per-type singleton datums made on first use
+    if let Some(hns) = global_val("human_npc_singletons")
+        && hns.tag == LIST
+        && list_store.is_live(hns.data)
+    {
+        lists.insert(hns.data);
+        for (_, v) in list_store.values_of(hns.data) {
+            if v.tag == OBJ {
+                objs.insert(v.data);
             }
         }
     }
@@ -1159,7 +1176,10 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
                 }
                 continue;
             }
-            if v.tag == OBJ && heap.kind_of(v.data) == 0x0d {
+            if v.tag == OBJ
+                && (heap.kind_of(v.data) == 0x0d
+                    || heap.class_of(v.data).is_some_and(|c| cx.vm.is_image_family(c)))
+            {
                 // Mutable appearance / image config field on an element (e.g. /datum/element/decal.pic).
                 if let Some(mclass) = heap.class_of(v.data) {
                     let mut mscratch = Vec::new();
@@ -1170,9 +1190,14 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
                             continue;
                         }
                         if mv.tag == LIST && mv.data != NONE && lists.is_live(mv.data) {
-                            let mut budget = 128;
-                            if let Some(pl) = encode_pure_list(cap, mv.data, 4, &mut budget) {
-                                mcfg.push(json!([cap.field(mfid), ["PL", pl]]));
+                            if cap.from_known.contains(&Node::List(mv.data)) {
+                                // Share the exact ext list (e.g. decal.pic.color referenced in decal's key).
+                                mcfg.push(json!([cap.field(mfid), ["x", cap.ext(Node::List(mv.data))]]));
+                            } else {
+                                let mut budget = 128;
+                                if let Some(pl) = encode_pure_list(cap, mv.data, 4, &mut budget) {
+                                    mcfg.push(json!([cap.field(mfid), ["PL", pl]]));
+                                }
                             }
                         } else if mv.tag != OBJ {
                             mcfg.push(json!([cap.field(mfid), cap.value(mv)]));
@@ -1311,6 +1336,36 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
                 "kind": "cache_list",
                 "table": gname,
                 "key": steps[steps.len() - 1].as_array()?.get(1)?,
+                "val": encoded,
+            }));
+        }
+    }
+
+    // 8. GLOB.human_npc_singletons / k:<type> -> per-type singleton datum
+    if gname == "human_npc_singletons"
+        && steps.len() == 2
+        && step_tag(1) == Some("k")
+        && let Node::Obj(hid) = n
+        && let Some(class) = heap.class_of(hid)
+    {
+        cap.used_classes.insert(class);
+        return Some(json!({
+            "kind": "human_npc_singleton",
+            "class": class,
+            "class_name": class_name(cx, class),
+        }));
+    }
+
+    // 9. Pure-value list inside an element (e.g. /datum/element/decal.pic.color referenced by key).
+    if gname == "SSdcs"
+        && steps.len() >= 4
+        && step_field_name(1).as_deref() == Some("elements_by_type")
+        && let Node::List(lid) = n
+    {
+        let mut budget = 256;
+        if let Some(encoded) = encode_pure_list(cap, lid, 4, &mut budget) {
+            return Some(json!({
+                "kind": "pure_list",
                 "val": encoded,
             }));
         }
@@ -1892,6 +1947,131 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
 
+    // Capture post-mark overlay/signal deltas applied onto /turf/template_noop tiles (e.g. decals on noop sand).
+    let mut noop_deltas: Vec<Value> = Vec::new();
+    if !noop_turfs.is_empty() {
+        let pre_turfs = cx.vm.engine.handover.pre_turf_state.borrow();
+        let overlays_id = cx.vm.special_list_ids()[0];
+        let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+        let mut noop_new_listeners: HashSet<(u32, u32)> = HashSet::new();
+        let mut sorted_noops: Vec<u32> = noop_turfs.iter().copied().collect();
+        sorted_noops.sort_unstable();
+        for tid in sorted_noops {
+            let pre = pre_turfs.get(&tid);
+            let pre_ov_len = pre.map_or(0, |p| p.overlays_len);
+            let pre_managed = pre.map_or_else(Val::null, |p| p.managed_overlays);
+            // Outside listeners attached to this noop turf since mark (e.g. /datum/element/decal).
+            for &fid in &listen_ids {
+                if let Some(v) = heap.own(tid, fid)
+                    && v.tag == LIST
+                    && v.data != NONE
+                    && lists.is_live(v.data)
+                {
+                    for (sig, lv) in lists.values_of(v.data) {
+                        if sig.tag != 0x06 {
+                            continue;
+                        }
+                        let sig_s = cx.vm.string_of(sig.data);
+                        let mut check_l = |item: Val| {
+                            if item.tag == OBJ
+                                && !w.owned.contains(&item.data)
+                                && heap.class_of(item.data).is_some()
+                                && !gc_destroyed_ids.iter().any(|&gf| heap.own(item.data, gf).is_some_and(|gv| gv.tag != 0))
+                                && pre.is_none_or(|p| !p.listen_pairs.contains(&(sig_s.clone(), item.data)))
+                            {
+                                in_listen.push(json!([cap.ext(Node::Obj(tid)), cap.value(sig), cap.value(item)]));
+                                noop_new_listeners.insert((item.data, tid));
+                            }
+                        };
+                        if lv.tag == OBJ {
+                            check_l(lv);
+                        } else if lv.tag == LIST && lv.data != NONE && lists.is_live(lv.data) {
+                            for item in lists.with_positions(lv.data, <[Val]>::to_vec) {
+                                check_l(item);
+                            }
+                        }
+                    }
+                }
+            }
+            // Overlays & managed_overlays added to this noop turf since mark.
+            let new_ov: Vec<Value> = heap
+                .own(tid, overlays_id)
+                .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
+                .map(|v| {
+                    lists.with_positions(v.data, |items| {
+                        items.get(pre_ov_len..).unwrap_or(&[]).to_vec()
+                    })
+                })
+                .unwrap_or_default()
+                .into_iter()
+                .map(|v| cap.value(v))
+                .collect();
+            let cur_managed = managed_id.and_then(|fid| heap.own(tid, fid)).unwrap_or_else(Val::null);
+            let new_managed = if cur_managed != pre_managed && cur_managed.tag != 0 {
+                cap.value(cur_managed)
+            } else {
+                Value::Null
+            };
+            if (!new_ov.is_empty() || !new_managed.is_null())
+                && let Some((plane, dx, dy)) = area.relative(tid)
+            {
+                noop_deltas.push(json!([plane, dx, dy, new_ov, new_managed]));
+            }
+        }
+        // Emit `_signal_procs` for outside listeners attached to noop turfs since mark.
+        let mut sorted_nl: Vec<(u32, u32)> = noop_new_listeners.into_iter().collect();
+        sorted_nl.sort_unstable();
+        for (listener_id, tid) in sorted_nl {
+            for &fid in &sig_proc_ids {
+                if let Some(v) = heap.own(listener_id, fid)
+                    && v.tag == LIST
+                    && v.data != NONE
+                    && lists.is_live(v.data)
+                    && let Some(tp_val) = lists.get(v.data, Val::object(tid))
+                    && tp_val.tag == LIST
+                    && tp_val.data != NONE
+                    && lists.is_live(tp_val.data)
+                {
+                    let mut pairs_enc = Vec::new();
+                    for (sig, proc_val) in lists.values_of(tp_val.data) {
+                        pairs_enc.push(json!([cap.value(sig), cap.value(proc_val)]));
+                    }
+                    in_sig_procs.push(json!([cap.ext(Node::Obj(listener_id)), cap.value(Val::object(tid)), pairs_enc]));
+                }
+            }
+        }
+    }
+
+    // Capture lazy class/proc `var/static/list/` globals initialized from null -> pure list during build
+    // (e.g. /obj/item/melee/flyswatter.splattable, /turf/open/floor/mineral/plastitanium.icons).
+    let mut init_static_globals: Vec<Value> = Vec::new();
+    {
+        let null_at_mark: Vec<usize> = {
+            let mut v: Vec<usize> = cx.vm.engine.handover.null_globals_at_mark.borrow().iter().copied().collect();
+            v.sort_unstable();
+            v
+        };
+        let globals_ref = cx.frame.world.globals.borrow();
+        let candidates: Vec<(usize, u32)> = null_at_mark
+            .into_iter()
+            .filter_map(|slot| {
+                let v = *globals_ref.get(slot)?;
+                if v.tag == LIST && v.data != NONE && lists.is_live(v.data) && !w.owned_lists.contains(&v.data) {
+                    Some((slot, v.data))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        drop(globals_ref);
+        for (slot, lid) in candidates {
+            let mut budget = 2048;
+            if let Some(encoded) = encode_pure_list(&mut cap, lid, 4, &mut budget) {
+                init_static_globals.push(json!([slot, encoded]));
+            }
+        }
+    }
+
     let slots = lists.slot_count();
     let mut in_lists = Vec::new();
     let mut entry_count = 0u64;
@@ -2044,6 +2224,8 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "objs": objects,
         "lists": list_rows,
         "area_overrides": area_overrides,
+        "noop_deltas": noop_deltas,
+        "init_static_globals": init_static_globals,
         "light": {"sources": light_sources, "receivers": light_receivers},
         "ext": ext_rows,
         "value_exts": value_exts_vec,
@@ -2110,8 +2292,11 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 }
 
 /// Load and cache a parsed capture document so `rd_ho_prepare` + `rd_ho_install` parse only once
-/// and spell identical capture-scoped stale-ref tokens.
-fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, Vec<String>, usize, f64, f64), String> {
+/// and spell identical capture-scoped stale-ref tokens and COA pure lists.
+fn load_capture_doc(
+    cx: &BridgeCx,
+    file: &str,
+) -> Result<(Arc<Value>, Vec<String>, Rc<RefCell<HashMap<usize, u32>>>, usize, f64, f64), String> {
     let started = Instant::now();
     let path = cx.vm.resolve_path(file);
     let meta = std::fs::metadata(&path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -2123,7 +2308,14 @@ fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, Vec<String
         && cached.len == len
         && cached.modified == modified
     {
-        return Ok((Arc::clone(&cached.doc), cached.stale_tokens.clone(), len as usize, 0.0, 0.0));
+        return Ok((
+            Arc::clone(&cached.doc),
+            cached.stale_tokens.clone(),
+            Rc::clone(&cached.pure_lists),
+            len as usize,
+            0.0,
+            0.0,
+        ));
     }
     let bytes = std::fs::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
     let read_ms = ms(started);
@@ -2136,6 +2328,7 @@ fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, Vec<String
         cx.vm.engine.handover.stale_ref_seq.set(seq);
         stale_tokens.push(format!("[ho_dead_{seq}]"));
     }
+    let pure_lists = Rc::new(RefCell::new(HashMap::new()));
     let doc = Arc::new(doc);
     *cx.vm.engine.handover.cached_capture.borrow_mut() = Some(CachedCapture {
         path: key,
@@ -2143,8 +2336,9 @@ fn load_capture_doc(cx: &BridgeCx, file: &str) -> Result<(Arc<Value>, Vec<String
         modified,
         doc: Arc::clone(&doc),
         stale_tokens: stale_tokens.clone(),
+        pure_lists: Rc::clone(&pure_lists),
     });
-    Ok((doc, stale_tokens, bytes.len(), read_ms, parse_ms))
+    Ok((doc, stale_tokens, pure_lists, bytes.len(), read_ms, parse_ms))
 }
 
 struct Inst<'c, 'v, 'a> {
@@ -2159,6 +2353,7 @@ struct Inst<'c, 'v, 'a> {
     icon_pixels: Vec<Option<Val>>,
     gens: Vec<Option<Val>>,
     stale_tokens: Vec<String>,
+    cached_pure_lists: Rc<RefCell<HashMap<usize, u32>>>,
     exts: Vec<Val>,
     problems: BTreeMap<String, u64>,
 }
@@ -2847,8 +3042,8 @@ fn validate_and_resolve(
         }
     }
 
-    // Propagate active_exts transitively through any `["x", dep]` inside key steps of active ext paths.
-    let mut dep_q: Vec<usize> = active_exts.iter().copied().collect();
+    // Propagate active_exts transitively through any `["x", dep]` inside key steps of active ext paths
+    // and inside `noop_deltas`.
     fn collect_x_deps(j: &Value, out: &mut Vec<usize>) {
         if let Some(a) = j.as_array() {
             if a.first().and_then(Value::as_str) == Some("x") {
@@ -2862,6 +3057,16 @@ fn validate_and_resolve(
             }
         }
     }
+    if let Some(nd) = doc["noop_deltas"].as_array() {
+        let mut nd_deps = Vec::new();
+        for row in nd {
+            collect_x_deps(row, &mut nd_deps);
+        }
+        for dep in nd_deps {
+            active_exts.insert(dep);
+        }
+    }
+    let mut dep_q: Vec<usize> = active_exts.iter().copied().collect();
     while let Some(idx) = dep_q.pop() {
         if let Some(row) = ext_rows.get(idx)
             && let Some(steps) = row["p"].as_array()
@@ -2880,6 +3085,11 @@ fn validate_and_resolve(
 
     // 3. Resolve all ext rows (iteratively, since element keys can depend on earlier exts).
     inst.exts = vec![Val::null(); ext_rows.len()];
+    for (&i, &lid) in &*inst.cached_pure_lists.borrow() {
+        if i < inst.exts.len() && cx.frame.lists().is_live(lid) {
+            inst.exts[i] = Val { tag: LIST, data: lid };
+        }
+    }
     loop {
         let mut progress = false;
         for (i, row) in ext_rows.iter().enumerate() {
@@ -2920,9 +3130,21 @@ fn validate_and_resolve(
                     summary.auto_static_globals += 1;
                     coa_handled.insert(i);
                 }
-                Some("cache_list") => {
+                Some("cache_list") | Some("pure_list") => {
                     summary.auto_cache_entries += 1;
                     coa_handled.insert(i);
+                }
+                Some("human_npc_singleton") => {
+                    if let Some(cname) = coa["class_name"].as_str() {
+                        summary.missing_human_npc_singletons.insert(cname.to_owned());
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
+                        if !allow_dm_coa_pending && rules.strict {
+                            summary.refuse(format!("missing_human_npc_singleton: {cname}"));
+                        }
+                        coa_handled.insert(i);
+                    }
                 }
                 Some("area_singleton") => {
                     if let Some(cname) = coa["class_name"].as_str() {
@@ -3186,6 +3408,7 @@ fn new_inst<'c, 'v, 'a>(
     doc: &'c Value,
     planes: Vec<(i32, i32, i32)>,
     stale_tokens: Vec<String>,
+    cached_pure_lists: Rc<RefCell<HashMap<usize, u32>>>,
 ) -> Inst<'c, 'v, 'a> {
     let empty = Vec::new();
     let len_of = |key: &str| doc[key].as_array().unwrap_or(&empty).len();
@@ -3201,6 +3424,7 @@ fn new_inst<'c, 'v, 'a>(
         icon_pixels: vec![None; len_of("icon_pixels")],
         gens: vec![None; len_of("gens")],
         stale_tokens,
+        cached_pure_lists,
         exts: Vec::new(),
         problems: BTreeMap::new(),
     }
@@ -3276,7 +3500,7 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .filter(|v| v.tag == OBJ)
         .map(|v| v.data)
         .collect();
-    let (doc, stale_tokens, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
+    let (doc, stale_tokens, pure_lists, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
     let planes = check_header(cx, &doc, &area)?;
     let globals: HashMap<String, usize> = cx
         .frame
@@ -3287,7 +3511,7 @@ pub(super) fn prepare(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .map(|&(name, slot, _)| (cx.vm.string_of(name), slot))
         .collect();
 
-    let mut inst = new_inst(cx, &doc, planes, stale_tokens);
+    let mut inst = new_inst(cx, &doc, planes, stale_tokens, pure_lists);
     let (mut summary, ..) = validate_and_resolve(&mut inst, &rules, &anchors, &globals, true);
 
     if !coa_new_elements.is_empty() {
@@ -3327,6 +3551,29 @@ fn materialize_auto_coa(
     let empty = Vec::new();
     let ext_rows = inst.doc["ext"].as_array().unwrap_or(&empty);
     let lists = inst.cx.frame.lists();
+
+    // Pass 0: pure_list entries (e.g. decal.pic.color referenced by element key) cached per capture.
+    for (i, row) in ext_rows.iter().enumerate() {
+        if inst.exts[i].tag != 0 {
+            continue;
+        }
+        let Some(coa) = row.get("coa") else { continue };
+        if coa["kind"].as_str() == Some("pure_list") {
+            let existing = inst
+                .cached_pure_lists
+                .borrow()
+                .get(&i)
+                .copied()
+                .filter(|&lid| lists.is_live(lid))
+                .map(|lid| Val { tag: LIST, data: lid });
+            let lv = existing.unwrap_or_else(|| {
+                let fresh = inst.decode_pure_list(&coa["val"]);
+                inst.cached_pure_lists.borrow_mut().insert(i, fresh.data);
+                fresh
+            });
+            inst.exts[i] = lv;
+        }
+    }
 
     // Pass 1: pure-data static_global slots that are currently null.
     for (i, row) in ext_rows.iter().enumerate() {
@@ -3503,7 +3750,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let rules = RuleSet::parse(cx, &spec)?;
     let anchors = parse_anchors(cx, &spec)?;
 
-    let (doc, stale_tokens, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
+    let (doc, stale_tokens, pure_lists, bytes_len, read_ms, parse_ms) = load_capture_doc(cx, &file)?;
     let planes = check_header(cx, &doc, &area)?;
     let empty = Vec::new();
     let rows = |key: &str| doc[key].as_array().unwrap_or(&empty);
@@ -3520,7 +3767,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .collect();
     let time_shift = (now - doc["time"].as_f64().unwrap_or(0.0)) as f32;
 
-    let mut inst = new_inst(cx, &doc, planes, stale_tokens);
+    let mut inst = new_inst(cx, &doc, planes, stale_tokens, pure_lists);
 
     // 1. Pre-flight fail-closed resolution & rule validation (ZERO mutations if refused!).
     let (mut validation, mut field_actions, mut list_actions, mut listen_actions, mut sig_proc_actions, mut global_actions, mut z_indexed_exts, mut auto_vivify_exts) =
@@ -3704,6 +3951,78 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             set_loc(f, tid, new_area);
             if old_area.tag == OBJ {
                 area_changes.push((tid, old_area, new_area));
+            }
+        }
+    }
+
+    // Apply lazy class/proc `var/static/list/` globals initialized during build (only if still null in live).
+    for row in rows("init_static_globals") {
+        if let Some(slot) = row[0].as_u64() {
+            let slot = slot as usize;
+            let is_null = f.world.globals.borrow().get(slot).is_some_and(|v| v.tag == 0);
+            if is_null {
+                let lv = inst.decode_pure_list(&row[1]);
+                set_global_tracked(cx, slot, lv);
+            }
+        }
+    }
+
+    // Apply overlay & managed_overlays deltas added to /turf/template_noop tiles during build.
+    if !rows("noop_deltas").is_empty() {
+        let overlays_id = cx.vm.special_list_ids()[0];
+        let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+        for row in rows("noop_deltas") {
+            let plane = row[0].as_u64().unwrap_or(0) as usize;
+            let dx = row[1].as_i64().unwrap_or(0) as i32;
+            let dy = row[2].as_i64().unwrap_or(0) as i32;
+            let Some(&(px, py, pz)) = inst.planes.get(plane) else { continue };
+            let Some(tid) = cx.vm.turf_at(px + dx, py + dy, pz) else { continue };
+            let new_ovs: Vec<Val> = row[3]
+                .as_array()
+                .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
+                .unwrap_or_default();
+            if !new_ovs.is_empty() {
+                let mut merged = heap
+                    .own(tid, overlays_id)
+                    .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
+                    .map(|v| lists.with_positions(v.data, <[Val]>::to_vec))
+                    .unwrap_or_default();
+                merged.extend(new_ovs);
+                let tmp_list = lists.create(merged, false);
+                let target = Val::object(tid);
+                let mut frame = cx.vm.standalone_frame(target, cx.depth);
+                frame.set_cache(target);
+                let _ = cx.vm.assign(&mut frame, Var::Field(overlays_id), Val { tag: LIST, data: tmp_list }, cx.depth);
+            }
+            if !row[4].is_null()
+                && let Some(mid) = managed_id
+            {
+                let nm = inst.val(&row[4]);
+                if nm.tag != 0 {
+                    match heap.own(tid, mid) {
+                        Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
+                            if nm.tag == LIST && nm.data != NONE && lists.is_live(nm.data) {
+                                let items = lists.with_positions(nm.data, <[Val]>::to_vec);
+                                lists.append(cur.data, &items, &lists.values_of(nm.data));
+                            } else {
+                                lists.append(cur.data, &[nm], &[]);
+                            }
+                        }
+                        Some(cur) if cur.tag != 0 => {
+                            let mut items = vec![cur];
+                            if nm.tag == LIST && nm.data != NONE && lists.is_live(nm.data) {
+                                items.extend(lists.with_positions(nm.data, <[Val]>::to_vec));
+                            } else {
+                                items.push(nm);
+                            }
+                            let combined = lists.create(items, false);
+                            heap.set(tid, mid, Val { tag: LIST, data: combined });
+                        }
+                        _ => {
+                            heap.set(tid, mid, nm);
+                        }
+                    }
+                }
             }
         }
     }

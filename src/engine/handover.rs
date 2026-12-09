@@ -32,13 +32,22 @@ pub(crate) fn is_builder() -> bool {
 #[derive(Clone, Copy)]
 pub(crate) struct Marks {
     pub(crate) objects: u32,
+    pub(crate) obj_created: u32,
     pub(crate) lists: u32,
     pub(crate) tick: u64,
+}
+
+pub(super) struct PreTurfState {
+    pub(super) overlays_len: usize,
+    pub(super) managed_overlays: Val,
+    pub(super) listen_pairs: HashSet<(String, u32)>,
 }
 
 #[derive(Default)]
 pub(crate) struct Handover {
     pub(super) marks: Cell<Option<Marks>>,
+    pub(super) null_globals_at_mark: RefCell<HashSet<usize>>,
+    pub(super) pre_turf_state: RefCell<HashMap<u32, PreTurfState>>,
     pub(super) cached_capture: RefCell<Option<rules::CachedCapture>>,
     pub(super) global_snapshots: RefCell<Vec<Vec<(usize, u32, f32)>>>,
     pub(super) stale_ref_seq: Cell<u32>,
@@ -213,6 +222,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
         appearance_refs: 0,
         list_items: 0,
     };
+    let is_new_obj = |id: u32| heap.allocated_created_seq(id).is_some_and(|c| c >= marks.obj_created);
     let mut work = Vec::new();
     {
         let contents = cx.frame.world.contents.borrow();
@@ -223,7 +233,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     if let Some(id) = cx.vm.turf_at(i32::from(x), i32::from(y), i32::from(rect.z)) {
                         if opts.noop_turfs.contains(&id) {
                             for child in contents.get(id).iter().copied() {
-                                if child >= marks.objects && !opts.singleton_objs.contains(&child) && w.rect_level.insert(child) {
+                                if is_new_obj(child) && !opts.singleton_objs.contains(&child) && w.rect_level.insert(child) {
                                     w.order.push(child);
                                     stack.push(child);
                                 }
@@ -262,7 +272,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     w.dangling += 1;
                 }
             } else if let Some(target) = heap.class_of(t) {
-                if t >= marks.objects && follow && !opts.singleton_objs.contains(&t) {
+                if is_new_obj(t) && follow && !opts.singleton_objs.contains(&t) {
                     w.owned.insert(t);
                     w.order.push(t);
                     let row = w.new_by_class.entry(target).or_default();
@@ -317,8 +327,8 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                 prot.insert(v.data);
             }
         }
-        for oid in 0..marks.objects.min(heap.arena_len()) {
-            if heap.class_of(oid).is_none() {
+        for oid in 0..heap.arena_len() {
+            if is_new_obj(oid) || heap.class_of(oid).is_none() {
                 continue;
             }
             heap.own_fields(oid, &mut fields);
@@ -373,8 +383,8 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
             LIST => w.owned_lists.contains(&v.data),
             _ => false,
         };
-        for id in marks.objects..heap.arena_len() {
-            if w.owned.contains(&id) || opts.singleton_objs.contains(&id) {
+        for id in 0..heap.arena_len() {
+            if !is_new_obj(id) || w.owned.contains(&id) || opts.singleton_objs.contains(&id) {
                 continue;
             }
             let Some(class) = heap.class_of(id) else { continue };
@@ -415,7 +425,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                 && !w.owned.contains(&v.data)
                 && !opts.singleton_objs.contains(&v.data)
                 && !is_tile(v.data)
-                && v.data < marks.objects
+                && !is_new_obj(v.data)
         };
         let ref_counts = cx.frame.world.ref_counts.borrow();
         for l in marks.lists..lists.slot_count() as u32 {
@@ -810,13 +820,86 @@ fn census(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     )))
 }
 
-fn mark(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let marks = Marks {
         objects: cx.frame.heap().arena_len(),
+        obj_created: cx.frame.world.next_object_creation.get(),
         lists: cx.frame.lists().slot_count() as u32,
         tick: cx.vm.now.get(),
     };
     cx.vm.engine.handover.marks.set(Some(marks));
+    {
+        let mut null_slots = cx.vm.engine.handover.null_globals_at_mark.borrow_mut();
+        null_slots.clear();
+        let globals = cx.frame.world.globals.borrow();
+        for (slot, &v) in globals.iter().enumerate() {
+            if v.tag == 0 {
+                null_slots.insert(slot);
+            }
+        }
+    }
+    {
+        let mut pre_turfs = cx.vm.engine.handover.pre_turf_state.borrow_mut();
+        pre_turfs.clear();
+        if let Some(&spec) = args.first()
+            && spec.tag != 0
+            && let Ok((area, _)) = area_of(cx, spec)
+        {
+            let heap = cx.frame.heap();
+            let lists = cx.frame.lists();
+            let overlays_id = cx.vm.special_list_ids()[0];
+            let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+            let listen_ids = cx.vm.string_ids("_listen_lookup");
+            for rect in &area.0 {
+                for y in rect.y0..=rect.y1 {
+                    for x in rect.x0..=rect.x1 {
+                        let Some(tid) = cx.vm.turf_at(i32::from(x), i32::from(y), i32::from(rect.z)) else {
+                            continue;
+                        };
+                        let overlays_len = heap
+                            .own(tid, overlays_id)
+                            .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
+                            .map_or(0, |v| lists.len(v.data));
+                        let managed_overlays = managed_id
+                            .and_then(|fid| heap.own(tid, fid))
+                            .unwrap_or_else(Val::null);
+                        let mut listen_pairs = HashSet::new();
+                        for &fid in &listen_ids {
+                            if let Some(v) = heap.own(tid, fid)
+                                && v.tag == LIST
+                                && v.data != NONE
+                                && lists.is_live(v.data)
+                            {
+                                for (sig, lv) in lists.values_of(v.data) {
+                                    if sig.tag != 0x06 {
+                                        continue;
+                                    }
+                                    let s = cx.vm.string_of(sig.data);
+                                    if lv.tag == OBJ {
+                                        listen_pairs.insert((s, lv.data));
+                                    } else if lv.tag == LIST && lv.data != NONE && lists.is_live(lv.data) {
+                                        for item in lists.with_positions(lv.data, <[Val]>::to_vec) {
+                                            if item.tag == OBJ {
+                                                listen_pairs.insert((s.clone(), item.data));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        pre_turfs.insert(
+                            tid,
+                            PreTurfState {
+                                overlays_len,
+                                managed_overlays,
+                                listen_pairs,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
     Ok(BridgeOut::Value(api::make_list(
         cx,
         &[api::make_num(f64::from(marks.objects)), api::make_num(f64::from(marks.lists))],
@@ -938,7 +1021,7 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
     &[
         BridgeEntry { name: "rd_ho_role", system: "handover", min_args: 0, max_args: 0, call: role },
         BridgeEntry { name: "rd_ho_builder_start", system: "handover", min_args: 1, max_args: 1, call: builder_start },
-        BridgeEntry { name: "rd_ho_mark", system: "handover", min_args: 0, max_args: 0, call: mark },
+        BridgeEntry { name: "rd_ho_mark", system: "handover", min_args: 0, max_args: 1, call: mark },
         BridgeEntry { name: "rd_ho_census", system: "handover", min_args: 1, max_args: 1, call: census },
         BridgeEntry { name: "rd_ho_capture", system: "handover", min_args: 1, max_args: 1, call: transfer::capture },
         BridgeEntry { name: "rd_ho_prepare", system: "handover", min_args: 1, max_args: 1, call: transfer::prepare },
