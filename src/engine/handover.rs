@@ -9,9 +9,24 @@ use serde_json::{Map, Value, json};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-const OBJ: u8 = 0x29;
-const LIST: u8 = 0x28;
-const NONE: u32 = u32::MAX;
+mod transfer;
+
+pub(super) const OBJ: u8 = 0x29;
+pub(super) const LIST: u8 = 0x28;
+pub(super) const NONE: u32 = u32::MAX;
+
+thread_local! {
+    /// Set on the thread of a builder world. A world never leaves its thread.
+    static BUILDER: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn set_builder() {
+    BUILDER.with(|b| b.set(true));
+}
+
+pub(crate) fn is_builder() -> bool {
+    BUILDER.with(Cell::get)
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Marks {
@@ -22,30 +37,27 @@ pub(crate) struct Marks {
 
 #[derive(Default)]
 pub(crate) struct Handover {
-    marks: Cell<Option<Marks>>,
+    pub(super) marks: Cell<Option<Marks>>,
 }
 
 #[derive(Clone, Copy)]
-struct Rect3 {
-    z: u16,
-    x0: u16,
-    y0: u16,
-    x1: u16,
-    y1: u16,
+pub(super) struct Rect3 {
+    pub(super) z: u16,
+    pub(super) x0: u16,
+    pub(super) y0: u16,
+    pub(super) x1: u16,
+    pub(super) y1: u16,
 }
 
 /// The planes of one built level. A stacked planet has one rectangle per plane.
-pub(crate) struct Area(Vec<Rect3>);
+pub(crate) struct Area(pub(super) Vec<Rect3>);
 
 impl Area {
     /// Plane index and offset inside it, the same in two worlds that built the same level.
-    fn relative(&self, id: u32) -> Option<(u64, u64, u64)> {
+    pub(super) fn relative(&self, id: u32) -> Option<(u64, u64, u64)> {
         let (x, y, z) = tile_xyz(id);
         self.0.iter().enumerate().find(|(_, r)| r.z == z && (r.x0..=r.x1).contains(&x) && (r.y0..=r.y1).contains(&y))
             .map(|(i, r)| (i as u64, u64::from(x - r.x0), u64::from(y - r.y0)))
-    }
-    pub(crate) fn has(&self, id: u32) -> bool {
-        self.relative(id).is_some()
     }
 }
 
@@ -71,6 +83,8 @@ pub(crate) struct Walk {
     pub(crate) order: Vec<u32>,
     pub(crate) list_order: Vec<u32>,
     new_by_class: BTreeMap<u32, (u64, u64)>,
+    /// Created during the build, pointing into the level, referenced by nothing in it.
+    inward_by_class: BTreeMap<u32, u64>,
     internal_edges: u64,
     out_obj: HashMap<(u32, u32, u32), u64>,
     pub(crate) out_targets: HashMap<u32, HashSet<u32>>,
@@ -90,7 +104,11 @@ enum Node {
 }
 
 pub(crate) fn area_of(cx: &BridgeCx, spec: Val) -> Result<(Area, Vec<(String, Val)>), String> {
-    let fields = api::spec_fields(cx, spec, &["rects", "out", "label", "no_follow", "detail"])?;
+    let fields = api::spec_fields(
+        cx,
+        spec,
+        &["rects", "out", "label", "no_follow", "detail", "file", "time", "time_fields", "anchors", "skip_fields"],
+    )?;
     let (w, h, d) = cx.frame.world.grid.borrow().dimensions;
     let rects = fields.iter().find(|(k, _)| k == "rects").ok_or("spec needs rects")?.1;
     let mut area = Vec::new();
@@ -108,7 +126,7 @@ pub(crate) fn area_of(cx: &BridgeCx, spec: Val) -> Result<(Area, Vec<(String, Va
     Ok((Area(area), fields))
 }
 
-fn text_list(cx: &BridgeCx, fields: &[(String, Val)], name: &str) -> Vec<String> {
+pub(super) fn text_list(cx: &BridgeCx, fields: &[(String, Val)], name: &str) -> Vec<String> {
     fields
         .iter()
         .find(|(k, _)| k == name)
@@ -132,6 +150,7 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
         order: Vec::new(),
         list_order: Vec::new(),
         new_by_class: BTreeMap::new(),
+        inward_by_class: BTreeMap::new(),
         internal_edges: 0,
         out_obj: HashMap::new(),
         out_targets: HashMap::new(),
@@ -227,30 +246,68 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
         }
         _ => {}
     };
-    while let Some(node) = work.pop() {
-        match node {
-            Node::Obj(id) => {
-                let Some(class) = heap.class_of(id) else { continue };
-                heap.own_fields(id, &mut fields);
-                // A datum that is not an atom of the level can sit on an intrusive list
-                // shared with unrelated datums. The caller names those fields.
-                let atom = w.rect_level.contains(&id);
-                for &(field, v) in &fields {
-                    edge(&mut w, &mut work, class, field, v, atom || !skip.contains(&field));
+    loop {
+        while let Some(node) = work.pop() {
+            match node {
+                Node::Obj(id) => {
+                    let Some(class) = heap.class_of(id) else { continue };
+                    heap.own_fields(id, &mut fields);
+                    // A datum that is not an atom of the level can sit on an intrusive list
+                    // shared with unrelated datums. The caller names those fields.
+                    let atom = w.rect_level.contains(&id);
+                    for &(field, v) in &fields {
+                        edge(&mut w, &mut work, class, field, v, atom || !skip.contains(&field));
+                    }
+                }
+                Node::List(l, class, field) => {
+                    let items = lists.with_positions(l, <[Val]>::to_vec);
+                    w.list_items += items.len() as u64;
+                    for v in items {
+                        edge(&mut w, &mut work, class, field, v, true);
+                    }
+                    for (k, v) in lists.values_of(l) {
+                        w.list_items += 1;
+                        edge(&mut w, &mut work, class, field, k, true);
+                        edge(&mut w, &mut work, class, field, v, true);
+                    }
                 }
             }
-            Node::List(l, class, field) => {
-                let items = lists.with_positions(l, <[Val]>::to_vec);
-                w.list_items += items.len() as u64;
-                for v in items {
-                    edge(&mut w, &mut work, class, field, v, true);
-                }
-                for (k, v) in lists.values_of(l) {
-                    w.list_items += 1;
-                    edge(&mut w, &mut work, class, field, k, true);
-                    edge(&mut w, &mut work, class, field, v, true);
-                }
+        }
+        // A datum the build created that points into the level, while nothing in the level
+        // points at it (a point of interest, a tracker), is part of the product as well.
+        let owned_value = |w: &Walk, v: Val| match v.tag {
+            OBJ => w.owned.contains(&v.data),
+            LIST => w.owned_lists.contains(&v.data),
+            _ => false,
+        };
+        for id in marks.objects..heap.arena_len() {
+            if w.owned.contains(&id) {
+                continue;
             }
+            let Some(class) = heap.class_of(id) else { continue };
+            heap.own_fields(id, &mut fields);
+            let points_in = fields.iter().any(|&(field, v)| {
+                if skip.contains(&field) {
+                    return false;
+                }
+                if owned_value(&w, v) {
+                    return true;
+                }
+                // One level of a list the build made for this datum.
+                v.tag == LIST && v.data != NONE && v.data >= marks.lists && lists.is_live(v.data) && {
+                    lists.with_positions(v.data, |items| items.iter().any(|&item| owned_value(&w, item)))
+                        || lists.values_of(v.data).into_iter().any(|(k, x)| owned_value(&w, k) || owned_value(&w, x))
+                }
+            });
+            if points_in {
+                w.owned.insert(id);
+                w.order.push(id);
+                *w.inward_by_class.entry(class).or_default() += 1;
+                work.push(Node::Obj(id));
+            }
+        }
+        if work.is_empty() {
+            break;
         }
     }
     w
@@ -298,7 +355,7 @@ fn canon(cx: &BridgeCx, w: &Walk, area: &Area, v: Val, depth: u8) -> u64 {
     }
 }
 
-fn class_name(cx: &BridgeCx, class: u32) -> String {
+pub(super) fn class_name(cx: &BridgeCx, class: u32) -> String {
     cx.vm.class_paths.get(class as usize).cloned().unwrap_or_else(|| format!("<class {class}>"))
 }
 
@@ -560,6 +617,7 @@ fn census(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "level": {"tiles": tiles, "mobs": mobs, "objs": objs, "by_class": by_class},
         "owned": {"objects": w.owned.len(), "datums_outside_contents": w.owned.len() - w.rect_level.len(),
             "lists": w.owned_lists.len(), "list_items": w.list_items, "new_by_class": new_by_class,
+            "inward_by_class": w.inward_by_class.iter().map(|(&class, &n)| (class_name(cx, class), json!(n))).collect::<Map<String, Value>>(),
             "internal_edges": w.internal_edges, "dangling": w.dangling},
         "outbound": {
             "objects": top(w.out_obj.clone(), detail, |k| json!({"from": class_name(cx, k.0), "field": name(k.1), "to": class_name(cx, k.2)})),
@@ -616,9 +674,33 @@ fn mark(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     )))
 }
 
+/// `rd_ho_role()`: "builder" in a builder world, "live" in the world the process was started for.
+fn role(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    Ok(BridgeOut::Value(api::make_text(cx, if is_builder() { "builder" } else { "live" })))
+}
+
+/// `rd_ho_builder_start(ticks)`: start the builder world. Returns 1, or text saying why not.
+fn builder_start(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    if is_builder() {
+        return Ok(BridgeOut::Value(api::make_text(cx, "a builder world cannot start another")));
+    }
+    if std::env::var("RUSTYOND_BUILDER_WORLD").as_deref() != Ok("1") {
+        return Ok(BridgeOut::Value(api::make_text(cx, "RUSTYOND_BUILDER_WORLD=1 is not set")));
+    }
+    let ticks = api::arg_num(cx, args, 0)?.max(1.0) as u64;
+    Ok(BridgeOut::Value(match crate::start_builder_world(ticks) {
+        Ok(()) => api::make_num(1.0),
+        Err(why) => api::make_text(cx, &why),
+    }))
+}
+
 pub(super) fn entries() -> &'static [BridgeEntry] {
     &[
+        BridgeEntry { name: "rd_ho_role", system: "handover", min_args: 0, max_args: 0, call: role },
+        BridgeEntry { name: "rd_ho_builder_start", system: "handover", min_args: 1, max_args: 1, call: builder_start },
         BridgeEntry { name: "rd_ho_mark", system: "handover", min_args: 0, max_args: 0, call: mark },
         BridgeEntry { name: "rd_ho_census", system: "handover", min_args: 1, max_args: 1, call: census },
+        BridgeEntry { name: "rd_ho_capture", system: "handover", min_args: 1, max_args: 1, call: transfer::capture },
+        BridgeEntry { name: "rd_ho_install", system: "handover", min_args: 1, max_args: 1, call: transfer::install },
     ]
 }

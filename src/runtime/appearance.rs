@@ -855,6 +855,16 @@ impl<'a> Vm<'a> {
         Val { tag: APPEARANCE, data: id }
     }
 
+    /// An appearance rebuilt from parts read in another world (the WP-245 hand-over spike).
+    /// List vars arrive as lists of appearances, the transform as its six components.
+    pub(crate) fn intern_foreign_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, transform: Option<[f32; 6]>, bits: AppearanceBits) -> Val {
+        if let Some(m) = transform {
+            let frozen = self.appearances.borrow_mut().freeze_transform(m);
+            fields.push((self.transform_id, frozen));
+        }
+        self.intern_appearance(f, fields, bits)
+    }
+
     /// `x.appearance` on an atom, image or mutable appearance: the interned appearance.
     pub(crate) fn read_appearance(&self, f: &Frame, owner: Val) -> Val {
         self.observe_lighting_turf(owner);
