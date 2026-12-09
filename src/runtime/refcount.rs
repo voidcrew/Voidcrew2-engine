@@ -388,8 +388,12 @@ impl RefCounts {
     }
 
     pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
-        if class == DELETED_CLASS { self.forget_class(id); }
-        else { self.object_classes.set(id as usize, class); }
+        if class == DELETED_CLASS {
+            self.forget_class(id);
+        } else {
+            self.dead_holders[1].remove(id);
+            self.object_classes.set(id as usize, class);
+        }
     }
 
     pub(crate) fn forget_class(&mut self, id: u32) {
@@ -709,6 +713,7 @@ impl RefCounts {
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
             "counter_bytes": self.objects.storage_bytes() + self.lists.storage_bytes(),
             "holder_index_bytes": self.object_holders.storage_bytes() + self.list_holders.storage_bytes(),
+            "dead_holders_bytes": self.dead_holders.iter().map(IdBits::bytes).sum::<usize>(),
             "list_counter_bytes": self.lists.storage_bytes(), "object_counter_bytes": self.objects.storage_bytes(),
             "release_bitmap_bytes": self.released.iter().map(IdBits::bytes).sum::<usize>(),
             "guard_edge_bytes": self.edges.storage_bytes(),
@@ -3976,6 +3981,36 @@ mod tests {
             vm.collect_query_lists(&caller, &[], item_large);
             assert!(vm.lists().is_dead(list_assoc), "large-world assoc-value list not collected on query");
             assert_eq!(vm.world.ref_counts.borrow().object(item_large.data), 0);
+        });
+    }
+
+    #[test]
+    fn revived_slot_clears_dead_holders_bit_before_compaction() {
+        crate::runtime::with_test_vm(|vm| {
+            let _bound = vm.exec.bind_world(&vm.world);
+            let field = vm.alloc_name("ref");
+            let target = Val::object(vm.heap().alloc(4, &[]));
+            let revived = vm.heap().alloc(4, &[]);
+            vm.heap().tombstone(revived);
+            assert!(vm.world.ref_counts.borrow().dead_holders[1].contains(revived));
+
+            vm.heap().replace(revived, 4, &[]);
+            assert!(!vm.world.ref_counts.borrow().dead_holders[1].contains(revived));
+            vm.heap().set(revived, field, target);
+
+            // Push 130 other holders and tombstone them to trigger compaction at MAX_MULTI (128).
+            for _ in 0..130 {
+                let tmp = vm.heap().alloc(4, &[]);
+                vm.heap().set(tmp, field, target);
+                vm.heap().tombstone(tmp);
+            }
+            let extra = vm.heap().alloc(4, &[]);
+            vm.heap().set(extra, field, target);
+
+            vm.heap().tombstone(target.data);
+            vm.scrub_deleted_refs(&[target]);
+            assert_eq!(vm.heap().own(revived, field), Some(Val::null()), "revived slot lost from HolderTable during compaction");
+            assert_eq!(vm.heap().own(extra, field), Some(Val::null()));
         });
     }
 
