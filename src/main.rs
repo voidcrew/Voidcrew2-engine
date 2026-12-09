@@ -5543,6 +5543,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             restart.generation += 1;
                             return (0, "DM world reboot requested");
                         }
+                        // A builder world's shutdown() ends its world, not the process.
+                        if engine::handover::is_builder() && vm.shutdown_pending() && vm.shutdown_ready() {
+                            break;
+                        }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
                     }
                 }

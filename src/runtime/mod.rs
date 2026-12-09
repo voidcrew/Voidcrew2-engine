@@ -68,6 +68,7 @@ mod world_config;
 
 pub(crate) use task_queue::TaskQueue;
 pub(crate) use textref::parse_text_ref;
+pub(crate) use filters::FILTER_PATH;
 pub(crate) use state::*;
 pub(crate) use lists::{Assoc, FrozenLists, IndexPacking, ListCursor};
 pub(crate) use vis::{VisIndex, VisSide};

@@ -12,7 +12,7 @@ use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::engine::tiles::{is_tile, tile_id, tile_xyz};
 use crate::runtime::{APPEARANCE, AppearanceBits, FROZEN_TRANSFORM, MapMutation, Val, Var, set_loc};
 use serde_json::{Map, Value, json};
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::time::Instant;
 
 const NUM: u8 = 0x2a;
@@ -48,6 +48,10 @@ struct Cap<'c, 'v, 'a> {
     app_ix: HashMap<u32, u32>,
     exts: Vec<Node>,
     ext_ix: HashMap<Node, u32>,
+    /// Outside lists some carried value points at (the rest only hold registrations).
+    value_exts: HashSet<u32>,
+    used_classes: BTreeSet<u32>,
+    used_fields: BTreeSet<u32>,
     unsupported: BTreeMap<String, u64>,
 }
 
@@ -79,7 +83,12 @@ impl Cap<'_, '_, '_> {
     /// A field id is a string id. The compiled game's own strings have the same id in every
     /// world that runs it; a name made at run time travels as text.
     fn field(&mut self, id: u32) -> Value {
-        if id < self.statics { json!(id) } else { json!(self.cx.vm.string_of(id)) }
+        if id < self.statics {
+            self.used_fields.insert(id);
+            json!(id)
+        } else {
+            json!(self.cx.vm.string_of(id))
+        }
     }
 
     /// Text holding `[0x...]` references: each reference to something the file knows becomes
@@ -155,7 +164,9 @@ impl Cap<'_, '_, '_> {
                 } else if let Some(&i) = self.list_ix.get(&v.data) {
                     json!(["l", i])
                 } else {
-                    json!(["x", self.ext(Node::List(v.data))])
+                    let i = self.ext(Node::List(v.data));
+                    self.value_exts.insert(i);
+                    json!(["x", i])
                 }
             }
             0x06 | 0x0d | 0x27 => {
@@ -168,8 +179,9 @@ impl Cap<'_, '_, '_> {
                 }
             }
             APPEARANCE => json!(["a", self.app(v.data)]),
-            // Type paths and procs are indexes into the compiled game.
-            0x08..=0x0b | 0x20 | 0x26 | 0x24 => json!(["k", v.tag, v.data]),
+            // Type paths (0x3f: of an image or mutable appearance) and procs are indexes into
+            // the compiled game.
+            0x08..=0x0b | 0x20 | 0x26 | 0x24 | 0x3b | 0x3f | 0x59 => json!(["k", v.tag, v.data]),
             0x0c => {
                 if self.cx.vm.icon_store.dynamic_bytes(v.data).is_some() {
                     self.miss("icon file made at run time");
@@ -332,11 +344,11 @@ fn locate(
         };
         if !from.contains_key(&n) {
             lost += 1;
-            let what = match n {
-                Node::Obj(id) => class_name(cx, heap.class_of(id).unwrap_or(NONE)),
-                Node::List(_) => "<list>".to_string(),
-            };
-            cap.miss(&format!("no path from a global to {what}"));
+            // The caller decides what a lost list means; a lost object cannot be carried.
+            if let Node::Obj(id) = n {
+                let what = class_name(cx, heap.class_of(id).unwrap_or(NONE));
+                cap.miss(&format!("no path from a global to {what}"));
+            }
             out.push(json!({"c": class, "p": Value::Null}));
             continue;
         }
@@ -399,11 +411,16 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         app_ix: HashMap::new(),
         exts: Vec::new(),
         ext_ix: HashMap::new(),
+        value_exts: HashSet::new(),
+        used_classes: BTreeSet::new(),
+        used_fields: BTreeSet::new(),
         unsupported: BTreeMap::new(),
     };
 
     // The objects the build made: class, place, fields, contents in order.
     let type_field = cx.vm.type_field;
+    // `locs` is derived from the place; the engine refuses a write to it.
+    let derived: HashSet<u32> = cx.vm.string_ids("locs").into_iter().collect();
     let mut objects = Vec::with_capacity(w.order.len());
     let mut scratch = Vec::new();
     let mut field_count = 0u64;
@@ -433,6 +450,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     kind = cap.value(v);
                     continue;
                 }
+                if derived.contains(&field) {
+                    continue;
+                }
                 field_count += 1;
                 fields.push(json!([cap.field(field), cap.value(v)]));
             }
@@ -446,6 +466,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 .filter_map(|child| cap.obj_ix.get(child).copied())
                 .collect();
             let bits = if is_tile(id) { 0 } else { cx.frame.world.dir_set.bits(id).word() };
+            cap.used_classes.insert(class);
             objects.push(json!([class, place, kind, fields, children, bits, builtin.get(&id).map(|b| b.path.clone())]));
         }
     }
@@ -538,20 +559,51 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     // can add more, so repeat until nothing new is asked for.
     let mut ext_rows: Vec<Value> = Vec::new();
     let (mut found, mut by_index, mut lost) = (0u64, 0u64, 0u64);
+    let (mut copied, mut copied_items) = (0u64, 0u64);
     while ext_rows.len() < cap.exts.len() {
-        let wanted: Vec<Node> = cap.exts[ext_rows.len()..].to_vec();
-        let (rows, f, i, l) = locate(&mut cap, &w.owned, &w.owned_lists, &anchors, &wanted);
-        ext_rows.extend(rows);
+        let base = ext_rows.len();
+        let wanted: Vec<Node> = cap.exts[base..].to_vec();
+        let (mut rows, f, i, l) = locate(&mut cap, &w.owned, &w.owned_lists, &anchors, &wanted);
         found += f;
         by_index += i;
         lost += l;
+        // A list nothing global leads to, such as a turf's own underlays list (the tile is
+        // older than the build): it travels by value. One that only holds a registration
+        // cannot be found again and is counted.
+        for (at, row) in rows.iter_mut().enumerate() {
+            let Node::List(l) = wanted[at] else { continue };
+            if !row["p"].is_null() {
+                continue;
+            }
+            if !cap.value_exts.contains(&((base + at) as u32)) {
+                cap.miss("registration in a list no global leads to");
+                continue;
+            }
+            let items: Vec<Value> = lists.with_positions(l, <[Val]>::to_vec).into_iter().map(|v| cap.value(v)).collect();
+            let pairs: Vec<Value> = lists.values_of(l).into_iter().map(|(k, v)| json!([cap.value(k), cap.value(v)])).collect();
+            copied += 1;
+            copied_items += (items.len() + pairs.len()) as u64;
+            lost -= 1;
+            row["copy"] = json!([u8::from(lists.is_alist(l)), items, pairs]);
+        }
+        for row in &rows {
+            if let Some(class) = row["c"].as_u64() {
+                cap.used_classes.insert(class as u32);
+            }
+        }
+        ext_rows.extend(rows);
     }
+    let class_names: Map<String, Value> =
+        cap.used_classes.iter().map(|&c| (c.to_string(), json!(class_name(cx, c)))).collect();
+    let field_names: Map<String, Value> =
+        cap.used_fields.iter().map(|&id| (id.to_string(), json!(cx.vm.string_of(id)))).collect();
     let located = ms(started);
 
     let doc = json!({
         "v": 1,
         "label": label,
         "game": {"strings": cap.statics, "classes": cx.vm.class_paths.len(), "procs": cx.vm.proc_paths.len()},
+        "names": {"classes": class_names, "fields": field_names},
         "planes": area.0.iter().map(|r| json!([r.x1 - r.x0 + 1, r.y1 - r.y0 + 1])).collect::<Vec<_>>(),
         "time": time,
         "tick": cx.vm.now.get(),
@@ -576,7 +628,8 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "objects": w.order.len(), "turfs": w.order.iter().filter(|&&id| is_tile(id)).count(),
         "lists": w.list_order.len(), "fields": field_count,
         "strings": doc["strings"].as_array().map_or(0, Vec::len), "looks": doc["apps"].as_array().map_or(0, Vec::len),
-        "outside": {"named": found, "named_by_position": by_index, "not_named": lost},
+        "outside": {"named": found, "named_by_position": by_index, "not_named": lost,
+            "lists_by_value": copied, "lists_by_value_items": copied_items},
         "registrations": {"fields": doc["in_fields"].as_array().map_or(0, Vec::len),
             "lists": doc["in_lists"].as_array().map_or(0, Vec::len), "list_entries": entry_count,
             "globals": doc["in_globals"].as_array().map_or(0, Vec::len), "sleeping_tasks": sleeping},
@@ -766,6 +819,31 @@ impl Inst<'_, '_, '_> {
     }
 }
 
+/// A recorded path as text, for grouping results: `g:SSdcs/f:elements_by_type/k/f:_signal_procs`.
+fn path_text(cx: &BridgeCx, row: &Value) -> String {
+    let Some(steps) = row["p"].as_array() else { return "(no path)".to_string() };
+    let mut out = String::new();
+    for step in steps {
+        if !out.is_empty() {
+            out.push('/');
+        }
+        let kind = step[0].as_str().unwrap_or("?");
+        out.push_str(kind);
+        match &step[1] {
+            Value::String(name) if kind != "k" => {
+                out.push(':');
+                out.push_str(name);
+            }
+            Value::Number(n) if kind == "f" => {
+                out.push(':');
+                out.push_str(&cx.vm.string_of(n.as_u64().unwrap_or(0) as u32));
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// `rd_ho_install(spec)`: `file`, `rects` (the target planes), `time`, `time_fields`,
 /// `anchors`, `skip_fields`.
 pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
@@ -824,8 +902,17 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let globals: HashMap<String, usize> =
         f.world.global_vars.entries.iter().map(|&(name, slot, _)| (cx.vm.string_of(name), slot)).collect();
     let mut unresolved: BTreeMap<String, u64> = BTreeMap::new();
+    let mut copies: Vec<(u32, &Value)> = Vec::new();
     for row in rows("ext") {
-        let v = inst.resolve(row, &anchors, &globals);
+        let mut v = inst.resolve(row, &anchors, &globals);
+        if v.tag == 0
+            && let Some(copy) = row.get("copy")
+        {
+            // A list that travelled by value.
+            let id = lists.create(Vec::new(), copy[0].as_u64() == Some(1));
+            copies.push((id, copy));
+            v = Val { tag: LIST, data: id };
+        }
         if v.tag == 0 {
             let what = match row["c"].as_u64() {
                 Some(class) => class_name(cx, class as u32),
@@ -855,6 +942,17 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             continue;
         }
         let mut kind = inst.val(&o[2]);
+        if o[6].as_str() == Some(crate::runtime::FILTER_PATH) {
+            // A filter is the engine's own kind of object: made as `filter(type = ...)` makes
+            // it, its parameters written with the other fields below.
+            let args = lists.create(Vec::new(), false);
+            lists.set(args, Val { tag: 0x06, data: cx.vm.alloc_string("type".to_string()) }, kind);
+            match cx.vm.make_filter(f, Val { tag: LIST, data: args }) {
+                Ok(made) if made.tag == OBJ => inst.objs[i] = made.data,
+                _ => inst.miss("filter that could not be made"),
+            }
+            continue;
+        }
         if kind.tag == 0 {
             kind = Val { tag: f.world.class_tags.get(class as usize).copied().unwrap_or(0x20), data: class };
         }
@@ -896,8 +994,9 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     // 4. List contents.
     let mut list_items = 0u64;
-    for (i, l) in rows("lists").iter().enumerate() {
-        let id = inst.lists[i];
+    let made: Vec<(u32, &Value)> =
+        rows("lists").iter().enumerate().map(|(i, l)| (inst.lists[i], l)).chain(copies.iter().copied()).collect();
+    for (id, l) in made {
         let items: Vec<Val> = l[1].as_array().unwrap_or(&empty).iter().map(|v| inst.val(v)).collect();
         let pairs: Vec<(Val, Val)> =
             l[2].as_array().unwrap_or(&empty).iter().map(|p| (inst.val(&p[0]), inst.val(&p[1]))).collect();
@@ -938,8 +1037,14 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
         let target = Val::object(id);
         let movable = !is_tile(id) && matches!(heap.kind_of(id), 0x08 | 0x09);
+        let filter = o[6].as_str() == Some(crate::runtime::FILTER_PATH);
         let mut frame = cx.vm.standalone_frame(target, cx.depth);
         for pair in o[3].as_array().unwrap_or(&empty) {
+            // A filter's hidden fields say where it sits in its owner's list; joining the
+            // installed owner's list sets them again.
+            if filter && pair[0].as_str().is_some_and(|name| name.starts_with("__filter_")) {
+                continue;
+            }
             let Some(field) = inst.field(&pair[0]) else {
                 inst.miss("field with an unknown name");
                 continue;
@@ -976,37 +1081,62 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     // 7. Registrations outside the level.
     let (mut reg_done, mut reg_same, mut reg_conflict, mut reg_lost) = (0u64, 0u64, 0u64, 0u64);
+    // What happened, by the holder's path: [replayed, already there, conflict, holder not found].
+    let mut by_holder: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    let ext_rows = rows("ext");
+    let ext_values = inst.exts.clone();
+    let holder_of = |row: &Value| {
+        let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+        (ext_values.get(at).copied().unwrap_or_else(Val::null), ext_rows.get(at).map_or_else(String::new, |r| path_text(cx, r)))
+    };
     for row in rows("in_fields") {
-        let holder = inst.exts.get(row[0].as_u64().unwrap_or(u64::MAX) as usize).copied().unwrap_or_else(Val::null);
+        let (holder, path) = holder_of(row);
         let Some(field) = inst.field(&row[1]) else { continue };
+        let tally = by_holder.entry(format!("{path}.{}", cx.vm.string_of(field))).or_default();
         if holder.tag != OBJ {
             reg_lost += 1;
+            tally[3] += 1;
             continue;
         }
         let v = inst.val(&row[2]);
         match heap.own(holder.data, field) {
-            Some(now) if now == v => reg_same += 1,
+            Some(now) if now == v => {
+                reg_same += 1;
+                tally[1] += 1;
+            }
             Some(now) if now.tag == LIST && v.tag == LIST => {
                 let items = lists.with_positions(v.data, <[Val]>::to_vec);
                 lists.append(now.data, &items, &lists.values_of(v.data));
                 reg_done += 1;
+                tally[0] += 1;
             }
-            Some(now) if now.tag != 0 => reg_conflict += 1,
+            Some(now) if now.tag != 0 => {
+                reg_conflict += 1;
+                tally[2] += 1;
+            }
             _ => {
                 let mut frame = cx.vm.standalone_frame(holder, cx.depth);
                 frame.set_cache(holder);
                 match cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth) {
-                    Ok(()) => reg_done += 1,
-                    Err(_) => reg_conflict += 1,
+                    Ok(()) => {
+                        reg_done += 1;
+                        tally[0] += 1;
+                    }
+                    Err(_) => {
+                        reg_conflict += 1;
+                        tally[2] += 1;
+                    }
                 }
             }
         }
     }
     for row in rows("in_lists") {
-        let holder = inst.exts.get(row[0].as_u64().unwrap_or(u64::MAX) as usize).copied().unwrap_or_else(Val::null);
+        let (holder, path) = holder_of(row);
         let entries = row[1].as_array().unwrap_or(&empty);
+        let tally = by_holder.entry(path).or_default();
         if holder.tag != LIST {
             reg_lost += entries.len() as u64;
+            tally[3] += entries.len() as u64;
             continue;
         }
         for entry in entries {
@@ -1014,20 +1144,29 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 let v = inst.val(&entry[1]);
                 lists.append(holder.data, &[v], &[]);
                 reg_done += 1;
+                tally[0] += 1;
             } else {
                 let (k, v) = (inst.val(&entry[1]), inst.val(&entry[2]));
                 match lists.get(holder.data, k) {
-                    Some(now) if now == v => reg_same += 1,
-                    Some(now) if now.tag != 0 => reg_conflict += 1,
+                    Some(now) if now == v => {
+                        reg_same += 1;
+                        tally[1] += 1;
+                    }
+                    Some(now) if now.tag != 0 => {
+                        reg_conflict += 1;
+                        tally[2] += 1;
+                    }
                     _ => {
                         lists.set(holder.data, k, v);
                         reg_done += 1;
+                        tally[0] += 1;
                     }
                 }
             }
         }
     }
     let registered = ms(started);
+    let by_holder: Map<String, Value> = by_holder.into_iter().map(|(k, n)| (k, json!(n))).collect();
 
     let total = ms(started);
     let to_map = |m: &BTreeMap<String, u64>| m.iter().map(|(k, &n)| (k.clone(), json!(n))).collect::<Map<String, Value>>();
@@ -1035,9 +1174,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "label": doc["label"],
         "objects": objects.len(), "turfs": turfs.len(), "lists": inst.lists.len(), "list_items": list_items,
         "looks": inst.apps.iter().filter(|a| a.is_some()).count(), "field_writes": writes,
-        "outside": {"wanted": inst.exts.len(), "not_found": unresolved.values().sum::<u64>(), "not_found_by_type": to_map(&unresolved)},
+        "outside": {"wanted": inst.exts.len(), "lists_by_value": copies.len(),
+            "not_found": unresolved.values().sum::<u64>(), "not_found_by_type": to_map(&unresolved)},
         "registrations": {"replayed": reg_done, "already_there": reg_same, "conflict": reg_conflict, "holder_not_found": reg_lost,
-            "globals_skipped": rows("in_globals").len()},
+            "globals_skipped": rows("in_globals").len(), "by_holder": by_holder},
         "write_errors": to_map(&write_errors),
         "problems": to_map(&inst.problems),
         "time_shift": time_shift,
