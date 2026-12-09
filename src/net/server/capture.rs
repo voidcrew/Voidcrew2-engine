@@ -97,6 +97,7 @@ impl MapLink {
                 (
                     &c.view,
                     &c.view_sent,
+                    c.bounds_sent,
                     c.cache,
                     c.cache_centre,
                     c.vision_sent,

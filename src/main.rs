@@ -2106,6 +2106,9 @@ fn publish_outbound(
         }
         server.map_checkpoint("before-reply", vm);
         join(server);
+        // The pass's view sync has already run: what the resumed proc changes waits for
+        // the next one.
+        server.trace_sync("replies_after_views", vm);
         for (req, value) in winget {
             vm.resolve_winget(req, &value);
         }
@@ -5365,6 +5368,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     // more outbound messages before the flush below.
                     let replies = server.take_winget_replies();
                     if !replies.is_empty() {
+                        server.trace_sync("replies_between_ticks", &vm);
                         for (req, value) in replies {
                             vm.resolve_winget(req, &value);
                         }

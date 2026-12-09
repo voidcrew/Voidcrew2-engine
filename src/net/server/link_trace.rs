@@ -215,6 +215,15 @@ pub(super) fn view_words(view: Option<&ClientView>) -> String {
     ))
 }
 
+/// The view words of a link's last `0x003e` (`MapLink::bounds_sent`) in the same form:
+/// view size (inner view plus two) and margins.
+pub(super) fn bounds_words(told: Option<&[u8; 20]>) -> String {
+    told.map_or_else(|| "none".to_owned(), |b| {
+        let w = |i: usize| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+        format!("{}x{}+{},{},{},{}", w(4).saturating_add(2), w(5).saturating_add(2), w(6), w(7), w(8), w(9))
+    })
+}
+
 impl MapLink {
     pub(super) fn trace_world(&mut self, stage: &'static str) {
         self.trace_note(stage, String::new);

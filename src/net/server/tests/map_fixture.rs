@@ -80,6 +80,10 @@ fn fixture(
         c.key = Some(0x10203040 + i as u32);
         c.phase = Phase::Active;
         c.sent_refresh = clients < 3 || i != 2;
+        if c.sent_refresh {
+            // No world burst here; it would have announced the view every pass asks for.
+            c.assume_bounds(server.world.as_ref().unwrap(), Viewport::from_view(15, 15));
+        }
         c.skin_sent = i != 2;
         c.res_listed = true;
         c.self_mob = Some(800 + i as u32);
@@ -315,7 +319,7 @@ fn recorded_map_streams() {
     // Checkpoint digests include `ClientView`'s Debug representation, which now
     // records per-side overscan `margin: [u16; 4]`.
     use sha1::{Digest, Sha1};
-    for (id, expected_stream, expected_checkpoints) in [
+    let expected = [
         (
             20,
             "0b119afc52b6d49da68503da3d483fee8ea56afa",
@@ -331,7 +335,9 @@ fn recorded_map_streams() {
             "09ae67b4e6acacf2714c3b88b87c5fe34aa3227f",
             "9d584e38f9e168126ebec8dcbf2445bb712a38b0",
         ),
-    ] {
+    ];
+    let mut recorded = Vec::new();
+    for (id, _, _) in expected {
         let mut stream = Sha1::new();
         let mut checkpoints = Sha1::new();
         for row in serial.0.iter().filter(|row| row["connection"] == id) {
@@ -348,17 +354,11 @@ fn recorded_map_streams() {
             checkpoints.update([0]);
             stream.update(bytes);
         }
-        assert_eq!(
-            format!("{:x}", stream.finalize()),
-            expected_stream,
-            "legacy serial stream {id}"
-        );
-        assert_eq!(
-            format!("{:x}", checkpoints.finalize()),
-            expected_checkpoints,
-            "legacy serial checkpoints {id}"
-        );
+        recorded.push((id, format!("{:x}", stream.finalize()), format!("{:x}", checkpoints.finalize())));
     }
+    // One comparison, so a deliberate change shows every new digest in a single run.
+    let expected: Vec<_> = expected.iter().map(|&(id, stream, checkpoints)| (id, stream.to_owned(), checkpoints.to_owned())).collect();
+    assert_eq!(recorded, expected, "legacy serial (connection, stream digest, checkpoints digest)");
     if let Ok(path) = std::env::var("RD_MAP_ORACLE") {
         let prior: Vec<Value> = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
         verify(&prior, &serial.0);
