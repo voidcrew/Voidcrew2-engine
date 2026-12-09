@@ -112,6 +112,15 @@ impl Heap<'_> {
         })
     }
 
+    #[inline]
+    fn is_atom_class(&self, class: u32) -> bool {
+        class != DELETED_CLASS && matches!(self.tags.get(class as usize), Some(0x08..=0x0B))
+    }
+
+    pub(crate) fn live_atom_count(&self) -> usize {
+        self.objects.borrow().live_atoms() + self.tiles.map_or(0, TileMap::live_tile_count)
+    }
+
     pub(crate) fn created_seq(&self, id: u32) -> u32 {
         if is_tile(id) { return self.tiles.map_or(0, |tiles| tiles.created_seq(id)); }
         self.objects
@@ -864,6 +873,9 @@ impl Heap<'_> {
         let id = arena.len() as u32;
         assert!(!is_tile(id), "object arena exhausted its id range");
         arena.push(self.new_slot(id, class, fields));
+        if self.is_atom_class(class) {
+            arena.add_live_atom();
+        }
         if class != DELETED_CLASS {
             self.assign_text_reference(id, kind);
             counted::candidate(self.counts, Val::object(id));
@@ -880,6 +892,9 @@ impl Heap<'_> {
         assert!(!is_tile(id), "object arena exhausted its id range");
         RefCounts::guard_dirty(self.counts, true, id);
         arena.push(self.new_slot(id, class, fields));
+        if self.is_atom_class(class) {
+            arena.add_live_atom();
+        }
         self.assign_text_reference(id, self.instance_text_kind(class));
         self.cleanup_write(id, None);
         id
@@ -915,6 +930,8 @@ impl Heap<'_> {
         RefCounts::guard_dirty(self.counts, true, id);
         let mut arena = self.objects.borrow_mut();
         if id as usize >= arena.len() { return; }
+        let old_is_atom = arena.get(id as usize).is_some_and(|s| self.is_atom_class(s.class_id));
+        let new_is_atom = self.is_atom_class(class);
         let old_kind = arena.get(id as usize).map_or(0, |slot| self.instance_text_kind(slot.class_id));
         let new_kind = self.instance_text_kind(class);
         if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
@@ -922,6 +939,11 @@ impl Heap<'_> {
             self.clear_slot(id, slot);
         }
         arena.assign(id as usize, self.new_slot(id, class, fields));
+        if old_is_atom && !new_is_atom {
+            arena.sub_live_atom();
+        } else if !old_is_atom && new_is_atom {
+            arena.add_live_atom();
+        }
         if old_kind != new_kind { self.assign_text_reference(id, new_kind); }
         self.cleanup_write(id, None);
     }
@@ -948,6 +970,7 @@ impl Heap<'_> {
         }
         let mut arena = self.objects.borrow_mut();
         if let Some(slot) = arena.get_mut(id as usize).filter(|s| s.class_id != DELETED_CLASS) {
+            let was_atom = self.is_atom_class(slot.class_id);
             self.clear_slot(id, slot);
             probe::lifecycle(id, slot.class_id, "<deleted>");
             if self.appearance.is_image_class(slot.class_id) {
@@ -955,6 +978,9 @@ impl Heap<'_> {
             }
             self.release_text_reference(id, slot.class_id);
             arena.remove_row(id as usize);
+            if was_atom {
+                arena.sub_live_atom();
+            }
             self.counts.borrow_mut().forget_class(id);
         }
     }
@@ -1770,6 +1796,22 @@ mod storage_tests {
         heap.replace(hole, super::super::BUILTIN_CLIENT_CLASS, &[]);
         assert!(heap.exists(hole));
         assert_eq!(heap.kind_of(hole), 0x20);
+        // Only `area` (tag 0x0b) remains live as an atom; `datum`, `hole` (client), and the two
+        // extra datums created in `for_each` have tag 0x20.
+        assert_eq!(heap.live_atom_count(), 1);
+        let obj = heap.alloc_for_constructor(3, &[]);
+        assert_eq!(heap.live_atom_count(), 2);
+        heap.replace(obj, 0, &[]);
+        assert_eq!(heap.live_atom_count(), 1);
+        heap.replace(obj, 1, &[]);
+        assert_eq!(heap.live_atom_count(), 2);
+        heap.tombstone(obj);
+        heap.tombstone(obj);
+        assert_eq!(heap.live_atom_count(), 1);
+        heap.replace(obj, 3, &[]);
+        assert_eq!(heap.live_atom_count(), 2);
+        heap.replace(obj, DELETED_CLASS, &[]);
+        assert_eq!(heap.live_atom_count(), 1);
     }
 
     #[test]

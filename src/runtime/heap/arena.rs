@@ -113,6 +113,7 @@ pub(crate) struct ObjectArena {
     blocks: Vec<Vec<ObjSlot>>,
     spare_block: Vec<ObjSlot>,
     stored: usize,
+    live_atoms: usize,
     creation: CreationOrder,
 }
 
@@ -125,6 +126,12 @@ impl ObjectArena {
     }
 
     pub(crate) fn len(&self) -> usize { self.issued }
+    pub(crate) fn live_atoms(&self) -> usize { self.live_atoms }
+    pub(super) fn add_live_atom(&mut self) { self.live_atoms += 1; }
+    pub(super) fn sub_live_atom(&mut self) {
+        debug_assert!(self.live_atoms > 0, "live_atoms underflow");
+        self.live_atoms -= 1;
+    }
     pub(crate) fn capacity(&self) -> usize { self.direct.capacity() + self.blocks.len() * BLOCK + self.spare_block.capacity() + self.recent.capacity() }
     pub(crate) fn index_bytes(&self) -> usize {
         self.rows.bytes() + self.blocks.capacity() * size_of::<Vec<ObjSlot>>()
