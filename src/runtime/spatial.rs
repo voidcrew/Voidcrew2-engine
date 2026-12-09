@@ -722,7 +722,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn remove_from_client_screens(&self, f: &Frame, id: u32) {
+    pub(crate) fn remove_from_client_screens(&self, f: &Frame, id: u32) {
         let client_ids: smallvec::SmallVec<[u32; 8]> = {
             let clients = self.vm_clients.borrow();
             if clients.is_empty() {

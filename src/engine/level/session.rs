@@ -176,6 +176,7 @@ impl Receipt {
 #[derive(Default)]
 pub(crate) struct Sessions {
     pub(crate) cleanup: std::cell::RefCell<cleanup::Index>,
+    pub(crate) movables: std::cell::RefCell<movable_unload::Registry>,
     next: std::cell::Cell<u32>,
     current: std::cell::RefCell<Option<(u32, Session)>>,
 }

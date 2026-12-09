@@ -717,3 +717,154 @@ fn scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe() {
         assert_eq!(vm.heap().get(t_has_comp, listen), Some(Val { tag: 0x28, data: comp_ll }));
     });
 }
+
+#[test]
+fn movable_unload_certification_and_bulk_delete_enforce_contract_and_fallbacks() {
+    with_tiles(|vm, _tiles, _proto| {
+        let obj_class = vm.class_paths.iter().position(|s| s == "/obj").unwrap() as u32;
+        let obj_type = Val { tag: 0x09, data: obj_class };
+        let frame = vm.standalone_frame(WORLD, 0);
+
+        let spawn_on = |tile: u32| -> u32 {
+            let id = vm.heap().alloc(obj_class, &[]);
+            set_loc(&frame, id, Val::object(tile));
+            id
+        };
+
+        let make_report = |events: &[(&str, &str, &str, f32)]| -> Val {
+            let other_items: Vec<Val> = events
+                .iter()
+                .map(|&(t, m, s, l)| {
+                    let row = vm.lists().create(
+                        vec![
+                            Val { tag: 6, data: vm.alloc_name(t) },
+                            Val { tag: 6, data: vm.alloc_name(m) },
+                            Val { tag: 6, data: vm.alloc_name(s) },
+                            Val::num(l),
+                        ],
+                        false,
+                    );
+                    Val { tag: 0x28, data: row }
+                })
+                .collect();
+            let other = vm.lists().create(other_items, false);
+            let self_l = vm.lists().create(vec![], false);
+            let rep = vm.lists().create(vec![], false);
+            vm.lists().set(rep, Val { tag: 6, data: vm.alloc_name("self") }, Val { tag: 0x28, data: self_l });
+            vm.lists().set(rep, Val { tag: 6, data: vm.alloc_name("other") }, Val { tag: 0x28, data: other });
+            Val { tag: 0x28, data: rep }
+        };
+
+        let t_clean = tile_id(2, 2, 1);
+        let t_non_exit_sig = tile_id(3, 2, 1);
+        let t_ext_ref = tile_id(4, 2, 1);
+        let t_damaged = tile_id(5, 2, 1);
+        let t_uprooted = tile_id(6, 2, 1);
+        let t_nested = tile_id(2, 3, 1);
+        let t_turf_exit = tile_id(3, 3, 1);
+        let t_rooted = tile_id(4, 3, 1);
+        let t_processing = tile_id(5, 3, 1);
+
+        let id_clean = spawn_on(t_clean);
+        let id_non_exit = spawn_on(t_non_exit_sig);
+        let id_ext_ref = spawn_on(t_ext_ref);
+        let id_damaged = spawn_on(t_damaged);
+        let id_uprooted = spawn_on(t_uprooted);
+        let id_nested = spawn_on(t_nested);
+        let id_child = vm.heap().alloc(obj_class, &[]);
+        set_loc(&frame, id_child, Val::object(id_nested));
+        let id_turf_exit = spawn_on(t_turf_exit);
+        let id_rooted = spawn_on(t_rooted);
+        let id_processing = spawn_on(t_processing);
+
+        // Clean movable with plain matrix and scalar _status_traits still qualifies.
+        let m = vm.new_matrix(&frame, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
+        vm.heap().set(id_clean, vm.alloc_name("transform"), m);
+        let traits_l = vm.lists().create(vec![], false);
+        vm.lists().set(traits_l, Val { tag: 6, data: vm.alloc_name("innate") }, Val::num(1.));
+        vm.heap().set(id_clean, vm.alloc_name("_status_traits"), Val { tag: 0x28, data: traits_l });
+
+        // Non-exit turf listener (e.g. decal dir change) does not block bulk delete.
+        let listen = vm.alloc_name("_listen_lookup");
+        let benign_ll = vm.lists().create(vec![], false);
+        vm.lists().set(benign_ll, Val { tag: 6, data: vm.alloc_name("atom_dir_change") }, datum(vm));
+        vm.heap().set(t_non_exit_sig, listen, Val { tag: 0x28, data: benign_ll });
+
+        // Exit turf listener blocks bulk delete on that turf.
+        let exit_ll = vm.lists().create(vec![], false);
+        vm.lists().set(exit_ll, Val { tag: 6, data: vm.alloc_name("atom_exited") }, datum(vm));
+        vm.heap().set(t_turf_exit, listen, Val { tag: 0x28, data: exit_ll });
+
+        // External stored reference raises counts.object(id_ext_ref) to 2.
+        let ext_holder = vm.lists().create(vec![Val::object(id_ext_ref)], false);
+
+        // Damaged / uprooted / processing flags force DM fallback.
+        vm.heap().set(id_damaged, vm.alloc_name("max_integrity"), Val::num(100.));
+        vm.heap().set(id_damaged, vm.alloc_name("atom_integrity"), Val::num(50.));
+        vm.heap().set(id_uprooted, vm.alloc_name("uprooted"), Val::num(1.));
+        vm.heap().set(id_processing, vm.alloc_name("datum_flags"), Val::num(4.));
+
+        // Before certification, candidates lists /obj.
+        let cands = call(vm, "rd_region_movable_candidates", &[1., 1., 1., 8., 4.].map(Val::num)).unwrap();
+        assert_eq!(vm.lists().items(cands.data), vec![obj_type]);
+
+        // Dirty probe is rejected.
+        let bad_claim = vm.lists().create(vec![], false);
+        vm.lists().set(bad_claim, Val { tag: 6, data: vm.alloc_name("evidence") }, Val { tag: 6, data: vm.alloc_name("probe") });
+        vm.lists().set(bad_claim, Val { tag: 6, data: vm.alloc_name("ctor_probe") }, make_report(&[("/datum/controller", "list", "/obj/New", 1.)]));
+        vm.lists().set(bad_claim, Val { tag: 6, data: vm.alloc_name("dtor_probe") }, make_report(&[]));
+        let reject = call(vm, "rd_movable_unload_certify", &[obj_type, Val { tag: 0x28, data: bad_claim }]).unwrap();
+        assert_eq!(reject.tag, 6);
+
+        // Clean probe certifies /obj.
+        let good_claim = vm.lists().create(vec![], false);
+        vm.lists().set(good_claim, Val { tag: 6, data: vm.alloc_name("evidence") }, Val { tag: 6, data: vm.alloc_name("probe") });
+        vm.lists().set(good_claim, Val { tag: 6, data: vm.alloc_name("ctor_probe") }, make_report(&[
+            ("/mutable_appearance/emissive_blocker", "icon", "/atom/movable/Initialize", 171.),
+            ("/list (new)", "list", "/atom/movable/Initialize", 181.),
+        ]));
+        vm.lists().set(good_claim, Val { tag: 6, data: vm.alloc_name("dtor_probe") }, make_report(&[
+            ("/list", "list", "/atom/Destroy", 172.),
+        ]));
+        let ok = call(vm, "rd_movable_unload_certify", &[obj_type, Val { tag: 0x28, data: good_claim }]).unwrap();
+        assert_eq!(ok, Val::num(1.));
+
+        // After certification, candidates is empty.
+        let cands2 = call(vm, "rd_region_movable_candidates", &[1., 1., 1., 8., 4.].map(Val::num)).unwrap();
+        assert!(vm.lists().items(cands2.data).is_empty());
+
+        // Hold id_rooted in the calling frame's locals so active-frame root check protects it.
+        let mut caller = vm.standalone_frame(WORLD, 0);
+        caller.locals.push(Val::object(id_rooted));
+        let entry = level::bridge::entries()
+            .iter()
+            .find(|e| e.name == "rd_region_bulk_delete_movables")
+            .unwrap();
+        let cx = BridgeCx {
+            vm,
+            frame: &caller,
+            depth: 0,
+            func: entry.name,
+        };
+        let res = match (entry.call)(&cx, &[1., 1., 1., 8., 4., 5000.].map(Val::num)).unwrap() {
+            BridgeOut::Value(v) => v,
+            _ => panic!("bulk delete parked"),
+        };
+
+        assert_eq!(field(vm, res, "deleted"), Val::num(2.));
+        assert_eq!(field(vm, res, "skipped"), Val::num(7.));
+        assert_eq!(field(vm, res, "done"), Val::num(1.));
+
+        // Eligible movables were tombstoned and removed from their turfs.
+        assert!(!vm.heap().exists(id_clean));
+        assert!(!vm.heap().exists(id_non_exit));
+        assert!(vm.world.contents.borrow().get(t_clean).is_empty());
+        assert!(vm.world.contents.borrow().get(t_non_exit_sig).is_empty());
+
+        // Every fallback case survived untouched for DM qdel.
+        for survived in [id_ext_ref, id_damaged, id_uprooted, id_nested, id_child, id_turf_exit, id_rooted, id_processing] {
+            assert!(vm.heap().exists(survived), "expected object {survived} to survive fallback");
+        }
+        let _ = ext_holder;
+    });
+}

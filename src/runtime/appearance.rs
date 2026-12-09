@@ -234,6 +234,10 @@ impl DirSet {
         self.attached_images.borrow_mut().remove(&target)
     }
 
+    pub(crate) fn has_attached_images(&self, target: u32) -> bool {
+        self.attached_images.borrow().contains_key(&target)
+    }
+
     /// Whether the class is `/mutable_appearance` or a subtype.
     pub(crate) fn is_mutable_class(&self, class_id: u32) -> bool {
         self.mutable_classes.get(class_id as usize).copied().unwrap_or(false)

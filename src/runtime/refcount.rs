@@ -1468,7 +1468,7 @@ impl<'a> Vm<'a> {
 
     /// Look at the effective value immediately before release. This covers
     /// class/map defaults and native field writes as well as DM assignment.
-    fn has_gc_tag(&self, id: u32) -> bool {
+    pub(crate) fn has_gc_tag(&self, id: u32) -> bool {
         if self.world.tag_ids.get().is_none() && !self.world.ref_counts.borrow().no_static_tag {
             let ids: Vec<_> = self.strings.iter().enumerate()
                 .filter_map(|(i, s)| (s == "tag").then_some(i as u32)).collect();
@@ -1560,6 +1560,35 @@ impl<'a> Vm<'a> {
     pub(super) fn tick_roots(&self) -> Result<HashSet<u64>, &'static str> {
         self.check_scheduler_boundary()?;
         self.transient_roots()
+    }
+
+    /// Root keys (`tag`/`data`) held by active DM frames, sleeping tasks, and
+    /// native stores during a synchronous bridge call. Fails if any store is
+    /// already mutably borrowed or a native Byondapi context is active.
+    pub(crate) fn active_and_transient_roots(&self, extra_frame: &Frame) -> Result<HashSet<u64>, &'static str> {
+        let mut roots = HashSet::new();
+        let mut record = |v: Val| {
+            if counted::tracked(v) {
+                roots.insert(key(v));
+            }
+        };
+        self.for_each_transient_value(&mut record)?;
+        if self.exec.active.try_borrow().is_err() {
+            return Err("active frames");
+        }
+        with_frames(&self.exec, |frames| {
+            for frame in frames {
+                for_each_frame_value(frame, &mut record);
+                for_each_frame_native_value(frame, &mut record);
+            }
+        });
+        for_each_frame_value(extra_frame, &mut record);
+        for_each_frame_native_value(extra_frame, &mut record);
+        Ok(roots)
+    }
+
+    pub(crate) fn root_key(v: Val) -> u64 {
+        key(v)
     }
 
     pub(crate) fn ordinary_list(&self, id: u32) -> bool {
@@ -1658,7 +1687,7 @@ impl<'a> Vm<'a> {
         true
     }
 
-    fn retire_private_movable_views(&self, id: u32) {
+    pub(crate) fn retire_private_movable_views(&self, id: u32) {
         self.appearances.borrow_mut().detach_owner_views(id, |list| {
             self.world.ref_counts.borrow_mut().pinned.remove(&list);
             counted::candidate(&self.world.ref_counts, Val { tag: 0x28, data: list });
@@ -1670,7 +1699,7 @@ impl<'a> Vm<'a> {
     /// DD's vars view keeps its owner alive while the view is held, even when
     /// the datum has no stored owners of its own. The owner's memo is an
     /// implementation detail. That one edge, by itself, never escapes the pair.
-    fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
+    pub(crate) fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
         if (matches!(self.heap().kind_of(id), 0x08 | 0x09)
             || self.is_image_view_owner(id))
             && self.movable_views_hold(id, roots) {

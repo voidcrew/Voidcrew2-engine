@@ -160,6 +160,17 @@ impl FilterState {
         self.detached.borrow_mut().remove(&id);
     }
 
+    pub(crate) fn active_owners(&self) -> HashSet<u32> {
+        let mut out = HashSet::new();
+        for &owner in self.owners.borrow().values() {
+            out.insert(owner);
+        }
+        for &owner in self.filter_lists.borrow().values() {
+            out.insert(owner);
+        }
+        out
+    }
+
     /// Forget that filter objects `ids` belong to an atom (removed or replaced).
     fn detach(&self, ids: &[Val]) {
         let mut owners = self.owners.borrow_mut();
