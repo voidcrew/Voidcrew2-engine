@@ -5575,6 +5575,8 @@ impl<'a> Vm<'a> {
                         self.vis_clear(owner, side);
                     } else if v.tag == 0x28 && self.list_has_mutation_protocol(v.data) {
                         self.list_method("Cut", v.data, &[], f)?;
+                    } else if v.tag == 0x28 && self.lists().is_alist(v.data) {
+                        return Err("bad del".into());
                     } else if v.tag == 0x28 && self.ordinary_list(v.data) {
                         // A killed list drops its item/assoc buffers immediately.
                         // The id is not recycled, so stale values and weakrefs

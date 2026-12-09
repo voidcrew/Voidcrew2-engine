@@ -196,6 +196,9 @@ $seqSpecs = @{
         't28' = @('dr_t28_start', 'dr_tick', 'dr_tick', 'dr_t28_read')
         't29' = @('dr_t29_start', 'dr_tick', 'dr_tick', 'dr_t29_read')
     }
+    'delrefs_audit' = @{
+        't6' = @('da_t6_start', 'da_tick', 'da_tick', 'da_tick', 'da_t6_read')
+    }
     'refcount_ret' = @{
         't3' = @('rr_t3_start', 'rr_tick', 'rr_tick', 'rr_t3_read')
         't4' = @('rr_t4_start', 'rr_tick', 'rr_tick', 'rr_t4_read')
