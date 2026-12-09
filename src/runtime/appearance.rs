@@ -431,7 +431,7 @@ impl AppearanceStore {
         *self.snapshot_holds.entry(appearance).or_default() += 1;
     }
 
-    pub(super) fn forget_snapshot(&mut self, owner: u32) {
+    pub(crate) fn forget_snapshot(&mut self, owner: u32) {
         if let Some(id) = self.owner_snapshots.remove(&owner)
             && let std::collections::hash_map::Entry::Occupied(mut count) = self.snapshot_holds.entry(id)
         {

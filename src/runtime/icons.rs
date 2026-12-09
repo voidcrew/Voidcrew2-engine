@@ -841,6 +841,77 @@ impl IconStore<'_> {
         }
         self.resources().ok()?.get(id).map(digest)
     }
+
+    pub(crate) fn dynamic_meta(&self, id: u32) -> Option<(String, Arc<[u8]>, Option<Vec<u8>>)> {
+        if id & DYNAMIC_RESOURCE == 0 {
+            return None;
+        }
+        let dynamic = self.dynamic.borrow();
+        let (name, bytes) = dynamic.get((id & !DYNAMIC_RESOURCE) as usize)?;
+        let reference = self.resource_meta.borrow().get(&id).map(|(_, r)| r.clone());
+        Some((name.clone(), Arc::clone(bytes), reference))
+    }
+
+    pub(crate) fn import_dynamic_resource(&self, name: String, bytes: Vec<u8>, reference: Option<Vec<u8>>) -> Val {
+        let val = if name.is_empty() {
+            let ref_bytes = reference.unwrap_or_default();
+            self.appearance_resource(bytes, ref_bytes)
+        } else {
+            let v = self.cache_file_resource(name, bytes);
+            if let Some(ref_bytes) = reference {
+                self.set_resource_meta(v.data, ref_bytes.len(), ref_bytes);
+            }
+            v
+        };
+        self.want_on_client(val.data);
+        val
+    }
+
+    pub(crate) fn export_pixels(&self, slot_id: u32) -> Option<(Option<u32>, Option<Vec<u8>>, bool, Option<String>)> {
+        if let Some(res) = self.icons.borrow().resource(slot_id) {
+            return Some((Some(res), None, false, None));
+        }
+        let icon = self.get_pixels(slot_id)?;
+        if let Some(IconSource::Resource(res)) = icon.original
+            && !icon.reports_zero_size
+            && icon.ref_state.is_none()
+        {
+            return Some((Some(res), None, false, None));
+        }
+        let bytes = if icon.width == 0 || icon.height == 0 {
+            Vec::new()
+        } else {
+            icon.file_bytes()
+        };
+        Some((None, Some(bytes), icon.reports_zero_size, icon.ref_state.clone()))
+    }
+
+    pub(crate) fn import_pixels(
+        &self,
+        res: Option<u32>,
+        bytes: Option<&[u8]>,
+        reports_zero_size: bool,
+        ref_state: Option<String>,
+    ) -> Result<Val, String> {
+        let icon = if let Some(res_id) = res {
+            self.decode_resource(res_id)?
+                .ok_or_else(|| format!("cannot decode icon resource {res_id}"))?
+        } else {
+            let raw = bytes.unwrap_or(&[]);
+            let mut decoded = if raw.is_empty() {
+                Icon::empty()
+            } else {
+                Icon::decode(raw)?
+            };
+            decoded.reports_zero_size = reports_zero_size;
+            decoded.ref_state = ref_state;
+            Rc::new(decoded)
+        };
+        let mut icons = self.icons.borrow_mut();
+        let id = icons.len() as u32;
+        icons.push(icon);
+        Ok(Val { tag: PIXELS, data: id })
+    }
 }
 
 fn dmi_states(metadata: &str) -> Result<(usize, usize, Vec<State>), String> {

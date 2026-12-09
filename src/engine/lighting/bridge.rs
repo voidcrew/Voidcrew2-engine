@@ -57,13 +57,30 @@ pub(crate) fn handover_receiver(vm: &Vm, id: u32) -> bool {
     vm.world.lighting.get().is_some_and(|r| r.borrow().receiver_at(id))
 }
 
+/// Hand-over: all active light source object IDs (for sound GC-root reachability).
+pub(crate) fn handover_source_ids(vm: &Vm) -> Vec<u32> {
+    vm.world.lighting.get().map_or_else(Vec::new, |r| r.borrow().sources.keys().copied().collect())
+}
+
 /// Hand-over: the same rows put into this world's registry, as `rd_light_region` and
-/// `rd_light_set` would. The next publication casts the sources.
-pub(crate) fn handover_install(cx: &BridgeCx, receivers: &[u32], sources: &[(u32, [f32; 10])]) {
+/// `rd_light_set` would. Replaced turfs that are not receivers have stale receiver marks cleared.
+/// The next publication casts the sources.
+pub(crate) fn handover_install(cx: &BridgeCx, replaced_turfs: &[u32], receivers: &[u32], sources: &[(u32, [f32; 10])]) {
     for &(id, _) in sources {
         watch_source(cx, id);
     }
+    let receiver_set: std::collections::HashSet<u32> = receivers.iter().copied().collect();
     let mut lights = registry(cx).borrow_mut();
+    for &id in replaced_turfs {
+        if !receiver_set.contains(&id) && lights.receiver_at(id) {
+            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+            let p = (i32::from(x), i32::from(y), i32::from(z));
+            if let Some(tiles) = cx.vm.world.tiles.as_ref() {
+                tiles.band_watch.checked_region(p.2, p.0, p.1, 1, 1);
+            }
+            lights.region(p, p.0, p.1, false);
+        }
+    }
     for &id in receivers {
         let (x, y, z) = crate::engine::tiles::tile_xyz(id);
         let p = (i32::from(x), i32::from(y), i32::from(z));

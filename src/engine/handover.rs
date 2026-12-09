@@ -6,9 +6,10 @@ use super::bridge::{self as api, BridgeCx, BridgeEntry, BridgeOut, BridgeResult}
 use crate::engine::tiles::{is_tile, tile_xyz};
 use crate::runtime::{APPEARANCE, Val};
 use serde_json::{Map, Value, json};
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+mod rules;
 mod transfer;
 
 pub(super) const OBJ: u8 = 0x29;
@@ -38,6 +39,9 @@ pub(crate) struct Marks {
 #[derive(Default)]
 pub(crate) struct Handover {
     pub(super) marks: Cell<Option<Marks>>,
+    pub(super) cached_capture: RefCell<Option<rules::CachedCapture>>,
+    pub(super) global_snapshots: RefCell<Vec<Vec<(usize, u32, f32)>>>,
+    pub(super) stale_ref_seq: Cell<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -107,7 +111,31 @@ pub(crate) fn area_of(cx: &BridgeCx, spec: Val) -> Result<(Area, Vec<(String, Va
     let fields = api::spec_fields(
         cx,
         spec,
-        &["rects", "out", "label", "no_follow", "detail", "file", "time", "time_fields", "anchors", "skip_fields", "skip_holders"],
+        &[
+            "rects",
+            "out",
+            "label",
+            "no_follow",
+            "detail",
+            "file",
+            "time",
+            "time_fields",
+            "anchors",
+            "skip_fields",
+            "skip_holders",
+            "noop_turfs",
+            "ground_area",
+            "border_radius",
+            "rules",
+            "strict",
+            "allow_positional",
+            "return_assoc",
+            "area_noop_keep_existing",
+            "coa_new_elements",
+            "exclude_singletons",
+            "strip_fields",
+            "strip_out_classes",
+        ],
     )?;
     let (w, h, d) = cx.frame.world.grid.borrow().dimensions;
     let rects = fields.iter().find(|(k, _)| k == "rects").ok_or("spec needs rects")?.1;
@@ -138,11 +166,33 @@ pub(super) fn text_list(cx: &BridgeCx, fields: &[(String, Val)], name: &str) -> 
         .collect()
 }
 
+pub(super) struct WalkOptions<'a> {
+    pub(super) no_follow: &'a [String],
+    pub(super) noop_turfs: &'a HashSet<u32>,
+    pub(super) singleton_objs: &'a HashSet<u32>,
+    pub(super) singleton_lists: &'a HashSet<u32>,
+}
+
 pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String]) -> Walk {
+    let empty = HashSet::new();
+    walk_with_options(
+        cx,
+        area,
+        marks,
+        &WalkOptions {
+            no_follow,
+            noop_turfs: &empty,
+            singleton_objs: &empty,
+            singleton_lists: &empty,
+        },
+    )
+}
+
+pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: &WalkOptions<'_>) -> Walk {
     let heap = cx.frame.heap();
     let lists = cx.frame.lists();
     let statics = cx.vm.strings.len() as u32;
-    let skip: HashSet<u32> = no_follow.iter().flat_map(|n| cx.vm.string_ids(n)).collect();
+    let skip: HashSet<u32> = opts.no_follow.iter().flat_map(|n| cx.vm.string_ids(n)).collect();
     let mut w = Walk {
         rect_level: HashSet::new(),
         owned: HashSet::new(),
@@ -171,7 +221,14 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
             for y in rect.y0..=rect.y1 {
                 for x in rect.x0..=rect.x1 {
                     if let Some(id) = cx.vm.turf_at(i32::from(x), i32::from(y), i32::from(rect.z)) {
-                        if w.rect_level.insert(id) {
+                        if opts.noop_turfs.contains(&id) {
+                            for child in contents.get(id).iter().copied() {
+                                if child >= marks.objects && !opts.singleton_objs.contains(&child) && w.rect_level.insert(child) {
+                                    w.order.push(child);
+                                    stack.push(child);
+                                }
+                            }
+                        } else if w.rect_level.insert(id) {
                             w.order.push(id);
                             stack.push(id);
                         }
@@ -181,7 +238,7 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
         }
         while let Some(id) = stack.pop() {
             for child in contents.get(id).iter().copied() {
-                if w.rect_level.insert(child) {
+                if !opts.singleton_objs.contains(&child) && w.rect_level.insert(child) {
                     w.order.push(child);
                     stack.push(child);
                 }
@@ -205,7 +262,7 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
                     w.dangling += 1;
                 }
             } else if let Some(target) = heap.class_of(t) {
-                if t >= marks.objects && follow {
+                if t >= marks.objects && follow && !opts.singleton_objs.contains(&t) {
                     w.owned.insert(t);
                     w.order.push(t);
                     let row = w.new_by_class.entry(target).or_default();
@@ -226,7 +283,7 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
             let l = v.data;
             if w.owned_lists.contains(&l) {
                 w.internal_edges += 1;
-            } else if l >= marks.lists && follow {
+            } else if l >= marks.lists && follow && !opts.singleton_lists.contains(&l) {
                 w.owned_lists.insert(l);
                 w.list_order.push(l);
                 work.push(Node::List(l, class, field));
@@ -281,7 +338,7 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
             _ => false,
         };
         for id in marks.objects..heap.arena_len() {
-            if w.owned.contains(&id) {
+            if w.owned.contains(&id) || opts.singleton_objs.contains(&id) {
                 continue;
             }
             let Some(class) = heap.class_of(id) else { continue };
@@ -294,10 +351,15 @@ pub(crate) fn walk(cx: &BridgeCx, area: &Area, marks: Marks, no_follow: &[String
                     return true;
                 }
                 // One level of a list the build made for this datum.
-                v.tag == LIST && v.data != NONE && v.data >= marks.lists && lists.is_live(v.data) && {
-                    lists.with_positions(v.data, |items| items.iter().any(|&item| owned_value(&w, item)))
-                        || lists.values_of(v.data).into_iter().any(|(k, x)| owned_value(&w, k) || owned_value(&w, x))
-                }
+                v.tag == LIST
+                    && v.data != NONE
+                    && v.data >= marks.lists
+                    && !opts.singleton_lists.contains(&v.data)
+                    && lists.is_live(v.data)
+                    && {
+                        lists.with_positions(v.data, |items| items.iter().any(|&item| owned_value(&w, item)))
+                            || lists.values_of(v.data).into_iter().any(|(k, x)| owned_value(&w, k) || owned_value(&w, x))
+                    }
             });
             if points_in {
                 w.owned.insert(id);
@@ -694,6 +756,97 @@ fn builder_start(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }))
 }
 
+/// `rd_ho_globals_snapshot()`: snapshot every numeric global variable (including proc-local statics).
+fn globals_snapshot(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
+    let globals = cx.frame.world.globals.borrow();
+    let mut snap = Vec::new();
+    for &(name, slot, _) in &cx.frame.world.global_vars.entries {
+        if let Some(&v) = globals.get(slot)
+            && v.tag == 0x2a
+        {
+            snap.push((slot, name, v.as_f32()));
+        }
+    }
+    let mut snaps = cx.vm.engine.handover.global_snapshots.borrow_mut();
+    let id = snaps.len();
+    snaps.push(snap);
+    Ok(BridgeOut::Value(api::make_num(id as f64)))
+}
+
+/// `rd_ho_globals_diff(snapshot_id)`: JSON array of numeric globals that changed since `snapshot_id`.
+fn globals_diff(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let id = api::arg_num(cx, args, 0)? as usize;
+    let snaps = cx.vm.engine.handover.global_snapshots.borrow();
+    let Some(before) = snaps.get(id) else {
+        return Err(format!("unknown globals snapshot {id}"));
+    };
+    let before_map: HashMap<usize, f32> = before.iter().map(|&(slot, _, v)| (slot, v)).collect();
+    let globals = cx.frame.world.globals.borrow();
+    let mut changed = Vec::new();
+    for &(name, slot, _) in &cx.frame.world.global_vars.entries {
+        let Some(&v) = globals.get(slot) else { continue };
+        if v.tag != 0x2a {
+            continue;
+        }
+        let now = v.as_f32();
+        let prev = before_map.get(&slot).copied();
+        if prev.map(f32::to_bits) != Some(now.to_bits()) {
+            changed.push(json!({
+                "slot": slot,
+                "name": cx.vm.string_of(name),
+                "before": prev,
+                "after": now,
+            }));
+        }
+    }
+    let text = serde_json::to_string(&changed).map_err(|e| e.to_string())?;
+    Ok(BridgeOut::Value(api::make_text(cx, &text)))
+}
+
+/// `rd_ho_offset_counters(spec)`: offset numeric global counter slots (including proc-local statics)
+/// so a builder world issues IDs from a range disjoint from the live world.
+/// `spec` is an assoc list of `counter_name -> base_value` (or `slot_number -> base_value`).
+/// Every matching numeric (or null) global slot whose current value is below `base_value` is raised to `base_value`.
+fn offset_counters(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let pairs = api::assoc_items(cx, args[0])?;
+    let mut by_name: HashMap<String, f32> = HashMap::new();
+    let mut by_slot: HashMap<usize, f32> = HashMap::new();
+    for (k, v) in pairs {
+        if v.tag != 0x2a {
+            continue;
+        }
+        let base = v.as_f32();
+        if k.tag == 0x06 {
+            by_name.insert(cx.vm.string_of(k.data), base);
+        } else if k.tag == 0x2a {
+            by_slot.insert(k.as_f32() as usize, base);
+        }
+    }
+    let mut globals = cx.frame.world.globals.borrow_mut();
+    let mut touched = Vec::new();
+    for &(name_id, slot, _) in &cx.frame.world.global_vars.entries {
+        let name = cx.vm.string_of(name_id);
+        let target = by_slot.get(&slot).or_else(|| by_name.get(&name)).copied();
+        let Some(base) = target else { continue };
+        let Some(cell) = globals.get_mut(slot) else { continue };
+        let current = if cell.tag == 0x2a {
+            Some(cell.as_f32())
+        } else if cell.tag == 0 {
+            Some(0.0)
+        } else {
+            None
+        };
+        if let Some(cur) = current
+            && cur < base
+        {
+            *cell = Val::num(base);
+            touched.push(json!({"slot": slot, "name": name, "from": cur, "to": base}));
+        }
+    }
+    let text = serde_json::to_string(&touched).map_err(|e| e.to_string())?;
+    Ok(BridgeOut::Value(api::make_text(cx, &text)))
+}
+
 pub(super) fn entries() -> &'static [BridgeEntry] {
     &[
         BridgeEntry { name: "rd_ho_role", system: "handover", min_args: 0, max_args: 0, call: role },
@@ -701,6 +854,445 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { name: "rd_ho_mark", system: "handover", min_args: 0, max_args: 0, call: mark },
         BridgeEntry { name: "rd_ho_census", system: "handover", min_args: 1, max_args: 1, call: census },
         BridgeEntry { name: "rd_ho_capture", system: "handover", min_args: 1, max_args: 1, call: transfer::capture },
+        BridgeEntry { name: "rd_ho_prepare", system: "handover", min_args: 1, max_args: 1, call: transfer::prepare },
         BridgeEntry { name: "rd_ho_install", system: "handover", min_args: 1, max_args: 1, call: transfer::install },
+        BridgeEntry { name: "rd_ho_globals_snapshot", system: "handover", min_args: 0, max_args: 0, call: globals_snapshot },
+        BridgeEntry { name: "rd_ho_globals_diff", system: "handover", min_args: 1, max_args: 1, call: globals_diff },
+        BridgeEntry { name: "rd_ho_offset_counters", system: "handover", min_args: 1, max_args: 1, call: offset_counters },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::tiles::{Proto, TileMap, tile_id};
+    use crate::runtime::generator::BINOBJ as GEN_TAG;
+    use crate::runtime::{ICON_PIXELS, VEC_TAG, Vector, set_loc, with_test_vm};
+    use std::rc::Rc;
+
+    fn setup_tile_world(vm: &mut crate::runtime::Vm<'_>, w: u16, h: u16, d: u16) -> u32 {
+        let class = vm.world.default_turf;
+        let area = vm.heap().alloc(vm.world.default_area, &[]);
+        let proto = Proto { class, area };
+        let listen = vm.alloc_name("_listen_lookup");
+        let sig_procs = vm.alloc_name("_signal_procs");
+        let world = Rc::get_mut(&mut vm.world).unwrap();
+        let mut map = TileMap::new(
+            vm.type_field,
+            vm.density_id,
+            vm.opacity_id,
+            vec![],
+            world.ref_counts.clone(),
+            world.next_object_creation.clone(),
+        );
+        map.listener_fields.push(listen);
+        let tiles = Rc::new(map);
+        tiles.resize_xy(w, h);
+        tiles.grow_z(d, proto);
+        world.bindings = tiles.bindings.clone();
+        world.tiles = Some(tiles.clone());
+        let grid = world.grid.get_mut();
+        grid.dimensions = (w.into(), h.into(), d.into());
+        grid.turfs.clear();
+        grid.positions.tiles = Some(tiles.clone());
+        world.contents.get_mut().tiles = Some(tiles.clone());
+        world.class_var_order[class as usize].extend([vm.name_id, listen, sig_procs]);
+        area
+    }
+
+    fn add_global(vm: &mut crate::runtime::Vm<'_>, name: &str, initial: Val) -> usize {
+        let name_id = vm.alloc_name(name);
+        let world = Rc::get_mut(&mut vm.world).unwrap();
+        let slot = world.globals.get_mut().len();
+        world.globals.get_mut().push(initial);
+        world.global_vars.entries.push((name_id, slot, 0));
+        slot
+    }
+
+    fn call_text(res: BridgeResult, cx: &BridgeCx) -> String {
+        match res.expect("bridge call succeeded") {
+            BridgeOut::Value(v) => cx.vm.string_of(v.data),
+            BridgeOut::Wait(_) => panic!("unexpected wait"),
+        }
+    }
+
+    #[test]
+    fn rules_class_matching_is_hierarchical() {
+        assert!(rules::class_matches("/area", "/area"));
+        assert!(rules::class_matches("/area/ruin/syndicate", "/area"));
+        assert!(!rules::class_matches("/area_other", "/area"));
+        assert!(!rules::class_matches("/datum/area", "/area"));
+        assert_eq!(rules::RuleAction::parse("signal_merge").unwrap(), rules::RuleAction::SignalMerge);
+        assert_eq!(rules::RuleAction::parse("z_indexed_append_unique").unwrap(), rules::RuleAction::ZIndexedAppend { unique: true });
+        assert!(rules::RuleAction::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn generator_and_icons_and_counters_roundtrip() {
+        with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            // Generator export/import roundtrip
+            let txt = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
+            let g1 = vm.make_generator(&f, &[txt("num"), Val::num(0.0), Val::num(2.5), Val::num(9.5)]).unwrap();
+            assert_eq!(g1.tag, GEN_TAG);
+            let encoded = vm.export_generator(g1.data).expect("export num generator");
+            let g2 = vm.import_generator(&encoded).expect("import num generator");
+            assert_eq!(vm.generator_text(g1), vm.generator_text(g2));
+
+            let g_col = vm.make_generator(&f, &[txt("color"), Val::num(1.0), txt("#112233"), txt("#aabbcc")]).unwrap();
+            let enc_col = vm.export_generator(g_col.data).expect("export color generator");
+            let g_col2 = vm.import_generator(&enc_col).expect("import color generator");
+            assert_eq!(vm.generator_text(g_col), vm.generator_text(g_col2));
+
+            // Dynamic resource & ICON_PIXELS roundtrip
+            let bytes = include_bytes!("../../tests/probes_diff/filterparamsicon/tile.dmi");
+            let dyn_v = vm.icon_store.cache_resource("custom_test.dmi".to_owned(), bytes.to_vec());
+            let (name, raw, meta) = vm.icon_store.dynamic_meta(dyn_v.data).expect("dynamic_meta");
+            assert_eq!(name, "custom_test.dmi");
+            assert_eq!(raw.as_ref(), bytes);
+            let imported = vm.icon_store.import_dynamic_resource(name, raw.to_vec(), meta);
+            assert_eq!(imported.tag, 0x0c);
+            assert_eq!(vm.icon_store.dynamic_bytes(imported.data).unwrap().as_ref(), bytes);
+
+            let pix = vm.icon_new(&[dyn_v]).unwrap();
+            assert_eq!(pix.tag, ICON_PIXELS);
+            let (res_id, pbytes, zero, rstate) = vm.icon_store.export_pixels(pix.data).expect("export_pixels");
+            let pix2 = vm.icon_store.import_pixels(res_id, pbytes.as_deref(), zero, rstate).expect("import_pixels");
+            assert_eq!(pix2.tag, ICON_PIXELS);
+            drop(f);
+
+            // Global counter snapshot, diff, and offset
+            let slot = add_global(vm, "next_mob_id", Val::num(3.0));
+            let f2 = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f2, depth: 0, func: "test" };
+            let snap = match globals_snapshot(&cx, &[]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!(),
+            };
+            let spec = api::make_assoc(&cx, &[("next_mob_id", api::make_num(500_000.0))]);
+            let touched_txt = call_text(offset_counters(&cx, &[spec]), &cx);
+            let touched: Value = serde_json::from_str(&touched_txt).unwrap();
+            assert_eq!(touched.as_array().unwrap().len(), 1);
+            assert_eq!(vm.world.globals.borrow()[slot].as_f32(), 500_000.0);
+
+            let diff_txt = call_text(globals_diff(&cx, &[snap]), &cx);
+            let diff: Value = serde_json::from_str(&diff_txt).unwrap();
+            assert!(diff.as_array().unwrap().iter().any(|row| row["name"] == "next_mob_id" && row["after"] == 500_000.0));
+        });
+    }
+
+    #[test]
+    fn handover_carries_filters_verbs_tags_noop_signals_z_lists_and_skips_dead_garbage() {
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 12, 12, 2);
+            let listen_id = vm.alloc_name("_listen_lookup");
+            let sig_procs_id = vm.alloc_name("_signal_procs");
+            let tag_field = vm.alloc_name("custom_tag");
+            let gen_field = vm.alloc_name("custom_gen");
+            let vec_field = vm.alloc_name("custom_vec");
+            let res_field = vm.alloc_name("custom_res");
+            let pix_field = vm.alloc_name("custom_pix");
+            let held_filter_field = vm.alloc_name("held_filter");
+            let app_field = vm.alloc_name("saved_look");
+
+            // Outside registries in globals:
+            // 1. Plain list registry `test_reg`
+            let reg_list = vm.lists().create(Vec::new(), false);
+            add_global(vm, "test_reg", Val { tag: LIST, data: reg_list });
+            // 2. Z-indexed registry `test_z_reg` = list(list(), list())
+            let z1_list = vm.lists().create(Vec::new(), false);
+            let z2_list = vm.lists().create(Vec::new(), false);
+            let z_outer = vm.lists().create(vec![Val { tag: LIST, data: z1_list }, Val { tag: LIST, data: z2_list }], false);
+            add_global(vm, "test_z_reg", Val { tag: LIST, data: z_outer });
+            // 3. Outside signal emitter & listener datum `test_hub`
+            let hub_id = vm.heap().alloc(2, &[]);
+            add_global(vm, "test_hub", Val::object(hub_id));
+            // Pre-existing listener on `test_hub._listen_lookup["sig_a"]` to test 1 -> 2 merge!
+            let pre_listener = vm.heap().alloc(2, &[]);
+            let sig_a = Val { tag: 0x06, data: vm.alloc_string("sig_a".to_owned()) };
+            let hub_lookup = vm.lists().create(Vec::new(), false);
+            vm.lists().set(hub_lookup, sig_a, Val::object(pre_listener));
+            vm.heap().set(hub_id, listen_id, Val { tag: LIST, data: hub_lookup });
+
+            // Second ground area for target pad (to verify noop_turf keeps target ground & area_override works)
+            let other_area = vm.heap().alloc(vm.world.default_area, &[]);
+            let ruin_area_class = vm.world.default_area;
+            let live_t_noop = tile_id(6, 2, 2);
+            {
+                let f = vm.standalone_frame(Val::null(), 0);
+                set_loc(&f, live_t_noop, Val::object(other_area));
+                vm.heap().set(live_t_noop, vm.name_id, Val { tag: 0x06, data: vm.alloc_string("untouched_ground".to_owned()) });
+            }
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            mark(&cx, &[]).unwrap();
+
+            // Build a 2x1 ruin on z=1 at (2,2,1)..(3,2,1), where (3,2,1) is a template_noop tile
+            // whose area was overridden to a new ruin area.
+            let t0 = tile_id(2, 2, 1);
+            let t1 = tile_id(3, 2, 1);
+            let ruin_area = vm.heap().alloc(ruin_area_class, &[]);
+            set_loc(&f, t0, Val::object(ruin_area));
+            set_loc(&f, t1, Val::object(ruin_area));
+            vm.heap().set(t0, vm.name_id, Val { tag: 0x06, data: vm.alloc_string("ruin_floor".to_owned()) });
+
+            // Movable obj on t0 with: 0x3e, 0x45 generator, vector, dyn_res, ICON_PIXELS,
+            // color-matrix filter (with var holding the exact attached filter!), inline filter
+            // inside an interned appearance, and runtime-added verbs!
+            let obj = vm.heap().alloc(4, &[]); // /obj/probe
+            set_loc(&f, obj, Val::object(t0));
+            vm.heap().set(obj, tag_field, Val { tag: 0x3e, data: 0 });
+            let txt = |s: &str| Val { tag: 0x06, data: vm.alloc_string(s.to_owned()) };
+            let gen_v = vm.make_generator(&f, &[txt("num"), Val::num(0.0), Val::num(1.0), Val::num(5.0)]).unwrap();
+            vm.heap().set(obj, gen_field, gen_v);
+            let vec_id = {
+                let mut vs = f.world.vectors.borrow_mut();
+                let id = vs.len() as u32;
+                vs.push(Vector { dim: 3, x: 1.5, y: -2.25, z: 4.0 });
+                id
+            };
+            vm.heap().set(obj, vec_field, Val { tag: VEC_TAG, data: vec_id });
+            let dmi = include_bytes!("../../tests/probes_diff/filterparamsicon/tile.dmi");
+            let dyn_v = vm.icon_store.cache_resource("ho_test.dmi".to_owned(), dmi.to_vec());
+            vm.heap().set(obj, res_field, dyn_v);
+            let pix_v = vm.icon_new(&[dyn_v]).unwrap();
+            vm.heap().set(obj, pix_field, pix_v);
+
+            // Color-matrix filter attached to obj.filters AND referenced from obj.held_filter!
+            let fargs = vm.lists().create(Vec::new(), false);
+            vm.lists().set(fargs, txt("type"), txt("color"));
+            vm.lists().set(fargs, txt("name"), txt("gas"));
+            vm.lists().set(fargs, txt("color"), txt("#4488cc"));
+            let raw_filter = vm.make_filter(&f, Val { tag: LIST, data: fargs }).unwrap();
+            let flist = vm.filters_list_for(&f, obj, raw_filter).unwrap();
+            vm.heap().set(obj, vm.filters_id(), flist);
+            let attached_filter = vm.lists().items(flist.data)[0];
+            vm.heap().set(obj, held_filter_field, attached_filter);
+
+            // Appearance snapshot capturing that inline filter!
+            let look = vm.read_appearance(&f, Val::object(obj));
+            vm.heap().set(obj, app_field, look);
+
+            // Runtime-added verb list on obj!
+            let verbs_id = vm.special_list_ids()[2];
+            let vlist = f.push_list(vec![Val { tag: 0x26, data: 0 }]);
+            f.world.verb_lists.borrow_mut().insert(vlist);
+            vm.heap().set(obj, verbs_id, Val { tag: LIST, data: vlist });
+
+            // Movable on noop tile t1
+            let on_noop = vm.heap().alloc(4, &[]);
+            set_loc(&f, on_noop, Val::object(t1));
+
+            // Registrations: test_reg, test_z_reg[1], test_hub._listen_lookup["sig_a"], test_hub._signal_procs[obj]
+            vm.lists().append(reg_list, &[Val::object(obj)], &[]);
+            vm.lists().append(z1_list, &[Val::object(obj)], &[]);
+            let promoted = vm.lists().create(vec![Val::object(pre_listener), Val::object(obj)], false);
+            vm.lists().set(hub_lookup, sig_a, Val { tag: LIST, data: promoted });
+            let hub_sp = vm.lists().create(Vec::new(), false);
+            let tp = vm.lists().create(Vec::new(), false);
+            vm.lists().set(tp, sig_a, Val { tag: 0x26, data: 0 });
+            vm.lists().set(hub_sp, Val::object(obj), Val { tag: LIST, data: tp });
+            vm.heap().set(hub_id, sig_procs_id, Val { tag: LIST, data: hub_sp });
+
+            // Deliberately create an UNREACHABLE dead garbage list pointing at `obj` (simulates lazy GC).
+            let dead_list = vm.lists().create(vec![Val::object(obj)], false);
+            assert!(vm.lists().is_live(dead_list));
+
+            // Capture!
+            let tmp = std::env::temp_dir().join(format!("wp256_ho_unit_{}.capture", std::process::id()));
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)])])),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("label", api::make_text(&cx, "unit_full")),
+                    ("noop_turfs", api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(1.0), api::make_num(0.0)])])),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                    ("time", api::make_num(100.0)),
+                ],
+            );
+            let cap_txt = call_text(transfer::capture(&cx, &[cap_spec]), &cx);
+            let cap_rep: Value = serde_json::from_str(&cap_txt).unwrap();
+            assert_eq!(cap_rep["not_carried"].as_object().unwrap().len(), 0, "cap not_carried: {cap_rep}");
+            assert_eq!(cap_rep["noop_turfs"], 1);
+            assert_eq!(cap_rep["area_overrides"], 1);
+            assert_eq!(cap_rep["gens"], 1);
+            assert_eq!(cap_rep["dyn_res"], 1);
+            assert_eq!(cap_rep["icon_pixels"], 1);
+            assert!(cap_rep["registrations"]["dead_garbage_lists_skipped"].as_u64().unwrap() >= 1);
+
+            // Build explicit rule table and install onto z=2 at (5,2,2)..(6,2,2)!
+            let r1 = api::make_assoc(&cx, &[("kind", api::make_text(&cx, "list")), ("global", api::make_text(&cx, "test_reg")), ("action", api::make_text(&cx, "append"))]);
+            let r2 = api::make_assoc(&cx, &[("kind", api::make_text(&cx, "list")), ("global", api::make_text(&cx, "test_z_reg")), ("action", api::make_text(&cx, "z_indexed_append_unique"))]);
+            let r3 = api::make_assoc(&cx, &[("kind", api::make_text(&cx, "listen")), ("path_prefix", api::make_text(&cx, "g:test_hub")), ("action", api::make_text(&cx, "signal_merge"))]);
+            let r4 = api::make_assoc(&cx, &[("kind", api::make_text(&cx, "sig_procs")), ("path_prefix", api::make_text(&cx, "g:test_hub")), ("action", api::make_text(&cx, "signal_merge"))]);
+            let rules_dm = api::make_list(&cx, &[r1, r2, r3, r4]);
+
+            // Prepare first (also caches parsed capture).
+            let target_rects = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(5.0), api::make_num(2.0), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)])]);
+            let prep_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", target_rects),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", rules_dm),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(other_area))])),
+                ],
+            );
+            let prep_txt = call_text(transfer::prepare(&cx, &[prep_spec]), &cx);
+            let prep_rep: Value = serde_json::from_str(&prep_txt).unwrap();
+            assert_eq!(prep_rep["ok"], true, "prepare refused: {prep_rep}");
+
+            // Install!
+            let inst_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", target_rects),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", rules_dm),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(other_area))])),
+                    ("time", api::make_num(250.0)),
+                    ("return_assoc", api::make_num(1.0)),
+                ],
+            );
+            let inst_out = match transfer::install(&cx, &[inst_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!(),
+            };
+            let inst_pairs = api::assoc_items(&cx, inst_out).unwrap();
+            let get_k = |name: &str| {
+                inst_pairs.iter().find(|(k, _)| k.tag == 0x06 && vm.string_of(k.data) == name).unwrap().1
+            };
+            let inst_rep: Value = serde_json::from_str(&vm.string_of(get_k("report").data)).unwrap();
+            assert_eq!(inst_rep["ok"], true, "install rep: {inst_rep}");
+            assert_eq!(inst_rep["write_errors"].as_object().unwrap().len(), 0, "write_errors: {inst_rep}");
+            assert_eq!(inst_rep["problems"].as_object().unwrap().len(), 0, "problems: {inst_rep}");
+
+            // Verify installed turf vs untouched noop turf + area override + movable on noop turf.
+            let live_t0 = tile_id(5, 2, 2);
+            assert_eq!(vm.string_of(vm.heap().own(live_t0, vm.name_id).unwrap().data), "ruin_floor");
+            assert_eq!(vm.string_of(vm.heap().own(live_t_noop, vm.name_id).unwrap().data), "untouched_ground");
+            assert_eq!(vm.world.contents.borrow().get(live_t_noop).len(), 1);
+            assert_eq!(vm.heap().own(live_t_noop, f.world.loc_id_spatial), vm.heap().own(live_t0, f.world.loc_id_spatial));
+
+            // Verify installed movable's special carriers, filter identity, verbs, signals, and z-indexed list!
+            let inst_obj = vm.world.contents.borrow().get(live_t0)[0];
+            assert_eq!(vm.heap().own(inst_obj, tag_field), Some(Val { tag: 0x3e, data: 0 }));
+            assert_eq!(vm.generator_text(vm.heap().own(inst_obj, gen_field).unwrap()), vm.generator_text(gen_v));
+            let iv = vm.heap().own(inst_obj, vec_field).unwrap();
+            assert_eq!(iv.tag, VEC_TAG);
+            assert_eq!(vm.world.vectors.borrow()[iv.data as usize].y, -2.25);
+            assert_eq!(vm.heap().own(inst_obj, res_field).unwrap().tag, 0x0c);
+            assert_eq!(vm.heap().own(inst_obj, pix_field).unwrap().tag, ICON_PIXELS);
+
+            // Filter identity preserved: inst_obj.filters[1] == inst_obj.held_filter AND owner == inst_obj!
+            let inst_flist = vm.heap().own(inst_obj, vm.filters_id()).unwrap();
+            let inst_f0 = vm.lists().items(inst_flist.data)[0];
+            assert_eq!(vm.heap().own(inst_obj, held_filter_field), Some(inst_f0));
+            assert_eq!(vm.filter_owner(inst_f0), Some(inst_obj));
+            assert_eq!(vm.lists().get(inst_flist.data, txt("gas")), Some(inst_f0));
+
+            // Verbs restored and registered in verb_lists!
+            let inst_vlist = vm.heap().own(inst_obj, verbs_id).unwrap();
+            assert!(f.world.verb_lists.borrow().contains(inst_vlist.data));
+            assert_eq!(vm.lists().items(inst_vlist.data), vec![Val { tag: 0x26, data: 0 }]);
+
+            // Z-indexed list targeted live z=2 (`z2_list`), NOT builder's z=1 (`z1_list`)!
+            assert_eq!(vm.lists().items(z2_list), vec![Val::object(inst_obj)]);
+            assert_eq!(vm.lists().items(z1_list), vec![Val::object(obj)]);
+
+            // Signal merge on `test_hub._listen_lookup["sig_a"]` now has all 3 listeners!
+            let merged_l = vm.lists().get(hub_lookup, sig_a).unwrap();
+            assert_eq!(vm.lists().items(merged_l.data).len(), 3);
+            assert!(vm.lists().items(merged_l.data).contains(&Val::object(inst_obj)));
+
+            // Signal procs on `test_hub._signal_procs[inst_obj]["sig_a"]` restored!
+            let inst_tp = vm.lists().get(hub_sp, Val::object(inst_obj)).unwrap();
+            assert_eq!(vm.lists().get(inst_tp.data, sig_a), Some(Val { tag: 0x26, data: 0 }));
+
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
+        });
+    }
+
+    #[test]
+    fn fail_closed_refusal_blocks_before_mutating_live_world() {
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 8, 8, 1);
+            let reg_list = vm.lists().create(Vec::new(), false);
+            add_global(vm, "unruled_reg", Val { tag: LIST, data: reg_list });
+            let tag_map = vm.lists().create(Vec::new(), false);
+            add_global(vm, "tag_map", Val { tag: LIST, data: tag_map });
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            mark(&cx, &[]).unwrap();
+
+            let t0 = tile_id(2, 2, 1);
+            vm.heap().set(t0, vm.name_id, Val { tag: 0x06, data: vm.alloc_string("builder_tile".to_owned()) });
+            let obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, obj, Val::object(t0));
+            vm.lists().append(reg_list, &[Val::object(obj)], &[]);
+            let key_tag = Val { tag: 0x06, data: vm.alloc_string("dup_key".to_owned()) };
+            vm.lists().set(tag_map, key_tag, Val::object(obj));
+
+            let tmp = std::env::temp_dir().join(format!("wp256_ho_refuse_{}.capture", std::process::id()));
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])])),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            call_text(transfer::capture(&cx, &[cap_spec]), &cx);
+
+            // Sentinel on target tile (5,5,1) that must stay UNTOUCHED after refusal.
+            let target_t = tile_id(5, 5, 1);
+            vm.heap().set(target_t, vm.name_id, Val { tag: 0x06, data: vm.alloc_string("original_live".to_owned()) });
+            let target_rects = api::make_list(&cx, &[api::make_list(&cx, &[api::make_num(5.0), api::make_num(5.0), api::make_num(1.0), api::make_num(1.0), api::make_num(1.0)])]);
+
+            // Case 1: Empty rule table in strict mode -> refuses `unruled_in_list`, live tile untouched!
+            let empty_rules = api::make_list(&cx, &[]);
+            let inst_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", target_rects),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", empty_rules),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let rep1: Value = serde_json::from_str(&call_text(transfer::install(&cx, &[inst_spec]), &cx)).unwrap();
+            assert_eq!(rep1["refused"], true);
+            assert!(rep1["refusals"].as_object().unwrap().keys().any(|k| k.contains("unruled_in_list")));
+            assert_eq!(vm.string_of(vm.heap().own(target_t, vm.name_id).unwrap().data), "original_live");
+            assert_eq!(vm.lists().items(reg_list).len(), 1);
+
+            // Case 2: Both lists ruled, but `tag_map["dup_key"]` already exists -> refuses `conflict_in_list` BEFORE mutation!
+            let r1 = api::make_assoc(&cx, &[("kind", api::make_text(&cx, "list")), ("global", api::make_text(&cx, "unruled_reg")), ("action", api::make_text(&cx, "append"))]);
+            let r2 = api::make_assoc(&cx, &[("kind", api::make_text(&cx, "list")), ("global", api::make_text(&cx, "tag_map")), ("action", api::make_text(&cx, "set_if_empty"))]);
+            let conflict_rules = api::make_list(&cx, &[r1, r2]);
+            let inst_spec2 = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", target_rects),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", conflict_rules),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let rep2: Value = serde_json::from_str(&call_text(transfer::install(&cx, &[inst_spec2]), &cx)).unwrap();
+            assert_eq!(rep2["refused"], true, "rep2: {rep2}");
+            assert!(rep2["refusals"].as_object().unwrap().keys().any(|k| k.contains("conflict_in_list")));
+            assert_eq!(vm.string_of(vm.heap().own(target_t, vm.name_id).unwrap().data), "original_live");
+            assert_eq!(vm.lists().items(reg_list).len(), 1);
+
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
+        });
+    }
 }

@@ -278,6 +278,86 @@ impl Vm<'_> {
         self.generators.borrow().get(value.data as usize).cloned()
     }
 
+    pub(crate) fn export_generator(&self, id: u32) -> Option<serde_json::Value> {
+        let g = self.generators.borrow().get(id as usize).cloned()?;
+        let kind = match g.kind {
+            Kind::Blank => "blank",
+            Kind::Num => "num",
+            Kind::Vector => "vector",
+            Kind::Box => "box",
+            Kind::Color => "color",
+            Kind::Circle => "circle",
+            Kind::Sphere => "sphere",
+            Kind::Square => "square",
+            Kind::Cube => "cube",
+        };
+        let enc_end = |e: &End| match e {
+            End::Num(x) => serde_json::json!(["n", x.to_bits()]),
+            End::Vec { c, dim } => serde_json::json!(["v", dim, c[0].to_bits(), c[1].to_bits(), c[2].to_bits()]),
+            End::Rgba { text, rgba } => serde_json::json!(["c", text, rgba[0], rgba[1], rgba[2], rgba[3]]),
+            End::Matrix(m) => serde_json::json!(["m", m.iter().map(|x| x.to_bits()).collect::<Vec<_>>()]),
+        };
+        Some(serde_json::json!([kind, enc_end(&g.a), enc_end(&g.b), g.dist]))
+    }
+
+    pub(crate) fn import_generator(&self, j: &serde_json::Value) -> Option<Val> {
+        let arr = j.as_array()?;
+        let kind = match arr.first()?.as_str()? {
+            "blank" => Kind::Blank,
+            "num" => Kind::Num,
+            "vector" => Kind::Vector,
+            "box" => Kind::Box,
+            "color" => Kind::Color,
+            "circle" => Kind::Circle,
+            "sphere" => Kind::Sphere,
+            "square" => Kind::Square,
+            "cube" => Kind::Cube,
+            _ => return None,
+        };
+        let dec_end = |v: &serde_json::Value| -> Option<End> {
+            let e = v.as_array()?;
+            match e.first()?.as_str()? {
+                "n" => Some(End::Num(f32::from_bits(e.get(1)?.as_u64()? as u32))),
+                "v" => Some(End::Vec {
+                    dim: e.get(1)?.as_u64()? as u8,
+                    c: [
+                        f32::from_bits(e.get(2)?.as_u64()? as u32),
+                        f32::from_bits(e.get(3)?.as_u64()? as u32),
+                        f32::from_bits(e.get(4)?.as_u64()? as u32),
+                    ],
+                }),
+                "c" => Some(End::Rgba {
+                    text: e.get(1)?.as_str()?.to_owned(),
+                    rgba: [
+                        e.get(2)?.as_u64()? as u8,
+                        e.get(3)?.as_u64()? as u8,
+                        e.get(4)?.as_u64()? as u8,
+                        e.get(5)?.as_u64()? as u8,
+                    ],
+                }),
+                "m" => {
+                    let items = e.get(1)?.as_array()?;
+                    if items.len() != 20 {
+                        return None;
+                    }
+                    let mut m = [0.0f32; 20];
+                    for (slot, item) in m.iter_mut().zip(items) {
+                        *slot = f32::from_bits(item.as_u64()? as u32);
+                    }
+                    Some(End::Matrix(m))
+                }
+                _ => None,
+            }
+        };
+        let a = dec_end(arr.get(1)?)?;
+        let b = dec_end(arr.get(2)?)?;
+        let dist = arr.get(3)?.as_u64()? as u8;
+        let mut generators = self.generators.borrow_mut();
+        let id = generators.len() as u32;
+        generators.push(Generator { kind, a, b, dist });
+        Some(Val { tag: BINOBJ, data: id })
+    }
+
     /// True when `class` is /generator or derives from it.
     pub(crate) fn class_is_generator(&self, class: u32) -> bool {
         let mut class = class;

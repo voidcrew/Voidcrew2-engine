@@ -492,7 +492,7 @@ impl Vm<'_> {
 
     /// The special list and its proxies are views of this owner. A copied
     /// filters list, including one held by an appearance, is independent.
-    pub(super) fn forget_owned_filters(&self, owner: u32) {
+    pub(crate) fn forget_owned_filters(&self, owner: u32) {
         if self.world.filters.filter_lists.borrow().is_empty() { return; }
         let field = self.special_list_ids()[3];
         let Some(list) = self.heap().own(owner, field).filter(|v| v.tag == 0x28) else { return };
@@ -1161,6 +1161,71 @@ impl Vm<'_> {
             .and_then(|items| items.iter().position(|item| *item == v))
             .map_or(0, |i| i + 1);
         format!("{name}.filters[{index}]")
+    }
+
+    pub(crate) fn ensure_filter_ids(&self) {
+        if self.world.filters.ids.get().is_some() && self.world.filters.filter_class.get().is_some() {
+            return;
+        }
+        let mut empty = Vec::new();
+        let class_id = self.builtin_class(FILTER_PATH, &mut empty);
+        self.world.filters.filter_class.set(Some(class_id));
+        let tag_id = self.alloc_string(TAG_FIELD.to_owned());
+        self.world.filters.ids.set(Some(FilterIds {
+            alpha: self.alloc_name("alpha"),
+            threshold: self.alloc_name("threshold"),
+            tag: tag_id,
+            type_id: self.type_field,
+            name: self.alloc_name("name"),
+            filters: self.alloc_name("filters"),
+            vars: self.alloc_name("vars"),
+            ref_name: self.alloc_string(REF_NAME_FIELD.to_owned()),
+            inline_ref: self.alloc_string(INLINE_REF_FIELD.to_owned()),
+        }));
+    }
+
+    /// Restore a filter object during hand-over without re-running `make_filter`
+    /// parameter coercions (which reject already-expanded color matrices or hidden fields).
+    pub(crate) fn restore_filter_object(&self, f: &Frame, params: Vec<(u32, Val)>, detached: bool) -> Val {
+        self.ensure_filter_ids();
+        let v = self.filter_object(f, params);
+        if detached {
+            self.world.filters.detached.borrow_mut().insert(v.data);
+        }
+        v
+    }
+
+    /// Attach a restored filter object's owner link (for proxies held in vars).
+    pub(crate) fn attach_filter_owner(&self, filter_id: u32, owner: u32) {
+        self.ensure_filter_ids();
+        self.world.filters.owners.borrow_mut().insert(filter_id, owner);
+        self.world.filters.detached.borrow_mut().remove(&filter_id);
+    }
+
+    /// Attach a restored `filters` list directly to `owner`, preserving filter object identity
+    /// with any vars referencing `owner.filters[i]` while wiring owner tracking and name lookup.
+    pub(crate) fn attach_restored_filter_list(&self, f: &Frame, owner: u32, list: Val) {
+        self.ensure_filter_ids();
+        let filters_id = self.filters_id();
+        if let Some(old) = f.heap().own(owner, filters_id).filter(|v| v.tag == 0x28 && v.data != list.data) {
+            self.world.filters.detach(&f.list_items(old.data));
+        }
+        f.heap().set(owner, filters_id, list);
+        if list.tag == 0x28 {
+            self.note_filter_list(list, owner);
+            let mut owners = self.world.filters.owners.borrow_mut();
+            let mut detached = self.world.filters.detached.borrow_mut();
+            for item in f.list_items(list.data) {
+                if self.is_filter(item) {
+                    owners.insert(item.data, owner);
+                    detached.remove(&item.data);
+                }
+            }
+            drop(detached);
+            drop(owners);
+            self.rebuild_filter_names(f, list);
+        }
+        note_filters_changed(f, owner);
     }
 }
 
