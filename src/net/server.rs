@@ -911,6 +911,14 @@ struct MapLink {
     /// The view the server last serialized to this connection, so a desired
     /// view that has not actually been sent is still delivered.
     view_sent: Option<ClientView>,
+    /// The view words of the last `0x003e` queued on this link: its body after the world's
+    /// width and height (window or cache, view, inner view, margins). `send` records it, so
+    /// every sender is covered, and nothing clears it: a mob bind, a self reference change, a
+    /// replacement snapshot and a world resize forget `view_sent` to force a refresh, but the
+    /// client still has the bounds it was last told. A view sync announces a view size
+    /// exactly when it differs from this. Only the real link holds it; a map tick's
+    /// projection never decides on bounds.
+    bounds_sent: Option<[u8; 20]>,
     view: Option<ClientView>,
     /// Map records this connection holds, by table and ref, with what it was
     /// last told about each. Deltas compare against this; it is also the set of
@@ -1041,6 +1049,12 @@ impl Held {
             appid: o.appid, pixel: o.pixel,
         }
     }
+}
+
+/// What a `0x003e` body tells the client about its view: everything after the world's
+/// width and height.
+fn bounds_view_words(body: &[u8]) -> Option<[u8; 20]> {
+    body.get(4..24)?.try_into().ok()
 }
 
 /// Frames that address named skin controls. Before 0x00af the client has no
@@ -1191,6 +1205,7 @@ impl MapLink {
             player_z: 0,
             player_dir: world::DIR_SOUTH,
             view_sent: None,
+            bounds_sent: None,
             view: None,
             held: Default::default(),
             held_by_object: Default::default(),
@@ -1403,6 +1418,9 @@ impl MapLink {
                 self.queue_frame(&frame);
                 if typ == S2C_WORLDSTATE {
                     self.needs_empty_worldstate = false;
+                }
+                if typ == S2C_BOUNDS && !self.out_overflow {
+                    self.bounds_sent = bounds_view_words(plain);
                 }
                 if !self.out_overflow && let Some(trace) = &mut self.trace {
                     trace.frame(typ, plain, resource_size, Some(self.out.written + self.out.len() as u64));
@@ -1721,6 +1739,13 @@ impl MapLink {
         if crate::net::trace("map") {
             self.log(format!("cache follows eye to ({x},{y},{z}): {} new cells", cells.len()));
         }
+    }
+
+    /// For a test link marked refreshed without a world burst: record the bounds that
+    /// burst would have announced, as every real refreshed link has.
+    #[cfg(test)]
+    fn assume_bounds(&mut self, world: &WireWorld, viewport: Viewport) {
+        self.bounds_sent = bounds_view_words(&world.bounds_body_with(true, viewport));
     }
 
     fn viewport_in(&self, world: &WireWorld) -> Viewport {
@@ -3867,6 +3892,7 @@ impl Server {
                 // different visuals, so the "already published" set must reset
                 // as well; otherwise the client keeps a stale body for an id
                 // the new grids reference.
+                client.trace_note("snapshot_replaced", String::new);
                 client.view_sent = None;
                 client.sent_appids.clear();
                 client.reset_records();
@@ -5371,6 +5397,7 @@ impl Server {
             client.player_z = z;
             client.player_dir = dir;
             client.player_ready = true;
+            let refreshed = client.sent_refresh;
             let view = client.view.get_or_insert_with(|| {
                 ClientView::from_viewport(target.mob, x, y, z, dir, viewport)
             });
@@ -5382,10 +5409,18 @@ impl Server {
             }
             view.focus_turf(i32::from(x) + 1, i32::from(y) + 1, i32::from(z) + 1);
             view.dir = dir;
-            view.set_viewport(viewport);
+            // A link that already has the world keeps the viewport its last `0x003e`
+            // announced: a move or teleport before the next view sync builds its grids
+            // from this view. That sync installs the new size and announces it.
+            if !refreshed {
+                view.set_viewport(viewport);
+            }
             // Binding usually follows the lobby snapshot, which was sent for a
             // different position. Invalidate the "what the client received" record
             // so the next sync actually refreshes the map.
+            client.trace_note("mob_bind", || format!(
+                "mob={} view={}x{} refreshed={}", target.mob, viewport.view_w, viewport.view_h, u8::from(refreshed)
+            ));
             client.view_sent = None;
             if target.pos.is_none() {
                 client.log("bound mob is in nullspace; using the fallback view");
@@ -9561,6 +9596,7 @@ impl Server {
 mod tests {
     use super::*;
     mod map_fixture;
+    mod view_bounds;
     use super::super::cipher::decrypt_body;
     use super::super::frame::{encode_c2s, encode_frame, FrameReader};
     use super::super::view::ViewTarget;

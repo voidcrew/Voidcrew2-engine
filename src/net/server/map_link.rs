@@ -44,6 +44,9 @@ impl MapLink {
                 ));
             }
             self.send(S2C_SELFREF, &WireWorld::self_ref_body(me.reference));
+            self.trace_here("self_change", |link| format!(
+                "mob={mob} sent={}", link_trace::view_words(link.view_sent.as_ref())
+            ));
             self.view_sent = None;
         }
     }
@@ -210,13 +213,26 @@ impl MapLink {
         let prev_position = (self.player_x, self.player_y);
         self.set_desired_view(target, (x,y,z), viewport, eye);
         let view = self.view.as_ref().expect("resync installed the desired view");
-        // Compare against what was *sent*, not against an older desired state:
-        // binding a real mob over the lobby snapshot changes the target without
-        // the previous comparison noticing.
-        let bounds_changed = self
-            .view_sent
-            .as_ref()
-            .map_or(false, |sent| sent.viewport() != viewport);
+        // Compare against the bounds this link was last *told* (`bounds_sent`), not
+        // against `view_sent`: a mob bind, a self reference change, a replacement
+        // snapshot and a world resize forget the sent view to force a refresh, and a
+        // view size that changes in the same sync still has to be announced before
+        // the first grid built for it.
+        let bounds = world.bounds_body_with(true, viewport);
+        let bounds_changed = self.bounds_sent.as_ref().map(|told| &told[..]) != bounds.get(4..);
+        // Only a view sync that differs from what was sent; an idle link has one a tick.
+        if let Some(trace) = &mut self.trace
+            && (bounds_changed || self.view_sent.as_ref() != Some(view))
+        {
+            trace.line("resync", &format!(
+                "want={} sent={} told={} bounds_changed={} refreshed={}",
+                link_trace::view_words(Some(view)),
+                link_trace::view_words(self.view_sent.as_ref()),
+                link_trace::bounds_words(self.bounds_sent.as_ref()),
+                u8::from(bounds_changed),
+                u8::from(self.sent_refresh),
+            ));
+        }
         let only_bounds = bounds_changed
             && !self.self_bare_pending
             && self.view_sent.as_ref().is_some_and(|sent| {
@@ -237,10 +253,11 @@ impl MapLink {
         // A turn in place is not a viewport change. Matching DD, the new
         // facing goes out as a small `0x0007` self record; the map cache and
         // grids a real recentre needs would only add a visible refresh pause.
-        let dir_only = self
-            .view_sent
-            .as_ref()
-            .is_some_and(|sent| only_dir_changed(sent, view));
+        let dir_only = !bounds_changed
+            && self
+                .view_sent
+                .as_ref()
+                .is_some_and(|sent| only_dir_changed(sent, view));
         if dir_only {
             let eye = view.eye_state;
             let eye_mob = view.mob;
@@ -267,7 +284,7 @@ impl MapLink {
         }
         // DD diffs the vision fields every map tick: a change with the eye
         // still in place goes out alone, in a `0x0007` without an eye block.
-        let only_vision = self.view_sent.as_ref().is_some_and(|sent| {
+        let only_vision = !bounds_changed && self.view_sent.as_ref().is_some_and(|sent| {
             ClientView {
                 eye_state: view.eye_state,
                 ..sent.clone()
@@ -326,7 +343,7 @@ impl MapLink {
         // waiting for it to move again. A direction-only change still needs the
         // world state so the sprite turns.
         if bounds_changed {
-            self.send(0x003e, &world.bounds_body_with(true, viewport));
+            self.send(S2C_BOUNDS, &bounds);
         }
         self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
         let mut bound = std::mem::take(&mut self.areas_bound);
@@ -508,9 +525,11 @@ impl MapLink {
         );
         self.send(S2C_WORLDSTATE, &worldstate);
         self.note_view_origin(world, x, y, view);
-        if let Some(view) = self.view.clone() {
+        if self.cache.is_some() && let Some(view) = self.view.clone() {
             // The compact frames already moved the camera; do not let the
-            // generic view sync send a second full viewport refresh.
+            // generic view sync send a second full viewport refresh. Without a map
+            // cache there is no map behind them (a replacement snapshot or a removed
+            // level forgot it): the view stays unsent and that sync sends the map.
             self.view_sent = Some(view);
         }
         if crate::net::trace("map") {
@@ -629,7 +648,8 @@ impl MapLink {
         self.note_view_origin(snapshot, x, y, viewport);
         // The stat panel learns the new loc from the next stat cycle's frame
         // (section 8): DD sends `0x006a` only at the end of a cycle.
-        if let Some(view) = self.view.clone() {
+        // As in `teleport`: a link whose map cache was forgotten still needs its map.
+        if self.cache.is_some() && let Some(view) = self.view.clone() {
             self.view_sent = Some(view);
         }
         if wire_log_enabled() {

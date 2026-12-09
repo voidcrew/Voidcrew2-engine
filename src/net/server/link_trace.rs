@@ -130,6 +130,13 @@ impl LinkTrace {
                 let event = if typ == S2C_MAPGRID { "turf_grid" } else { "turf_delta" };
                 format!("{event} origin={},{},{} bytes={bytes}", r.u16le()?, r.u16le()?, r.u16le()?)
             }
+            // Map bounds and view: world, window (or cache), view, inner view, margins.
+            0x003e => {
+                let mut w = [0u16; 12];
+                for word in &mut w { *word = r.u16le()?; }
+                format!("bounds world={}x{} window={}x{} view={}x{} inner={}x{} margin={},{},{},{}",
+                    w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11])
+            }
             S2C_TURFGRID => format!("area_grid bytes={bytes}"),
             S2C_CELL_REFRESH => format!("cell_refresh bytes={bytes}"),
             S2C_INVIEW => format!("inview bytes={bytes}"),
@@ -200,12 +207,64 @@ impl LinkTrace {
     }
 }
 
+/// A view as the trace prints it: size, margins, centre, mob and eye ids. Numbers only.
+pub(super) fn view_words(view: Option<&ClientView>) -> String {
+    view.map_or_else(|| "none".to_owned(), |v| format!(
+        "{}x{}+{},{},{},{}@{},{},{}/mob{}/eye{}",
+        v.view_w, v.view_h, v.margin[0], v.margin[1], v.margin[2], v.margin[3], v.x, v.y, v.z, v.mob, v.eye
+    ))
+}
+
+/// The view words of a link's last `0x003e` (`MapLink::bounds_sent`) in the same form:
+/// view size (inner view plus two) and margins.
+pub(super) fn bounds_words(told: Option<&[u8; 20]>) -> String {
+    told.map_or_else(|| "none".to_owned(), |b| {
+        let w = |i: usize| u16::from_le_bytes([b[i * 2], b[i * 2 + 1]]);
+        format!("{}x{}+{},{},{},{}", w(4).saturating_add(2), w(5).saturating_add(2), w(6), w(7), w(8), w(9))
+    })
+}
+
 impl MapLink {
     pub(super) fn trace_world(&mut self, stage: &'static str) {
-        if self.trace.is_some() || self.plan.as_ref().is_some_and(|p| p.original.trace.is_some()) {
+        self.trace_note(stage, String::new);
+    }
+
+    /// Whether this link (or the link its tick projection stands for) is traced.
+    pub(super) fn traced(&self) -> bool {
+        self.trace.is_some() || self.plan.as_ref().is_some_and(|p| p.original.trace.is_some())
+    }
+
+    /// A line at its place among the frames, from the preparing thread: during a map tick it
+    /// is published like a frame, so it lands where the worker reaches it.
+    pub(super) fn trace_note(&mut self, stage: &'static str, detail: impl FnOnce() -> String) {
+        if self.traced() {
+            let detail = detail();
             self.publish(move |link| {
-                if let Some(trace) = &mut link.trace { trace.line(stage, ""); }
+                if let Some(trace) = &mut link.trace { trace.line(stage, &detail); }
             });
+        }
+    }
+
+    /// A line written where it is called, for code that already runs on the real link
+    /// (inside a published action or outside a map tick). It may read the link's own state.
+    pub(super) fn trace_here(&mut self, stage: &'static str, detail: impl FnOnce(&Self) -> String) {
+        if self.trace.is_some() {
+            let detail = detail(self);
+            if let Some(trace) = &mut self.trace { trace.line(stage, &detail); }
+        }
+    }
+}
+
+impl Server {
+    /// Mark a sync point on every traced link: the tick and whether a map tick is open.
+    pub(crate) fn trace_sync(&mut self, stage: &'static str, vm: &Vm<'_>) {
+        if self.link_trace_dir.is_none() {
+            return;
+        }
+        let (tick, time) = (vm.now.get(), vm.world.time.get());
+        for c in &mut self.clients {
+            let planned = c.plan.is_some();
+            c.trace_note(stage, || format!("tick={tick} time={time} map_tick={}", u8::from(planned)));
         }
     }
 }
