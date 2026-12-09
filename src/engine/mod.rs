@@ -6,6 +6,7 @@ mod census;
 mod hull;
 mod hull_lighting;
 mod aerial;
+pub(crate) mod grid;
 pub(crate) mod jobs;
 pub(crate) mod lighting;
 pub(crate) mod liquids;
@@ -111,6 +112,10 @@ const SYSTEMS: &[System] = &[System {
     name: "ruin",
     version: 1,
     entries: template::spawn::entries,
+}, System {
+    name: "grid",
+    version: 1,
+    entries: grid::bridge_entries,
 }, System {
     name: "lighting",
     version: 2,
