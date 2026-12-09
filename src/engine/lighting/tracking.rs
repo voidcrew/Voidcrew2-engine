@@ -79,14 +79,31 @@ impl Lighting {
         self.invalidate_all();
     }
 
-    fn replace_region(&mut self, r: Rect, retiring: bool) {
+    fn replace_region(&mut self, r: Rect, retiring: bool, releasing: Option<Rect>) {
         self.holders.release(r);
         let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
         let (x1, y1) = (x0 + i32::from(r.w), y0 + i32::from(r.h));
         let inside = |(x, y, cz): Coords| cz == z && (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        let in_releasing_point = |p: Coords| {
+            releasing.is_some_and(|outer| {
+                p.2 == i32::from(outer.z)
+                    && (i32::from(outer.x)..i32::from(outer.x + outer.w)).contains(&p.0)
+                    && (i32::from(outer.y)..i32::from(outer.y + outer.h)).contains(&p.1)
+            })
+        };
         for px in x0 / SIDE..=(x1 - 1) / SIDE {
             for py in y0 / SIDE..=(y1 - 1) / SIDE {
-                self.invalidate((px, py, z));
+                if let Some(outer) = releasing {
+                    if let Some(ids) = self.watchers.remove(&(px, py, z)) {
+                        for id in ids {
+                            if !outer.contains(id) {
+                                self.pending.insert(id);
+                            }
+                        }
+                    }
+                } else {
+                    self.invalidate((px, py, z));
+                }
             }
         }
         let mut affected = BTreeSet::new();
@@ -129,7 +146,15 @@ impl Lighting {
         for key in affected {
             let page = &self.pages[&key];
             if !page.sources.is_empty() {
-                self.pending.extend(&page.sources);
+                if let Some(outer) = releasing {
+                    for &src_id in &page.sources {
+                        if !outer.contains(src_id) {
+                            self.pending.insert(src_id);
+                        }
+                    }
+                } else {
+                    self.pending.extend(&page.sources);
+                }
                 continue;
             }
             // Last contributor left. Neighbours sharing these corners can
@@ -141,7 +166,47 @@ impl Lighting {
                 }
                 let (x, y, z) = position(key, i);
                 for p in [(x, y, z), (x + 1, y, z), (x, y + 1, z), (x + 1, y + 1, z)] {
-                    if self.receivers.has(p) {
+                    if self.receivers.has(p) && !in_releasing_point(p) {
+                        self.dirty.set(p, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn suppress_region(&mut self, r: Rect) {
+        let mut to_remove = Vec::new();
+        for y in r.y..r.y + r.h {
+            let first = crate::engine::tiles::tile_id(r.x, y, r.z);
+            let last = first + u32::from(r.w - 1);
+            to_remove.extend(self.pending.range(first..=last).copied());
+        }
+        for id in to_remove {
+            self.pending.remove(&id);
+        }
+        let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
+        let (x1, y1) = (x0 + i32::from(r.w) - 1, y0 + i32::from(r.h) - 1);
+        self.dirty
+            .rectangle((x0, y0, z), x1, y1, false, |_, _| {});
+    }
+
+    fn requeue_region(&mut self, r: Rect) {
+        for y in r.y..r.y + r.h {
+            let first = crate::engine::tiles::tile_id(r.x, y, r.z);
+            let last = first + u32::from(r.w - 1);
+            for (&id, _) in self.sources.range(first..=last) {
+                self.pending.insert(id);
+            }
+        }
+        let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
+        let (x1, y1) = (x0 + i32::from(r.w) - 1, y0 + i32::from(r.h) - 1);
+        for py in y0 / SIDE..=y1 / SIDE {
+            for px in x0 / SIDE..=x1 / SIDE {
+                let key = (px, py, z);
+                let Some(&mask) = self.receivers.0.get(&key) else { continue };
+                for i in mask.indices() {
+                    let p = position(key, i);
+                    if (x0..=x1).contains(&p.0) && (y0..=y1).contains(&p.1) {
                         self.dirty.set(p, true);
                     }
                 }
@@ -249,12 +314,22 @@ impl WorldState {
             }
         }
     }
-    pub(crate) fn light_replace_region(&self, r: Rect, retiring: bool) {
+    pub(crate) fn light_replace_region(&self, r: Rect, retiring: bool, releasing: Option<Rect>) {
         if let Some(reg) = self.lighting.get() {
-            reg.borrow_mut().replace_region(r, retiring);
+            reg.borrow_mut().replace_region(r, retiring, releasing);
         }
         if retiring {
             self.light_release_plane(r);
+        }
+    }
+    pub(crate) fn light_suppress_region(&self, r: Rect) {
+        if let Some(reg) = self.lighting.get() {
+            reg.borrow_mut().suppress_region(r);
+        }
+    }
+    pub(crate) fn light_requeue_region(&self, r: Rect) {
+        if let Some(reg) = self.lighting.get() {
+            reg.borrow_mut().requeue_region(r);
         }
     }
     pub(crate) fn light_release_plane(&self, r: Rect) {
@@ -454,7 +529,7 @@ mod tests {
             test_light_call(vm, "rd_light_links",
                 &[turf(below), Val::num(1.), Val::null(), turf(above)]).unwrap();
 
-            vm.world.light_replace_region(plane, false);
+            vm.world.light_replace_region(plane, false, None);
             let registry = vm.world.lighting.get().unwrap();
             {
                 let lights = registry.borrow();
@@ -463,11 +538,32 @@ mod tests {
                 assert_eq!(lights.topology.incoming.get(&below), Some(&1));
                 assert!(!lights.topology.tiles.contains_key(&below));
             }
-            vm.world.light_replace_region(plane, true);
+            vm.world.light_replace_region(plane, true, None);
             let lights = registry.borrow();
             assert_eq!(lights.topology.levels.get(&2), Some(&(true, 0, 0)));
             assert_eq!(lights.topology.tiles[&above].below, None);
             assert!(lights.topology.incoming.is_empty());
+            drop(lights);
+
+            // Releasing a strip inside `outer` must not re-queue emitters or dirty
+            // receivers inside `outer`, while suppress_region clears pre-existing
+            // pending/dirty entries and requeue_region restores them on cancel.
+            let sub = Rect { z: 1, x: 1, y: 1, w: w as u16, h: 2 };
+            let live_turf = vm.turf_at(3, 4, 1).unwrap();
+            let sub_turf = vm.turf_at(3, 2, 1).unwrap();
+            test_light_call(vm, "rd_light_region", &[1., 1., 1., w as f32, h as f32, 1.].map(Val::num)).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(sub_turf), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(live_turf), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            assert!(registry.borrow().pending.is_empty());
+            vm.world.light_replace_region(sub, true, Some(plane));
+            assert!(!registry.borrow().pending.contains(&live_turf));
+            vm.world.light_requeue_region(plane);
+            assert!(registry.borrow().pending.contains(&live_turf));
+            vm.world.light_suppress_region(plane);
+            assert!(!registry.borrow().pending.contains(&live_turf));
+            vm.world.light_requeue_region(plane);
+            assert!(registry.borrow().pending.contains(&live_turf));
         });
     }
 }

@@ -238,9 +238,9 @@ impl Rect {
             false
         });
     }
-    fn scrub(self, vm: &Vm, tiles: &TileMap, retiring: bool) {
+    fn scrub(self, vm: &Vm, tiles: &TileMap, retiring: bool, releasing: Option<Rect>) {
         vm.heap().remove_rect_tags(self);
-        vm.world.light_replace_region(self, retiring);
+        vm.world.light_replace_region(self, retiring, releasing);
         self.unlink_boundary_air(vm, tiles);
         vm.forget_tile_rect(self);
     }
