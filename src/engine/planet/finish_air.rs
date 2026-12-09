@@ -16,6 +16,8 @@ fn simple_open(path: &str) -> bool {
                 | "/turf/open/lava/smooth/lava_land_surface/planetary"
                 | "/turf/open/lava/plasma/planetary"
                 | "/turf/open/misc/ice"
+                | "/turf/open/water/beach/planet"
+                | "/turf/open/water/beach/deep/planet"
         )
 }
 
@@ -365,6 +367,14 @@ mod tests {
             vertical_edge("/turf/open/misc/ice", gas, Some(gas)),
             Some(false)
         );
+    }
+
+    #[test]
+    fn planet_sea_water_is_simple_open_but_shared_beach_water_is_not() {
+        assert!(simple_open("/turf/open/water/beach/planet"));
+        assert!(simple_open("/turf/open/water/beach/deep/planet"));
+        assert!(!simple_open("/turf/open/water/beach"));
+        assert!(!simple_open("/turf/open/water/beach/deep"));
     }
 }
 
