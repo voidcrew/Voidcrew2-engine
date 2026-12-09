@@ -107,7 +107,7 @@ pub(crate) fn area_of(cx: &BridgeCx, spec: Val) -> Result<(Area, Vec<(String, Va
     let fields = api::spec_fields(
         cx,
         spec,
-        &["rects", "out", "label", "no_follow", "detail", "file", "time", "time_fields", "anchors", "skip_fields"],
+        &["rects", "out", "label", "no_follow", "detail", "file", "time", "time_fields", "anchors", "skip_fields", "skip_holders"],
     )?;
     let (w, h, d) = cx.frame.world.grid.borrow().dimensions;
     let rects = fields.iter().find(|(k, _)| k == "rects").ok_or("spec needs rects")?.1;
