@@ -1953,6 +1953,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let pre_turfs = cx.vm.engine.handover.pre_turf_state.borrow();
         let overlays_id = cx.vm.special_list_ids()[0];
         let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+        let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
         let mut noop_new_listeners: HashSet<(u32, u32)> = HashSet::new();
         let mut sorted_noops: Vec<u32> = noop_turfs.iter().copied().collect();
         sorted_noops.sort_unstable();
@@ -1960,6 +1961,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let pre = pre_turfs.get(&tid);
             let pre_ov_len = pre.map_or(0, |p| p.overlays_len);
             let pre_managed = pre.map_or_else(Val::null, |p| p.managed_overlays);
+            let pre_baseturfs = pre.map_or_else(Val::null, |p| p.baseturfs);
             // Outside listeners attached to this noop turf since mark (e.g. /datum/element/decal).
             for &fid in &listen_ids {
                 if let Some(v) = heap.own(tid, fid)
@@ -2008,14 +2010,38 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 .collect();
             let cur_managed = managed_id.and_then(|fid| heap.own(tid, fid)).unwrap_or_else(Val::null);
             let new_managed = if cur_managed != pre_managed && cur_managed.tag != 0 {
-                cap.value(cur_managed)
+                if cur_managed.tag == LIST && cur_managed.data != NONE && lists.is_live(cur_managed.data) {
+                    let items: Vec<Value> = lists
+                        .with_positions(cur_managed.data, <[Val]>::to_vec)
+                        .into_iter()
+                        .map(|v| cap.value(v))
+                        .collect();
+                    json!(["OVL", items])
+                } else {
+                    cap.value(cur_managed)
+                }
             } else {
                 Value::Null
             };
-            if (!new_ov.is_empty() || !new_managed.is_null())
+            let cur_baseturfs = baseturfs_id.and_then(|fid| heap.own(tid, fid)).unwrap_or_else(Val::null);
+            let new_baseturfs = if cur_baseturfs != pre_baseturfs && cur_baseturfs.tag != 0 {
+                if cur_baseturfs.tag == LIST && cur_baseturfs.data != NONE && lists.is_live(cur_baseturfs.data) {
+                    let mut budget = 64;
+                    encode_pure_list(&mut cap, cur_baseturfs.data, 3, &mut budget)
+                        .map(|pl| json!(["PL", pl]))
+                        .unwrap_or(Value::Null)
+                } else if cur_baseturfs.tag != OBJ {
+                    cap.value(cur_baseturfs)
+                } else {
+                    Value::Null
+                }
+            } else {
+                Value::Null
+            };
+            if (!new_ov.is_empty() || !new_managed.is_null() || !new_baseturfs.is_null())
                 && let Some((plane, dx, dy)) = area.relative(tid)
             {
-                noop_deltas.push(json!([plane, dx, dy, new_ov, new_managed]));
+                noop_deltas.push(json!([plane, dx, dy, new_ov, new_managed, new_baseturfs]));
             }
         }
         // Emit `_signal_procs` for outside listeners attached to noop turfs since mark.
@@ -3595,30 +3621,58 @@ fn materialize_auto_coa(
     }
 
     // Pass 2: cache_list entries (SSspatial_grid.spatial_grid_categories + interned pure-value global caches).
-    for (i, row) in ext_rows.iter().enumerate() {
-        if inst.exts[i].tag != 0 {
-            continue;
-        }
-        let Some(coa) = row.get("coa") else { continue };
-        if coa["kind"].as_str() == Some("cache_list")
-            && let Some(steps) = row["p"].as_array()
-            && steps.len() >= 2
-        {
-            let parent = inst.resolve_steps(&steps[..steps.len() - 1], anchors, globals);
-            if parent.tag == LIST && inst.key_deps_ready(&coa["key"]) {
-                let k = inst.val(&coa["key"]);
-                let existing = lists.get(parent.data, k).filter(|v| v.tag == LIST);
-                let v = existing.unwrap_or_else(|| {
-                    let lv = if let Some(val_spec) = coa.get("val") {
-                        inst.decode_pure_list(val_spec)
-                    } else {
-                        Val { tag: LIST, data: lists.create(Vec::new(), false) }
-                    };
-                    lists.set(parent.data, k, lv);
-                    lv
-                });
-                inst.exts[i] = v;
+    // Process shorter paths first and auto-create intermediate nested containers (e.g. GLOB.typelists[type]).
+    let mut cache_indices: Vec<(usize, usize)> = ext_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(i, row)| {
+            if inst.exts[i].tag == 0
+                && row.get("coa").and_then(|c| c["kind"].as_str()) == Some("cache_list")
+                && let Some(steps) = row["p"].as_array()
+                && steps.len() >= 2
+            {
+                Some((steps.len(), i))
+            } else {
+                None
             }
+        })
+        .collect();
+    cache_indices.sort_unstable();
+    for (_, i) in cache_indices {
+        let row = &ext_rows[i];
+        let Some(coa) = row.get("coa") else { continue };
+        let Some(steps) = row["p"].as_array() else { continue };
+        let mut parent = inst.resolve_steps(&steps[..steps.len() - 1], anchors, globals);
+        if parent.tag != LIST
+            && steps.len() == 3
+            && steps[1].as_array().and_then(|a| a.first()).and_then(Value::as_str) == Some("k")
+        {
+            let gp = inst.resolve_steps(&steps[..1], anchors, globals);
+            if gp.tag == LIST
+                && let Some(mid_k) = steps[1].as_array().and_then(|a| a.get(1))
+                && inst.key_deps_ready(mid_k)
+            {
+                let mk = inst.val(mid_k);
+                parent = lists.get(gp.data, mk).filter(|v| v.tag == LIST).unwrap_or_else(|| {
+                    let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                    lists.set(gp.data, mk, fresh);
+                    fresh
+                });
+            }
+        }
+        if parent.tag == LIST && inst.key_deps_ready(&coa["key"]) {
+            let k = inst.val(&coa["key"]);
+            let existing = lists.get(parent.data, k).filter(|v| v.tag == LIST);
+            let v = existing.unwrap_or_else(|| {
+                let lv = if let Some(val_spec) = coa.get("val") {
+                    inst.decode_pure_list(val_spec)
+                } else {
+                    Val { tag: LIST, data: lists.create(Vec::new(), false) }
+                };
+                lists.set(parent.data, k, lv);
+                lv
+            });
+            inst.exts[i] = v;
         }
     }
 }
@@ -3967,10 +4021,11 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
     }
 
-    // Apply overlay & managed_overlays deltas added to /turf/template_noop tiles during build.
+    // Apply overlay, managed_overlays, and baseturfs deltas added to /turf/template_noop tiles during build.
     if !rows("noop_deltas").is_empty() {
         let overlays_id = cx.vm.special_list_ids()[0];
         let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+        let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
         for row in rows("noop_deltas") {
             let plane = row[0].as_u64().unwrap_or(0) as usize;
             let dx = row[1].as_i64().unwrap_or(0) as i32;
@@ -3997,7 +4052,18 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             if !row[4].is_null()
                 && let Some(mid) = managed_id
             {
-                let nm = inst.val(&row[4]);
+                let nm = if let Some(a) = row[4].as_array()
+                    && a.first().and_then(Value::as_str) == Some("OVL")
+                {
+                    let items: Vec<Val> = a
+                        .get(1)
+                        .and_then(Value::as_array)
+                        .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
+                        .unwrap_or_default();
+                    Val { tag: LIST, data: lists.create(items, false) }
+                } else {
+                    inst.val(&row[4])
+                };
                 if nm.tag != 0 {
                     match heap.own(tid, mid) {
                         Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
@@ -4022,6 +4088,15 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             heap.set(tid, mid, nm);
                         }
                     }
+                }
+            }
+            if let Some(bt_val) = row.get(5)
+                && !bt_val.is_null()
+                && let Some(btid) = baseturfs_id
+            {
+                let nb = inst.decode_coa_val(bt_val);
+                if nb.tag != 0 {
+                    heap.set(tid, btid, nb);
                 }
             }
         }
@@ -4507,6 +4582,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut areas = Vec::new();
         let mut bespoke_materials = Vec::new();
         let mut material_containers = Vec::new();
+        let mut air_sensors = Vec::new();
         let mut shared_particle_counts: HashMap<String, u64> = HashMap::new();
 
         for &id in &inst.objs {
@@ -4529,6 +4605,8 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 bespoke_materials.push(Val::object(id));
             } else if super::rules::class_matches(&cpath, "/datum/component/material_container") {
                 material_containers.push(Val::object(id));
+            } else if super::rules::class_matches(&cpath, "/obj/machinery/air_sensor") {
+                air_sensors.push(Val::object(id));
             }
             if !is_tile(id)
                 && matches!(heap.kind_of(id), 0x08 | 0x09)
@@ -4575,6 +4653,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             Val { tag: LIST, data: sp_list_id },
             bespoke_materials,
             material_containers,
+            air_sensors,
         ))
     } else {
         None
@@ -4633,7 +4712,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         },
     });
     let text_rep = serde_json::to_string(&report).map_err(|e| e.to_string())?;
-    if let Some((timers, ai_controllers, spatial_movables, cameras, telecomms, areas, area_ov_dm, replaced_dm, sp_uses, bespoke_materials, material_containers)) = semantic_refs {
+    if let Some((timers, ai_controllers, spatial_movables, cameras, telecomms, areas, area_ov_dm, replaced_dm, sp_uses, bespoke_materials, material_containers, air_sensors)) = semantic_refs {
         return Ok(BridgeOut::Value(api::make_assoc(
             cx,
             &[
@@ -4651,6 +4730,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ("shared_particle_uses", sp_uses),
                 ("bespoke_materials", api::make_list(cx, &bespoke_materials)),
                 ("material_containers", api::make_list(cx, &material_containers)),
+                ("air_sensors", api::make_list(cx, &air_sensors)),
             ],
         )));
     }

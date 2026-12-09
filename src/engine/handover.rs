@@ -40,6 +40,7 @@ pub(crate) struct Marks {
 pub(super) struct PreTurfState {
     pub(super) overlays_len: usize,
     pub(super) managed_overlays: Val,
+    pub(super) baseturfs: Val,
     pub(super) listen_pairs: HashSet<(String, u32)>,
 }
 
@@ -849,6 +850,7 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let lists = cx.frame.lists();
             let overlays_id = cx.vm.special_list_ids()[0];
             let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+            let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
             let listen_ids = cx.vm.string_ids("_listen_lookup");
             for rect in &area.0 {
                 for y in rect.y0..=rect.y1 {
@@ -861,6 +863,9 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
                             .map_or(0, |v| lists.len(v.data));
                         let managed_overlays = managed_id
+                            .and_then(|fid| heap.own(tid, fid))
+                            .unwrap_or_else(Val::null);
+                        let baseturfs = baseturfs_id
                             .and_then(|fid| heap.own(tid, fid))
                             .unwrap_or_else(Val::null);
                         let mut listen_pairs = HashSet::new();
@@ -892,6 +897,7 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             PreTurfState {
                                 overlays_len,
                                 managed_overlays,
+                                baseturfs,
                                 listen_pairs,
                             },
                         );
