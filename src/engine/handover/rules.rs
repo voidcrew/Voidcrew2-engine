@@ -30,6 +30,8 @@ pub(super) enum RuleAction {
     AppendUnique,
     /// Set field / assoc key / global only if currently null or equal (refuse on conflict).
     SetIfEmpty,
+    /// Idempotent pure cache write: insert if absent, keep existing silently if already present.
+    KeepIfPresent,
     /// Field write where both old and new may be lists: append into existing list, or set if null.
     SetOrMergeList,
     /// Assoc list entry where the value is itself a list: append into existing list if present.
@@ -50,6 +52,7 @@ impl RuleAction {
             "append" => Ok(Self::Append),
             "append_unique" => Ok(Self::AppendUnique),
             "set_if_empty" => Ok(Self::SetIfEmpty),
+            "keep_if_present" | "set_if_missing" => Ok(Self::KeepIfPresent),
             "set_or_merge_list" => Ok(Self::SetOrMergeList),
             "merge_assoc_list" => Ok(Self::MergeAssocList),
             "z_indexed_append" => Ok(Self::ZIndexedAppend { unique: false }),

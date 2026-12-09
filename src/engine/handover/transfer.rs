@@ -828,8 +828,18 @@ fn reach(
 ) -> HashMap<Node, (Option<Node>, Step)> {
     let heap = cx.frame.heap();
     let lists = cx.frame.lists();
+    let gc_destroyed_ids: HashSet<u32> = cx.vm.string_ids("gc_destroyed").into_iter().collect();
+    let is_qdeleted = |id: u32| -> bool {
+        gc_destroyed_ids
+            .iter()
+            .any(|&fid| heap.own(id, fid).is_some_and(|v| v.tag != 0))
+    };
     let node_of = |v: Val| match v.tag {
-        OBJ if !is_tile(v.data) && !owned.contains(&v.data) && heap.class_of(v.data).is_some() => {
+        OBJ if !is_tile(v.data)
+            && !owned.contains(&v.data)
+            && heap.class_of(v.data).is_some()
+            && !is_qdeleted(v.data) =>
+        {
             Some(Node::Obj(v.data))
         }
         LIST if v.data != NONE && !owned_lists.contains(&v.data) && lists.is_live(v.data) => {
@@ -852,12 +862,24 @@ fn reach(
     }
     {
         let globals = cx.frame.world.globals.borrow();
-        for &(name, slot, _) in &cx.frame.world.global_vars.entries {
-            if let Some(n) = globals.get(slot).copied().and_then(node_of)
-                && !from.contains_key(&n)
-            {
-                from.insert(n, (None, Step::Global(name, slot)));
-                sure.push_back(n);
+        // Seed SS* subsystems first (excluding SSgarbage) so canonical subsystem tables
+        // (e.g. SSeconomy.departmental_accounts) always win over arbitrary global lists.
+        for pass in 0..2 {
+            for &(name, slot, _) in &cx.frame.world.global_vars.entries {
+                let gstr = cx.vm.string_of(name);
+                if gstr == "SSgarbage" {
+                    continue;
+                }
+                let is_ss = gstr.starts_with("SS");
+                if (pass == 0) != is_ss {
+                    continue;
+                }
+                if let Some(n) = globals.get(slot).copied().and_then(node_of)
+                    && !from.contains_key(&n)
+                {
+                    from.insert(n, (None, Step::Global(name, slot)));
+                    sure.push_back(n);
+                }
             }
         }
     }
@@ -893,6 +915,7 @@ fn reach(
         .string_ids("_listen_lookup")
         .into_iter()
         .chain(cx.vm.string_ids("_signal_procs"))
+        .chain(cx.vm.string_ids("_datum_components"))
         .collect();
     let mut sig_q: VecDeque<(Node, u32, Node)> = VecDeque::new();
     let mut fields = Vec::new();
@@ -1281,7 +1304,7 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
         && step_tag(steps.len() - 1) == Some("k")
         && let Node::List(lid) = n
     {
-        let mut budget = 512;
+        let mut budget = 8192;
         if let Some(encoded) = encode_pure_list(cap, lid, 5, &mut budget) {
             return Some(json!({
                 "kind": "cache_list",
@@ -1686,8 +1709,28 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
     let mut list_rows = Vec::with_capacity(w.list_order.len());
     for &l in &w.list_order {
+        let raw_pairs = lists.values_of(l);
+        // Drop 0-amount entries keyed by builder-pre-mark bespoke /datum/material instances
+        // (e.g. autolathe material_container.materials initialized from station mobs' blood_meat).
+        // Live world's allowed_materials zero-entries are populated on install by DM.
+        let mut skip_zero_bespoke: HashSet<u32> = HashSet::new();
+        for &(k, v) in &raw_pairs {
+            if k.tag == OBJ
+                && !w.owned.contains(&k.data)
+                && !singleton_objs.contains(&k.data)
+                && (v.tag == 0 || (v.tag == NUM && v.as_f32() == 0.0))
+                && let Some(c) = heap.class_of(k.data)
+                && super::rules::class_matches(&class_name(cx, c), "/datum/material")
+            {
+                skip_zero_bespoke.insert(k.data);
+                *cap.stripped_out_by_class.entry(class_name(cx, c)).or_default() += 1;
+            }
+        }
         let mut items = Vec::new();
         for v in lists.with_positions(l, <[Val]>::to_vec) {
+            if v.tag == OBJ && skip_zero_bespoke.contains(&v.data) {
+                continue;
+            }
             if cap.is_stripped_out(v) {
                 if let Some(c) = heap.class_of(v.data) {
                     *cap.stripped_out_by_class.entry(class_name(cx, c)).or_default() += 1;
@@ -1697,7 +1740,10 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             items.push(cap.value(v));
         }
         let mut pairs = Vec::new();
-        for (k, v) in lists.values_of(l) {
+        for (k, v) in raw_pairs {
+            if k.tag == OBJ && skip_zero_bespoke.contains(&k.data) {
+                continue;
+            }
             if cap.is_stripped_out(k) || cap.is_stripped_out(v) {
                 let target = if cap.is_stripped_out(k) { k } else { v };
                 if let Some(c) = heap.class_of(target.data) {
@@ -3060,7 +3106,13 @@ fn validate_and_resolve(
         }
         for (idx, row) in in_lists.iter().enumerate() {
             let Some((action, _)) = list_actions[idx] else { continue };
-            if matches!(action, RuleAction::SkipSemantic | RuleAction::MergeAssocList | RuleAction::ZIndexedAppend { .. }) {
+            if matches!(
+                action,
+                RuleAction::SkipSemantic
+                    | RuleAction::MergeAssocList
+                    | RuleAction::KeepIfPresent
+                    | RuleAction::ZIndexedAppend { .. }
+            ) {
                 continue;
             }
             let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
@@ -3965,6 +4017,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             Some(RuleAction::AppendUnique | RuleAction::ZIndexedAppend { unique: true })
         );
         let merge_assoc = matches!(action, Some(RuleAction::MergeAssocList));
+        let keep_if_present = matches!(action, Some(RuleAction::KeepIfPresent));
         for entry in entries {
             if entry[0].as_str() == Some("i") {
                 let v = inst.val(&entry[1]);
@@ -3992,6 +4045,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         lists.append(cur.data, &items, &lists.values_of(v.data));
                         reg_done += 1;
                         tally[0] += 1;
+                    }
+                    Some(cur) if keep_if_present && cur.tag != 0 => {
+                        reg_same += 1;
+                        tally[1] += 1;
                     }
                     Some(cur) if cur.tag != 0 => {
                         reg_conflict += 1;
@@ -4104,6 +4161,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut telecomms = Vec::new();
         let mut areas = Vec::new();
         let mut bespoke_materials = Vec::new();
+        let mut material_containers = Vec::new();
         let mut shared_particle_counts: HashMap<String, u64> = HashMap::new();
 
         for &id in &inst.objs {
@@ -4124,6 +4182,8 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 areas.push(Val::object(id));
             } else if super::rules::class_matches(&cpath, "/datum/material") {
                 bespoke_materials.push(Val::object(id));
+            } else if super::rules::class_matches(&cpath, "/datum/component/material_container") {
+                material_containers.push(Val::object(id));
             }
             if !is_tile(id)
                 && matches!(heap.kind_of(id), 0x08 | 0x09)
@@ -4169,6 +4229,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             replaced_dm,
             Val { tag: LIST, data: sp_list_id },
             bespoke_materials,
+            material_containers,
         ))
     } else {
         None
@@ -4227,7 +4288,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         },
     });
     let text_rep = serde_json::to_string(&report).map_err(|e| e.to_string())?;
-    if let Some((timers, ai_controllers, spatial_movables, cameras, telecomms, areas, area_ov_dm, replaced_dm, sp_uses, bespoke_materials)) = semantic_refs {
+    if let Some((timers, ai_controllers, spatial_movables, cameras, telecomms, areas, area_ov_dm, replaced_dm, sp_uses, bespoke_materials, material_containers)) = semantic_refs {
         return Ok(BridgeOut::Value(api::make_assoc(
             cx,
             &[
@@ -4244,6 +4305,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ("replaced_turfs", api::make_list(cx, &replaced_dm)),
                 ("shared_particle_uses", sp_uses),
                 ("bespoke_materials", api::make_list(cx, &bespoke_materials)),
+                ("material_containers", api::make_list(cx, &material_containers)),
             ],
         )));
     }
