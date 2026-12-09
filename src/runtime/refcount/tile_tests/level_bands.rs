@@ -975,3 +975,51 @@ fn overlay_watchers_are_per_z_and_signal_scrub_updates_index_in_place() {
         assert!(vm.lists().items(field(vm, z2_after, "rows").data).is_empty());
     });
 }
+
+#[test]
+fn movable_probe_allows_obj_stop_processing_in_dtor_and_overlay_stats_in_ctor() {
+    use crate::engine::level::bridge::movable_unload::validate_probe_report;
+    with_tiles(|vm, _, _| {
+        let make_report = |entries: &[(&str, &str, &str, i32)]| {
+            let mut rows = Vec::with_capacity(entries.len());
+            for &(target, member, site, line) in entries {
+                let row = vm.lists().create(
+                    vec![
+                        Val { tag: 0x06, data: vm.alloc_name(target) },
+                        Val { tag: 0x06, data: vm.alloc_name(member) },
+                        Val { tag: 0x06, data: vm.alloc_name(site) },
+                        Val::num(line as f32),
+                    ],
+                    false,
+                );
+                rows.push(Val { tag: 0x28, data: row });
+            }
+            let other = vm.lists().create(rows, false);
+            let report = vm.lists().create(vec![], false);
+            vm.lists().set(
+                report,
+                Val { tag: 0x06, data: vm.alloc_name("other") },
+                Val { tag: 0x28, data: other },
+            );
+            Val { tag: 0x28, data: report }
+        };
+
+        let dtor_ok = make_report(&[
+            ("/datum/controller/subsystem/processing/obj", "processing", "/obj/Destroy", 69),
+            ("/datum/controller/subsystem/processing/obj", "currentrun", "/obj/Destroy", 69),
+            ("/list", "list", "/obj/Destroy", 69),
+            ("/list", "list", "/atom/Destroy", 172),
+        ]);
+        assert!(validate_probe_report(vm, dtor_ok, false).is_ok());
+        assert!(validate_probe_report(vm, dtor_ok, true).is_err());
+
+        let ctor_overlay = make_report(&[
+            ("/mutable_appearance", "<new>", "/proc/fast_emissive_blocker", 39),
+            ("/list", "list", "/atom/proc/add_overlay", 86),
+        ]);
+        assert!(validate_probe_report(vm, ctor_overlay, true).is_ok());
+
+        let dtor_bad = make_report(&[("/list", "list", "/datum/proc/UnregisterSignal", 42)]);
+        assert!(validate_probe_report(vm, dtor_bad, false).is_err());
+    });
+}

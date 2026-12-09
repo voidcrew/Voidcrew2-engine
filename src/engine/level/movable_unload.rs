@@ -565,7 +565,7 @@ fn lookup_key(vm: &Vm, list_id: u32, name: &str) -> Option<Val> {
     lists.get(list_id, Val { tag: 0x06, data: dyn_id })
 }
 
-fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), String> {
+pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), String> {
     let kind = if is_ctor { "ctor" } else { "dtor" };
     if report.tag != 0x28 || !vm.lists().is_live(report.data) {
         return Err(format!("missing {kind}_probe report"));
@@ -611,17 +611,37 @@ fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), Stri
                         | "/proc/string_list"
                         | "/proc/bitflag_list"
                         | "/proc/_bitflag_list"
+                        | "/atom/proc/add_overlay"
+                        | "/atom/proc/cut_overlay"
+                        | "/atom/proc/cut_overlays"
+                        | "/atom/proc/copy_overlays"
                 )
             {
                 continue;
             }
         }
-        if !is_ctor
-            && target == "/list"
-            && member == "list"
-            && site == "/atom/Destroy"
-        {
-            continue;
+        if !is_ctor {
+            if target == "/list"
+                && member == "list"
+                && matches!(
+                    site.as_str(),
+                    "/atom/Destroy" | "/obj/Destroy" | "/atom/movable/Destroy"
+                )
+            {
+                continue;
+            }
+            // /obj/Destroy unconditionally runs STOP_PROCESSING(SSobj, src)
+            // (SSobj.processing -= src; SSobj.currentrun -= src). Because the
+            // ctor probe forbids touching SSobj and instance_eligible requires
+            // counts.object(id) == 1 and (datum_flags & DF_ISPROCESSING) == 0,
+            // neither list can contain an eligible instance, so both removals
+            // are guaranteed no-ops.
+            if site == "/obj/Destroy"
+                && target == "/datum/controller/subsystem/processing/obj"
+                && matches!(member.as_str(), "processing" | "currentrun")
+            {
+                continue;
+            }
         }
         return Err(format!(
             "{kind} external write: {target}.{member} at {site}:{line}"
