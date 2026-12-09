@@ -88,7 +88,7 @@ pub(super) fn scrub_frame_matching(
             proc_ref.usr.set(Val::null());
         }
         if pred(proc_ref.src.get()) {
-            proc_ref.src.set(Val::null());
+            proc_ref.src.set(Val { tag: 0x22, data: 0 });
         }
     }
     for slot in stack.iter_mut() {
@@ -883,6 +883,7 @@ impl Vm<'_> {
             }
         }
         self.lifecycle.scrub_hook_results(dead);
+        self.scrub_proc_refs_matching(|v| dead.contains(&v));
         if let Ok(mut world_fields) = self.world.dynamic_fields.try_borrow_mut() {
             for val in world_fields.values_mut() {
                 if dead.contains(val) {
@@ -1066,6 +1067,7 @@ impl Vm<'_> {
             }
         }
         self.lifecycle.scrub_hook_results_matching(pred);
+        self.scrub_proc_refs_matching(pred);
         if let Ok(mut world_fields) = self.world.dynamic_fields.try_borrow_mut() {
             for val in world_fields.values_mut() {
                 if pred(*val) {
@@ -1110,6 +1112,21 @@ impl Vm<'_> {
         }
         if let Some(tiles) = self.world.tiles.as_deref() {
             tiles.scrub_image_rows_matching(pred);
+        }
+    }
+
+    fn scrub_proc_refs_matching(&self, pred: impl Fn(Val) -> bool) {
+        if let Ok(refs) = self.proc_refs.try_borrow() {
+            for weak in refs.iter() {
+                if let Some(proc_ref) = weak.upgrade() {
+                    if pred(proc_ref.usr.get()) {
+                        proc_ref.usr.set(Val::null());
+                    }
+                    if pred(proc_ref.src.get()) {
+                        proc_ref.src.set(Val { tag: 0x22, data: 0 });
+                    }
+                }
+            }
         }
     }
 
