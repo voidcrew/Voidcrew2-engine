@@ -3,6 +3,7 @@
 pub(crate) mod bridge;
 pub(crate) mod error_codes;
 mod census;
+pub(crate) mod handover;
 mod hull;
 mod hull_lighting;
 mod aerial;
@@ -35,6 +36,7 @@ pub(crate) struct Engine {
     pub(crate) recipes: std::cell::RefCell<recipe::Registry<recipe_bridge::Definition>>,
     pub(crate) templates: template::spawn::Registry,
     pub(crate) bridge: bridge::Bridge,
+    pub(crate) handover: handover::Handover,
     pub(crate) light_neighbors: std::cell::OnceCell<lighting::NeighborFields>,
     pub(crate) probe: probe::Probe,
     /// Native paths that declined or switched off, and why (`report`).
@@ -50,6 +52,7 @@ impl Engine {
             recipes: Default::default(),
             templates: Default::default(),
             bridge: bridge::Bridge::from_env(),
+            handover: Default::default(),
             light_neighbors: Default::default(),
             probe: probe::Probe::default(),
             report: Default::default(),
@@ -124,6 +127,10 @@ const SYSTEMS: &[System] = &[System {
     name: "liquids",
     version: 1,
     entries: liquids::bridge::entries,
+}, System {
+    name: "handover",
+    version: 3,
+    entries: handover::entries,
 }];
 
 pub(crate) fn system_versions() -> Vec<(&'static str, u32)> {

@@ -483,7 +483,7 @@ impl AppearanceStore {
         *self.snapshot_holds.entry(appearance).or_default() += 1;
     }
 
-    pub(super) fn forget_snapshot(&mut self, owner: u32) {
+    pub(crate) fn forget_snapshot(&mut self, owner: u32) {
         if let Some(id) = self.owner_snapshots.remove(&owner)
             && let std::collections::hash_map::Entry::Occupied(mut count) = self.snapshot_holds.entry(id)
         {
@@ -1051,6 +1051,16 @@ impl<'a> Vm<'a> {
         }
         store.index.insert(key, id);
         Val { tag: APPEARANCE, data: id }
+    }
+
+    /// An appearance rebuilt from parts read in another world (the WP-245 hand-over spike).
+    /// List vars arrive as lists of appearances, the transform as its six components.
+    pub(crate) fn intern_foreign_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, transform: Option<[f32; 6]>, bits: AppearanceBits) -> Val {
+        if let Some(m) = transform {
+            let frozen = self.appearances.borrow_mut().freeze_transform(m);
+            fields.push((self.transform_id, frozen));
+        }
+        self.intern_appearance(f, fields, bits)
     }
 
     /// `x.appearance` on an atom, image or mutable appearance: the interned appearance.
