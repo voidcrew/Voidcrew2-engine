@@ -1217,5 +1217,136 @@ fn sixty_clients_work_counting_off_sea_and_walking_on_sea() {
             "pure native see-through updates must not trigger DM vis view scans"
         );
         assert!(far_objs.iter().all(|&id| server.pending_objects.contains(id)));
+
+        // Phase 3: opaque-covered pending object inside the walking shore clients' cache_rect
+        // (chunk cx=0, cy=1 at (15, 25, z0=1), underneath opaque rock at (15, 25, z0=2)), plus
+        // an active DM movable vis_contents holder on z0=3 so `by_movable` is non-empty and
+        // `has_pending_vis_edge` is true — matching the 60-client tidal shore walk.
+        let opaque_under_shore = spawn_beacon_at(vm, fx.beacon_class, 15, 25, 1);
+        server.place_movable(vm, opaque_under_shore);
+        assert!(server.pending_objects.contains(opaque_under_shore));
+
+        let dm_holder = spawn_beacon_at(vm, fx.beacon_class, 10, 10, 3);
+        let dm_target = spawn_beacon_at(vm, fx.beacon_class, 118, 118, 0);
+        server.place_movable(vm, dm_holder);
+        server.place_movable(vm, dm_target);
+        assert!(server.pending_objects.contains(dm_target));
+        let vis_field = vm.special_list_ids()[4];
+        {
+            let frame = vm.standalone_frame(WORLD, 0);
+            frame.set_cache(Val::object(dm_holder));
+            let list_id = vm.lists().create(vec![Val::object(dm_target)], false);
+            vm.vis_assign(&frame, &Var::Field(vis_field), Val { tag: 0x28, data: list_id })
+                .unwrap();
+        }
+
+        // Warm the 4 shore pad positions once so dense_chunk_masks and resolved_views populate.
+        for step in 0..4u16 {
+            server.begin_map_tick(vm);
+            for (i, &(conn, mob, _)) in clients.iter().enumerate() {
+                let dx = step % 2;
+                let dy = (step / 2) % 2;
+                let pos = (24 + (i as u16 % 10) + dx, 24 + (i as u16 / 10) * 2 + dy, 2);
+                server.resync_view(
+                    vm,
+                    conn,
+                    ViewTarget {
+                        mob,
+                        eye: mob,
+                        mob_mapped: true,
+                        eye_perspective: false,
+                        dir: 2,
+                        pos: Some(pos),
+                        view: (15, 15),
+                    },
+                );
+            }
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+        }
+        assert!(
+            server.pending_objects.contains(opaque_under_shore),
+            "pending object under opaque sand inside shore cache_rect must stay deferred"
+        );
+        assert!(
+            server.pending_objects.contains(dm_target),
+            "unviewed DM movable holder on z0=3 must not materialize its target"
+        );
+
+        // Steady-state 60-client walk with opaque-covered pending chunks + active DM vis:
+        // zero tile scans and zero materializations across 6 ticks.
+        server.test_native_st_tile_scans = 0;
+        server.test_native_st_materialized = 0;
+        for step in 0..6u16 {
+            server.begin_map_tick(vm);
+            for (i, &(conn, mob, _)) in clients.iter().enumerate() {
+                let dx = step % 2;
+                let dy = (step / 2) % 2;
+                let pos = (24 + (i as u16 % 10) + dx, 24 + (i as u16 / 10) * 2 + dy, 2);
+                server.resync_view(
+                    vm,
+                    conn,
+                    ViewTarget {
+                        mob,
+                        eye: mob,
+                        mob_mapped: true,
+                        eye_perspective: false,
+                        dir: 2,
+                        pos: Some(pos),
+                        view: (15, 15),
+                    },
+                );
+            }
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+        }
+        assert_eq!(
+            server.test_native_st_tile_scans, 0,
+            "60 walking shore clients with opaque-covered pending chunks must do zero tile scans in steady state"
+        );
+        assert_eq!(
+            server.test_native_st_materialized, 0,
+            "60 walking shore clients must materialize zero objects in steady state"
+        );
+        assert!(server.pending_objects.contains(opaque_under_shore));
+
+        // Cache invalidation 1: newly deferred pending object under an already-resolved sea tile.
+        let fresh_under_sea = spawn_beacon_at(vm, fx.beacon_class, 30, 30, 1);
+        server.place_movable(vm, fresh_under_sea);
+        assert!(server.pending_objects.contains(fresh_under_sea));
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(
+            !server.pending_objects.contains(fresh_under_sea),
+            "newly deferred object under sea must invalidate resolved_views and materialize"
+        );
+
+        // Cache invalidation 2: flipping an opaque L1 tile to see-through materializes the
+        // opaque-covered L2 object beneath it on the next tick.
+        tiles.set_class(tile_id(16, 26, 3), fx.sea);
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(
+            !server.pending_objects.contains(opaque_under_shore),
+            "flipping opaque tile to see-through must invalidate chunk/view caches and materialize object below"
+        );
+
+        // Cache invalidation 3: moving the DM movable vis_contents holder onto z0=1 beneath sea
+        // must invalidate dm_vis_movable_epoch_by_z[1] and materialize its pending target.
+        set_loc(
+            &vm.standalone_frame(WORLD, 0),
+            dm_holder,
+            Val::object(tile_id(31, 31, 2)),
+        );
+        server.place_movable(vm, dm_holder);
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(
+            !server.pending_objects.contains(dm_target),
+            "moving DM vis_contents movable holder under sea must materialize its pending target"
+        );
     });
 }

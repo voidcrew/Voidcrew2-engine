@@ -861,8 +861,9 @@ impl TileMap {
     /// projected down by native see-through (either directly see-through or
     /// 8-adjacent to a see-through tile on `z0`, including a 1-tile ring outside
     /// `[ox, x_end) x [oy, y_end)` for border holders).
-    /// Uniform non-see-through 16x16 chunks and cached non-see-through dense chunks
-    /// are skipped without per-tile inspection. Returns `(projected_bounds, tiles_scanned)`.
+    /// Uniform 16x16 chunks are handled in O(1) and dense 16x16 chunks are
+    /// cached as 16-row `u16` bitmasks keyed on `(z0, cx, cy)` (invalidated by
+    /// `see_through.generation()`). Returns `(projected_bounds, tiles_scanned)`.
     pub(crate) fn see_through_projected_bounds(
         &self,
         z0: u16,
@@ -872,7 +873,7 @@ impl TileMap {
         y_end: u16,
         width: u16,
         height: u16,
-        non_st_dense_chunks: &mut std::collections::HashSet<(u16, u16, u16)>,
+        dense_chunk_masks: &mut std::collections::HashMap<(u16, u16, u16), Option<[u16; 16]>>,
     ) -> (Option<(u16, u16, u16, u16)>, usize) {
         if !self.see_through.active() || ox >= x_end || oy >= y_end || width == 0 || height == 0 {
             return (None, 0);
@@ -883,12 +884,6 @@ impl TileMap {
         };
         let st = self.see_through.classes_ref();
         let is_st_class = |c: u32| st.get(c as usize).copied().unwrap_or(false);
-        let any_st = level.classes.ids.iter().any(|&c| is_st_class(c))
-            || (!level.classes.overflow.is_empty()
-                && level.classes.overflow.values().any(|&c| is_st_class(c)));
-        if !any_st {
-            return (None, 0);
-        }
         let scan_x0 = ox.saturating_sub(1);
         let scan_y0 = oy.saturating_sub(1);
         let scan_x1 = x_end.saturating_add(1).min(width);
@@ -965,33 +960,48 @@ impl TileMap {
                         }
                     }
                     Some(Chunk::Dense(cells)) => {
-                        if non_st_dense_chunks.contains(&(z0, cx, cy)) {
-                            continue;
-                        }
-                        let mut found_in_chunk = false;
-                        for y in ry0..ry1 {
-                            let row_off = usize::from(y & 15) << 4;
-                            for x in rx0..rx1 {
-                                scanned += 1;
-                                let cls_idx = cells[row_off | usize::from(x & 15)].class;
-                                let c = if cls_idx == u16::MAX {
-                                    level.classes.decode(tile_id(x + 1, y + 1, z0 + 1), u16::MAX)
-                                } else {
-                                    level.classes.ids[usize::from(cls_idx)]
-                                };
-                                if is_st_class(c) {
-                                    found_in_chunk = true;
-                                    add_rect(x, y, x + 1, y + 1);
+                        let mask = if let Some(&cached) = dense_chunk_masks.get(&(z0, cx, cy)) {
+                            cached
+                        } else {
+                            let mut rows = [0u16; 16];
+                            let mut any = false;
+                            for y in chunk_y0..chunk_y1 {
+                                let ly = usize::from(y & 15);
+                                let row_off = ly << 4;
+                                let mut bits = 0u16;
+                                for x in chunk_x0..chunk_x1 {
+                                    scanned += 1;
+                                    let lx = usize::from(x & 15);
+                                    let cls_idx = cells[row_off | lx].class;
+                                    let c = if cls_idx == u16::MAX {
+                                        level.classes.decode(tile_id(x + 1, y + 1, z0 + 1), u16::MAX)
+                                    } else {
+                                        level.classes.ids[usize::from(cls_idx)]
+                                    };
+                                    if is_st_class(c) {
+                                        bits |= 1u16 << lx;
+                                    }
+                                }
+                                if bits != 0 {
+                                    rows[ly] = bits;
+                                    any = true;
                                 }
                             }
-                        }
-                        if !found_in_chunk
-                            && rx0 == chunk_x0
-                            && rx1 == chunk_x1
-                            && ry0 == chunk_y0
-                            && ry1 == chunk_y1
-                        {
-                            non_st_dense_chunks.insert((z0, cx, cy));
+                            let val = any.then_some(rows);
+                            dense_chunk_masks.insert((z0, cx, cy), val);
+                            val
+                        };
+                        if let Some(rows) = mask {
+                            let span = rx1 - rx0;
+                            let x_mask = (((1u32 << span) - 1) << (rx0 & 15)) as u16;
+                            for y in ry0..ry1 {
+                                let bits = rows[usize::from(y & 15)] & x_mask;
+                                if bits != 0 {
+                                    let lx0 = chunk_x0 + bits.trailing_zeros() as u16;
+                                    let lx1 = chunk_x0 + (16 - bits.leading_zeros() as u16);
+                                    add_rect(lx0, y, lx1, y + 1);
+                                }
+                            }
                         }
                     }
                 }
