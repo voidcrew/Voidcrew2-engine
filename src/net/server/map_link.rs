@@ -33,6 +33,7 @@ impl MapLink {
         let had_old = self.self_mob.is_some();
         self.self_mob = Some(mob);
         self.self_rec = me;
+        self.particles_records_dirty = true;
         self.anim_pending.push(mob);
         // The new self may have been held as another client's mob.
         self.unhold(mob);
@@ -552,8 +553,14 @@ impl MapLink {
         for body in WireWorld::cell_refresh_bodies(&cells, &areas) {
             self.send(S2C_CELL_REFRESH, &body);
         }
-        let old = std::mem::replace(&mut self.vis_required, required.movables);
-        self.vis_full |= old != self.vis_required;
+        let old = if self.vis_required.is_empty() && required.movables.is_empty() {
+            crate::net::snapshot::Shared::default()
+        } else {
+            let next = crate::net::snapshot::Shared::from(required.movables);
+            let old = std::mem::replace(&mut self.vis_required, next);
+            self.vis_full |= *old != *self.vis_required;
+            old
+        };
         let mut updates = Vec::new();
         let ordered: std::collections::BTreeSet<_> = self.vis_required.iter().copied().collect();
         for id in ordered {
@@ -980,11 +987,22 @@ impl MapLink {
     /// atom stops having one. A record the connection lost took its emitter
     /// with it on the client, so nothing is sent for it; when the record comes
     /// back (under any key) it gets the definition again.
+    #[cfg(test)]
     pub(super) fn publish_particles(&mut self, defs: &ParticleDefs) {
+        self.particles_records_dirty = true;
+        self.publish_particles_versioned(self.particles_version_seen, defs);
+    }
+
+    pub(super) fn publish_particles_versioned(&mut self, version: u64, defs: &ParticleDefs) {
         use crate::net::wire::particles::{frames, Record};
         if !self.sent_refresh {
             return;
         }
+        if self.particles_version_seen == version && !self.particles_records_dirty {
+            return;
+        }
+        self.particles_version_seen = version;
+        self.particles_records_dirty = false;
         let mut out: Vec<(Table, Record)> = Vec::new();
         let sent = std::mem::take(&mut self.particles_sent);
         for (object, (record, old)) in sent {

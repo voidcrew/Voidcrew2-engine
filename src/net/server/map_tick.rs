@@ -280,8 +280,10 @@ impl MapLink {
 
     /// Predict just the ownership predicates used by serial reachability.
     /// The full held map, generation keys and encoded deltas belong to the job.
-    pub(super) fn project_objects(&mut self, world: &WireWorld, only: Option<&[u32]>) {
-        if self.plan.is_none() { return; }
+    /// Returns true if any object was newly held or re-keyed on this projection.
+    pub(super) fn project_objects(&mut self, world: &WireWorld, only: Option<&[u32]>) -> bool {
+        if self.plan.is_none() { return false; }
+        let mut gained = false;
         let view = self.viewport_in(world);
         let (ox, oy, w, h) = world.cache_rect(self.player_x, self.player_y, view);
         let eye = self.draw_view(world, view);
@@ -317,7 +319,12 @@ impl MapLink {
                 if self.held_by_object.get(&id) != Some(&(table, o.reference))
                     || self.held.get(&(table, o.reference)) != Some(&Held::of(o))
                 {
+                    let prev_ref = self.held_by_object.get(&id).copied();
+                    let prev_key = prev_ref.and_then(|k| self.held.get(&k).map(|h| h.key));
                     self.hold(table, o);
+                    if prev_ref != Some((table, o.reference)) || prev_key != Some(o.key) {
+                        gained = true;
+                    }
                 }
                 if world.objects.has_draw_bounds(id) {
                     self.note_remote_anchor((o.x, o.y, o.z));
@@ -327,6 +334,7 @@ impl MapLink {
                 self.unhold(id);
             }
         }
+        gained
     }
 
     pub(super) fn project_follow(
