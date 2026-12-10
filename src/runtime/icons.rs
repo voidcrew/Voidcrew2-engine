@@ -1672,6 +1672,10 @@ impl Vm<'_> {
         }
     }
 
+    pub(crate) fn delete_icon(&self, id: u32) -> bool {
+        self.icon_store.icons.borrow_mut().delete(id)
+    }
+
     pub(crate) fn icon_blend(
         &self,
         base: Val,

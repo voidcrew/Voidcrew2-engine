@@ -407,7 +407,7 @@ impl<'a> Vm<'a> {
         self.exec.suspended.set(suspended);
     }
 
-    pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction) {
+    pub(crate) fn suspend_frame(&self, words: &[u32], pc: usize, stack: &[Val], f: &Frame, action: ResumeAction, del_epoch: u64) {
         let mut cont = Cont {
             code: CodeRef::capture(self, f.proc_index, words),
             pc,
@@ -418,9 +418,12 @@ impl<'a> Vm<'a> {
             hook: None,
             stat_cycle: None,
         };
-        if self.exec.hard_delete_epoch.get() != self.exec.hard_delete_base.get() {
-            let recent = self.exec.recent_hard_deletes.borrow();
-            super::spatial::scrub_cont(&mut cont, &recent);
+        if self.exec.hard_delete_epoch.get() != del_epoch {
+            self.exec.with_hard_deletes_since(del_epoch, |vals, tiles| {
+                super::spatial::scrub_cont_matching(&mut cont, |v| {
+                    super::spatial::matches_delete_log(vals, tiles, v)
+                });
+            });
         }
         let mut p = self.pending.borrow_mut();
         if let Some(frames) = p.last_frames_mut() {
@@ -472,6 +475,10 @@ impl<'a> Vm<'a> {
             if src.tag == 0x29
                 && self.heap().allocated_class(src.data) == Some(DELETED_CLASS)
             {
+                if let Some(v) = value.take() {
+                    super::refcount::counted::candidate(&self.world.ref_counts, v);
+                }
+                super::refcount::release_cont_roots(&frames[k]);
                 value = Some(Val::null());
                 k += 1;
                 continue;
@@ -487,8 +494,13 @@ impl<'a> Vm<'a> {
                         c.f.flag = self.truthy(&v);
                         c.stack.push(v);
                     }
-                    ResumeAction::PushConst(kv) => c.stack.push(kv),
-                    ResumeAction::None | ResumeAction::Discard => {}
+                    ResumeAction::PushConst(kv) => {
+                        super::refcount::counted::candidate(&self.world.ref_counts, v);
+                        c.stack.push(kv);
+                    }
+                    ResumeAction::None | ResumeAction::Discard => {
+                        super::refcount::counted::candidate(&self.world.ref_counts, v);
+                    }
                 }
             }
             let host_roots = super::refcount::HostRoots::enter(&self.exec);
@@ -505,6 +517,12 @@ impl<'a> Vm<'a> {
             let outer_tries: usize = frames[k + 1..].iter().map(|o| o.f.tries.len()).sum();
             let saved_tries = self.exec.open_tries.replace(outer_tries);
             let parents = crate::profiler::resume_parents(frames[k + 1..].iter().rev().map(|frame| frame.proc));
+            let _current_frame = super::refcount::CurrentFrame::enter(&self.exec, &c.f);
+            let entry_seq = self.world.ref_counts.borrow().candidate_seq();
+            self.world
+                .ref_counts
+                .borrow_mut()
+                .defer_resumed_stack(&c.f as *const Frame as usize, &c.stack);
             let out = {
                 // Suspended callers leave `pending` while the chain resumes.
                 // Root them only for this slice: the running frame is visible
@@ -524,13 +542,15 @@ impl<'a> Vm<'a> {
             self.exec.trace.borrow_mut().pop();
             self.exec.cur_proc.set(prev_proc);
             if self.exec.hard_delete_epoch.get() != del_epoch {
-                let recent = self.exec.recent_hard_deletes.borrow();
-                let start = del_epoch.saturating_sub(self.exec.hard_delete_base.get()) as usize;
-                let slice = &recent[start.min(recent.len())..];
-                for outer in &mut frames[k + 1..] {
-                    super::spatial::scrub_cont(outer, slice);
-                }
-                del_epoch = self.exec.hard_delete_epoch.get();
+                let now = self.exec.hard_delete_epoch.get();
+                self.exec.with_hard_deletes_since(del_epoch, |vals, tiles| {
+                    for outer in &mut frames[k + 1..] {
+                        super::spatial::scrub_cont_matching(outer, |v| {
+                            super::spatial::matches_delete_log(vals, tiles, v)
+                        });
+                    }
+                });
+                del_epoch = now;
             }
             if self.debug.mi {
                 if let Some(pp) = self.proc_paths.get(c.proc) {
@@ -548,6 +568,13 @@ impl<'a> Vm<'a> {
                     }
                 }
             }
+            let delivered_to_caller = |next_k: usize| -> bool {
+                if next_k < frames.len() {
+                    matches!(frames[next_k].action, ResumeAction::Push | ResumeAction::PushSetFlag)
+                } else {
+                    hook.is_some()
+                }
+            };
             match out {
                 Ok(Outcome::Done(v)) => {
                     if !c.f.detached_spawn {
@@ -556,12 +583,22 @@ impl<'a> Vm<'a> {
                         self.audit_initializer_outcome(c.proc, "returned");
                         self.record_completion(c.proc);
                     }
+                    super::refcount::release_cont_roots(&frames[k]);
+                    let extra_return = super::byondapi::take_extra_return();
+                    let returned = if !extra_return && delivered_to_caller(k + 1) {
+                        v
+                    } else {
+                        super::refcount::counted::candidate(&self.world.ref_counts, v);
+                        Val::null()
+                    };
+                    self.release_call_frame(&c.f, Some(returned), entry_seq);
                     value = Some(v);
                     k += 1;
                     // The first return after a Byondapi await also ends the caller,
                     // which hands on its own `.` (runtime/byondapi.rs).
-                    if super::byondapi::take_extra_return() {
+                    if extra_return {
                         if k < frames.len() {
+                            super::refcount::release_cont_roots(&frames[k]);
                             value = Some(frames[k].f.dot);
                             k += 1;
                         } else {
@@ -572,12 +609,22 @@ impl<'a> Vm<'a> {
                 }
                 // This frame's callee was that first return: it ends with its `.`.
                 Err(e) if super::byondapi::is_extra_return(&e) => {
-                    value = Some(c.f.dot);
+                    let v = c.f.dot;
+                    super::refcount::release_cont_roots(&frames[k]);
+                    let returned = if delivered_to_caller(k + 1) {
+                        v
+                    } else {
+                        super::refcount::counted::candidate(&self.world.ref_counts, v);
+                        Val::null()
+                    };
+                    self.release_call_frame(&c.f, Some(returned), entry_seq);
+                    value = Some(v);
                     k += 1;
                 }
                 Ok(Outcome::Yielded) => {
                     // Slept again: the sleep op pushed a fresh task containing the current
                     // frame; attach the still-suspended outer frames behind it.
+                    self.release_call_frame(&c.f, None, entry_seq);
                     for cont in &frames[..=k] {
                         super::refcount::release_cont_roots(cont);
                     }
@@ -595,6 +642,10 @@ impl<'a> Vm<'a> {
                 Err(e) => {
                     // Unwind to the nearest suspended caller with an open `try`, if any.
                     if let Some(j) = (k + 1..frames.len()).find(|&j| !frames[j].f.tries.is_empty()) {
+                        self.release_call_frame(&c.f, None, entry_seq);
+                        for cont in &frames[k..j] {
+                            super::refcount::release_cont_roots(cont);
+                        }
                         let mut catcher = frames[j].clone();
                         catcher.pc = self.enter_catch(&mut catcher.f, &mut catcher.stack, &e);
                         catcher.action = ResumeAction::None;
@@ -607,13 +658,19 @@ impl<'a> Vm<'a> {
                     if hook.is_some() && k + 1 == frames.len() {
                         hook_error = Some(e);
                     }
-                    value = Some(c.f.dot);
+                    let v = c.f.dot;
+                    super::refcount::release_cont_roots(&frames[k]);
+                    let returned = if delivered_to_caller(k + 1) {
+                        v
+                    } else {
+                        super::refcount::counted::candidate(&self.world.ref_counts, v);
+                        Val::null()
+                    };
+                    self.release_call_frame(&c.f, Some(returned), entry_seq);
+                    value = Some(v);
                     k += 1;
                 }
             }
-        }
-        for cont in &frames {
-            super::refcount::release_cont_roots(cont);
         }
         if let Some(id) = hook {
             self.deliver_hook(id, value.unwrap_or(Val::null()), hook_error);

@@ -121,8 +121,7 @@ impl Rect {
         Ok(tiles)
     }
     fn previous_areas(self, tiles: &TileMap) -> Vec<u32> {
-        self.ids().filter_map(|id| tiles.area_of(id))
-            .collect::<std::collections::BTreeSet<_>>().into_iter().collect()
+        tiles.areas_in(self)
     }
     /// An outside turf can acquire a one-sided air edge after the inside
     /// receipt. Inspect the surviving endpoint on each of the six faces.
@@ -132,7 +131,7 @@ impl Rect {
         let fields = vm.string_ids("atmos_adjacent_turfs");
         if fields.is_empty() { return false }
         let (width, height, depth) = tiles.dims();
-        let mut check = |inside: u32, x, y, z| {
+        let check = |inside: u32, x, y, z, visit: &mut dyn FnMut(u32, u32, Val, Val) -> bool| {
             if x == 0 || y == 0 || z == 0 || x > width || y > height || z > depth { return false }
             let outside = tile_id(x,y,z);
             let lists = vm.lists();
@@ -148,25 +147,80 @@ impl Rect {
         let right = self.x + self.w - 1;
         let top = self.y + self.h - 1;
         for x in self.x..=right {
-            if check(tile_id(x,self.y,self.z), x,self.y-1,self.z)
-                || check(tile_id(x,top,self.z), x,top+1,self.z) { return true; }
+            if check(tile_id(x,self.y,self.z), x,self.y-1,self.z, &mut visit)
+                || check(tile_id(x,top,self.z), x,top+1,self.z, &mut visit) { return true; }
         }
         for y in self.y..=top {
-            if check(tile_id(self.x,y,self.z), self.x-1,y,self.z)
-                || check(tile_id(right,y,self.z), right+1,y,self.z) { return true; }
+            if check(tile_id(self.x,y,self.z), self.x-1,y,self.z, &mut visit)
+                || check(tile_id(right,y,self.z), right+1,y,self.z, &mut visit) { return true; }
         }
         // At publication the neighboring leased level is normally reset too.
         // Raw prototype equality rules out every per-tile list on that face.
         let empty_proto = reset.filter(|_| fields.iter().all(|&f|
             vm.heap().get(self.id(0), f).is_none_or(|v| v.tag != 0x28 || vm.lists().len(v.data) == 0)));
+        let bound_col = tiles.bindings.column("atmos_adjacent_turfs");
+        let image_has = tiles.any_image_has_field(|f| fields.contains(&f));
         for z in [self.z - 1, self.z + 1] {
-            if z == 0 || z > depth
-                || empty_proto.is_some_and(|p| tiles.matches_pristine(Rect { z, ..self }, p)) {
+            if z == 0 || z > depth {
                 continue;
             }
-            for id in self.ids() {
-                let (x,y,_) = tile_xyz(id);
-                if check(id,x,y,z) { return true; }
+            let neighbor = Rect { z, ..self };
+            if empty_proto.is_some_and(|p| tiles.matches_pristine(neighbor, p)) {
+                continue;
+            }
+            let default_has = tiles.level_may_have(z, |c| {
+                fields.iter().any(|&f| {
+                    class_default_value(&vm.world.class_defaults, &vm.world.class_tags, c, f)
+                        .is_some_and(|v| v.tag == 0x28)
+                })
+            });
+            if image_has || default_has {
+                for id in self.ids() {
+                    let (x, y, _) = tile_xyz(id);
+                    if check(id, x, y, z, &mut visit) { return true; }
+                }
+                continue;
+            }
+            // Collect matches before invoking `visit`, which may mutate tile fields/bindings.
+            let mut hits: Vec<(u32, u32, Val, Val)> = Vec::new();
+            let lists = vm.lists();
+            if let Some(col) = bound_col {
+                let field = fields[0];
+                tiles.bindings.visit_tile_col_rect(
+                    neighbor,
+                    col,
+                    |id| tiles.class_of(id),
+                    |outside, v| {
+                        if v.tag != 0x28 {
+                            return false;
+                        }
+                        let (x, y, _) = tile_xyz(outside);
+                        let target = Val::object(tile_id(x, y, self.z));
+                        if lists.contains(v.data, target) {
+                            let canonical = tiles
+                                .class_of(outside)
+                                .and_then(|c| fields.iter().copied().find(|&f| tiles.bindings.member(c, f).is_some()))
+                                .unwrap_or(field);
+                            hits.push((outside, canonical, v, target));
+                        }
+                        false
+                    },
+                );
+            }
+            tiles.visit_unbound_fields(neighbor, |outside, _, field, v| {
+                if v.tag != 0x28 || !fields.contains(&field) {
+                    return;
+                }
+                let (x, y, _) = tile_xyz(outside);
+                let target = Val::object(tile_id(x, y, self.z));
+                if lists.contains(v.data, target) {
+                    hits.push((outside, field, v, target));
+                }
+            });
+            for (outside, field, list, target) in hits {
+                if visit(outside, field, list, target) {
+                    return true;
+                }
             }
         }
         false
@@ -184,29 +238,12 @@ impl Rect {
             false
         });
     }
-    fn scrub(self, vm: &Vm, tiles: &TileMap, retiring: bool) {
+    fn scrub(self, vm: &Vm, tiles: &TileMap, retiring: bool, releasing: Option<Rect>) {
         vm.heap().remove_rect_tags(self);
-        vm.world.light_replace_region(self, retiring);
+        vm.world.light_replace_region(self, retiring, releasing);
         vm.world.liquid_replace_region(self, retiring);
         self.unlink_boundary_air(vm, tiles);
-        let mut touched = Vec::new();
-        tiles.touched_in(self.z, self.x, self.y, self.w, self.h, &mut touched);
-        for id in touched {
-            vm.forget_object(id);
-        }
-        // A tile can occur in a different holder's vis_contents without its own fields.
-        for id in self.ids() {
-            let indexed = {
-                let ci = vm.world.contents.borrow();
-                ci.vis.contents_list(id).is_some() || ci.vis.locs_list(id).is_some()
-            };
-            if indexed {
-                vm.vis_forget(id);
-            }
-            if vm.world.dir_set.bits(id) != Default::default() {
-                vm.world.dir_set.set_bits(id, Default::default());
-            }
-        }
+        vm.forget_tile_rect(self);
     }
     fn notify(self, vm: &Vm) {
         let Self { z, x, y, w, h } = self;

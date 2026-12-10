@@ -1009,10 +1009,110 @@ var/global/dr_sdel_res = ""
 	sleep(3)
 	return dr_t28_read()
 
+// T29: del() scrubs object vars, lists, assoc lists, alists, globals, sleeping proc locals, turf contents & turf vars, and deleted lists
+var/global/dr_t29_sleep_res = ""
+var/global/dr_t29_res = ""
+var/global/list/g_t29_list
+
+/proc/dr_t29_sleeper(obj/dr_o/arg_o)
+	set waitfor = 0
+	var/obj/dr_o/loc_o = arg_o
+	sleep(1)
+	dr_t29_sleep_res = "arg=[isnull(arg_o)],loc=[isnull(loc_o)]"
+
+/proc/dr_t29_start()
+	dr_t29_sleep_res = "pending"
+	var/turf/dr_default/T = locate(2, 2, 1)
+	var/obj/dr_o/target = new(T)
+	var/datum/dr_holder/H = new
+	H.o = target
+	H.untyped = target
+	var/list/pos_l = list(target, "keep")
+	var/list/ak_l = list()
+	ak_l[target] = "ak_v"
+	var/list/av_l = list()
+	av_l["av_k"] = target
+	var/alist/alk = alist()
+	alk[target] = "alk_v"
+	var/alist/alv = alist()
+	alv["alv_k"] = target
+	g_obj = target
+	T.val = target
+	var/in_turf_before = (target in T.contents)
+	var/turf_len_before = T.contents.len
+	dr_t29_sleeper(target)
+	hard_delete(target)
+	var/turf_len_after = T.contents.len
+
+	var/list/dead_l = list("x")
+	var/datum/dr_holder/HL = new
+	HL.untyped = dead_l
+	var/list/outer_l = list(dead_l)
+	var/turf/dr_default/T2 = locate(3, 2, 1)
+	T2.val = dead_l
+	g_t29_list = dead_l
+	del(dead_l)
+
+	dr_t29_res = "obj=[isnull(H.o)],[isnull(H.untyped)]|pos=[isnull(pos_l[1])],[pos_l[2]]|ak=[ak_l.len],[isnull(ak_l[1])]|av=[isnull(av_l["av_k"])]|alk=[alk.len]|alv=[isnull(alv["alv_k"])]|g=[isnull(g_obj)]|turf=[in_turf_before],[turf_len_before]->[turf_len_after],tv=[isnull(T.val)]|dlist=[isnull(HL.untyped)],[isnull(outer_l[1])],[isnull(T2.val)],[isnull(g_t29_list)]"
+	del(H)
+	del(HL)
+	T.val = 10
+	T2.val = 10
+	return "started"
+
+/proc/dr_t29_read()
+	return "[dr_t29_res]|sleep=[dr_t29_sleep_res]"
+
+/proc/t29()
+	dr_t29_start()
+	sleep(3)
+	return dr_t29_read()
+
+// T30: del() scrubs overflowed objects (>64 distinct containers, with and without a turf var holder)
+/proc/t30()
+	var/datum/dr_d/pop1 = new
+	var/list/holders1 = list()
+	var/list/lists1 = list()
+	for(var/i = 1 to 72)
+		var/datum/dr_holder/h = new
+		h.d = pop1
+		holders1 += h
+	for(var/i = 1 to 10)
+		var/list/L = list(pop1)
+		lists1 += list(L)
+	hard_delete(pop1)
+	var/surv_h1 = 0
+	for(var/datum/dr_holder/h in holders1)
+		if(!isnull(h.d))
+			surv_h1++
+		del(h)
+	var/surv_l1 = 0
+	for(var/list/L in lists1)
+		if(!isnull(L[1]))
+			surv_l1++
+
+	var/datum/dr_d/pop2 = new
+	var/list/holders2 = list()
+	for(var/i = 1 to 72)
+		var/datum/dr_holder/h = new
+		h.d = pop2
+		holders2 += h
+	var/turf/dr_default/T = locate(3, 3, 1)
+	T.val = pop2
+	hard_delete(pop2)
+	var/surv_h2 = 0
+	for(var/datum/dr_holder/h in holders2)
+		if(!isnull(h.d))
+			surv_h2++
+		del(h)
+	var/tv2 = isnull(T.val)
+	T.val = 10
+	return "no_tile:h=[surv_h1],l=[surv_l1]|with_tile:h=[surv_h2],tv=[tv2]"
+
 /world/New()
 	..()
 	var/list/lines = list()
-	for(var/i = 1 to 28)
+	for(var/i = 1 to 30)
 		var/p = text2path("/proc/t[i]")
 		lines += "T[i]=[call(p)()]"
 	text2file(jointext(lines, "\n") + "\n", "oracle_delrefs.txt")

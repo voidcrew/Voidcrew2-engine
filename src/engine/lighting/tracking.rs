@@ -94,14 +94,31 @@ impl Lighting {
         self.invalidate_all();
     }
 
-    fn replace_region(&mut self, r: Rect, retiring: bool) {
+    fn replace_region(&mut self, r: Rect, retiring: bool, releasing: Option<Rect>) {
         self.holders.release(r);
         let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
         let (x1, y1) = (x0 + i32::from(r.w), y0 + i32::from(r.h));
         let inside = |(x, y, cz): Coords| cz == z && (x0..x1).contains(&x) && (y0..y1).contains(&y);
+        let in_releasing_point = |p: Coords| {
+            releasing.is_some_and(|outer| {
+                p.2 == i32::from(outer.z)
+                    && (i32::from(outer.x)..i32::from(outer.x + outer.w)).contains(&p.0)
+                    && (i32::from(outer.y)..i32::from(outer.y + outer.h)).contains(&p.1)
+            })
+        };
         for px in x0 / SIDE..=(x1 - 1) / SIDE {
             for py in y0 / SIDE..=(y1 - 1) / SIDE {
-                self.invalidate((px, py, z));
+                if let Some(outer) = releasing {
+                    if let Some(ids) = self.watchers.remove(&(px, py, z)) {
+                        for id in ids {
+                            if !outer.contains(id) {
+                                self.pending.insert(id);
+                            }
+                        }
+                    }
+                } else {
+                    self.invalidate((px, py, z));
+                }
             }
         }
         let mut affected = BTreeSet::new();
@@ -144,7 +161,15 @@ impl Lighting {
         for key in affected {
             let page = &self.pages[&key];
             if !page.sources.is_empty() {
-                self.pending.extend(&page.sources);
+                if let Some(outer) = releasing {
+                    for &src_id in &page.sources {
+                        if !outer.contains(src_id) {
+                            self.pending.insert(src_id);
+                        }
+                    }
+                } else {
+                    self.pending.extend(&page.sources);
+                }
                 continue;
             }
             // Last contributor left. Neighbours sharing these corners can
@@ -156,7 +181,47 @@ impl Lighting {
                 }
                 let (x, y, z) = position(key, i);
                 for p in [(x, y, z), (x + 1, y, z), (x, y + 1, z), (x + 1, y + 1, z)] {
-                    if self.receivers.has(p) {
+                    if self.receivers.has(p) && !in_releasing_point(p) {
+                        self.dirty.set(p, true);
+                    }
+                }
+            }
+        }
+    }
+
+    fn suppress_region(&mut self, r: Rect) {
+        let mut to_remove = Vec::new();
+        for y in r.y..r.y + r.h {
+            let first = crate::engine::tiles::tile_id(r.x, y, r.z);
+            let last = first + u32::from(r.w - 1);
+            to_remove.extend(self.pending.range(first..=last).copied());
+        }
+        for id in to_remove {
+            self.pending.remove(&id);
+        }
+        let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
+        let (x1, y1) = (x0 + i32::from(r.w) - 1, y0 + i32::from(r.h) - 1);
+        self.dirty
+            .rectangle((x0, y0, z), x1, y1, false, |_, _| {});
+    }
+
+    fn requeue_region(&mut self, r: Rect) {
+        for y in r.y..r.y + r.h {
+            let first = crate::engine::tiles::tile_id(r.x, y, r.z);
+            let last = first + u32::from(r.w - 1);
+            for (&id, _) in self.sources.range(first..=last) {
+                self.pending.insert(id);
+            }
+        }
+        let (x0, y0, z) = (i32::from(r.x), i32::from(r.y), i32::from(r.z));
+        let (x1, y1) = (x0 + i32::from(r.w) - 1, y0 + i32::from(r.h) - 1);
+        for py in y0 / SIDE..=y1 / SIDE {
+            for px in x0 / SIDE..=x1 / SIDE {
+                let key = (px, py, z);
+                let Some(&mask) = self.receivers.0.get(&key) else { continue };
+                for i in mask.indices() {
+                    let p = position(key, i);
+                    if (x0..=x1).contains(&p.0) && (y0..=y1).contains(&p.1) {
                         self.dirty.set(p, true);
                     }
                 }
@@ -194,29 +259,92 @@ impl WorldState {
             return;
         };
         let lights = reg.borrow();
-        for y in rect.y..rect.y + rect.h {
-            let first = crate::engine::tiles::tile_id(rect.x, y, rect.z);
-            for (&id, _) in lights.sources.range(first..=first + u32::from(rect.w - 1)) {
-                visit(id, true, false);
+        if !lights.sources.is_empty() {
+            for y in rect.y..rect.y + rect.h {
+                let first = crate::engine::tiles::tile_id(rect.x, y, rect.z);
+                for (&id, _) in lights.sources.range(first..=first + u32::from(rect.w - 1)) {
+                    visit(id, true, false);
+                }
             }
         }
-        for id in rect.ids() {
-            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
-            let p = (i32::from(x), i32::from(y), i32::from(z));
-            if lights.topology.tiles.contains_key(&p) || lights.topology.incoming.contains_key(&p) {
-                visit(id, false, false);
+        let (x0, y0, z) = (i32::from(rect.x), i32::from(rect.y), i32::from(rect.z));
+        let (x1, y1) = (x0 + i32::from(rect.w) - 1, y0 + i32::from(rect.h) - 1);
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        let topo_len = lights.topology.tiles.len() + lights.topology.incoming.len();
+        if topo_len != 0 {
+            if topo_len < area {
+                for &(x, y, cz) in lights.topology.tiles.keys() {
+                    if cz == z && (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                        visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, false);
+                    }
+                }
+                for &(x, y, cz) in lights.topology.incoming.keys() {
+                    if cz == z
+                        && (x0..=x1).contains(&x)
+                        && (y0..=y1).contains(&y)
+                        && !lights.topology.tiles.contains_key(&(x, y, cz))
+                    {
+                        visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, false);
+                    }
+                }
+            } else {
+                for id in rect.ids() {
+                    let (x, y, cz) = crate::engine::tiles::tile_xyz(id);
+                    let p = (i32::from(x), i32::from(y), i32::from(cz));
+                    if lights.topology.tiles.contains_key(&p) || lights.topology.incoming.contains_key(&p) {
+                        visit(id, false, false);
+                    }
+                }
             }
-            if receivers && lights.receivers.has(p) {
-                visit(id, false, true);
+        }
+        if receivers && !lights.receivers.0.is_empty() {
+            let (px0, px1) = (x0 / SIDE, x1 / SIDE);
+            let (py0, py1) = (y0 / SIDE, y1 / SIDE);
+            let page_span = usize::try_from((px1 - px0 + 1) * (py1 - py0 + 1)).unwrap_or(usize::MAX);
+            if lights.receivers.0.len() < page_span {
+                for (&key, &mask) in &lights.receivers.0 {
+                    if key.2 != z || !(px0..=px1).contains(&key.0) || !(py0..=py1).contains(&key.1) {
+                        continue;
+                    }
+                    for i in mask.indices() {
+                        let (x, y, cz) = position(key, i);
+                        if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                            visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, true);
+                        }
+                    }
+                }
+            } else {
+                for py in py0..=py1 {
+                    for px in px0..=px1 {
+                        let key = (px, py, z);
+                        let Some(&mask) = lights.receivers.0.get(&key) else { continue };
+                        for i in mask.indices() {
+                            let (x, y, cz) = position(key, i);
+                            if (x0..=x1).contains(&x) && (y0..=y1).contains(&y) {
+                                visit(crate::engine::tiles::tile_id(x as u16, y as u16, cz as u16), false, true);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
-    pub(crate) fn light_replace_region(&self, r: Rect, retiring: bool) {
+    pub(crate) fn light_replace_region(&self, r: Rect, retiring: bool, releasing: Option<Rect>) {
         if let Some(reg) = self.lighting.get() {
-            reg.borrow_mut().replace_region(r, retiring);
+            reg.borrow_mut().replace_region(r, retiring, releasing);
         }
         if retiring {
             self.light_release_plane(r);
+        }
+    }
+    pub(crate) fn light_suppress_region(&self, r: Rect) {
+        if let Some(reg) = self.lighting.get() {
+            reg.borrow_mut().suppress_region(r);
+        }
+    }
+    pub(crate) fn light_requeue_region(&self, r: Rect) {
+        if let Some(reg) = self.lighting.get() {
+            reg.borrow_mut().requeue_region(r);
         }
     }
     pub(crate) fn light_release_plane(&self, r: Rect) {
@@ -467,7 +595,7 @@ mod tests {
             test_light_call(vm, "rd_light_links",
                 &[turf(below), Val::num(1.), Val::null(), turf(above)]).unwrap();
 
-            vm.world.light_replace_region(plane, false);
+            vm.world.light_replace_region(plane, false, None);
             let registry = vm.world.lighting.get().unwrap();
             {
                 let lights = registry.borrow();
@@ -476,11 +604,89 @@ mod tests {
                 assert_eq!(lights.topology.incoming.get(&below), Some(&1));
                 assert!(!lights.topology.tiles.contains_key(&below));
             }
-            vm.world.light_replace_region(plane, true);
+            vm.world.light_replace_region(plane, true, None);
             let lights = registry.borrow();
             assert_eq!(lights.topology.levels.get(&2), Some(&(true, 0, 0)));
             assert_eq!(lights.topology.tiles[&above].below, None);
             assert!(lights.topology.incoming.is_empty());
+            drop(lights);
+
+            // Releasing a strip inside `outer` must not re-queue emitters or dirty
+            // receivers inside `outer`, while suppress_region clears pre-existing
+            // pending/dirty entries and requeue_region restores them on cancel.
+            let sub = Rect { z: 1, x: 1, y: 1, w: w as u16, h: 2 };
+            let live_turf = vm.turf_at(3, 4, 1).unwrap();
+            let sub_turf = vm.turf_at(3, 2, 1).unwrap();
+            test_light_call(vm, "rd_light_region", &[1., 1., 1., w as f32, h as f32, 1.].map(Val::num)).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(sub_turf), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(live_turf), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            assert!(registry.borrow().pending.is_empty());
+            vm.world.light_replace_region(sub, true, Some(plane));
+            assert!(!registry.borrow().pending.contains(&live_turf));
+            vm.world.light_requeue_region(plane);
+            assert!(registry.borrow().pending.contains(&live_turf));
+            vm.world.light_suppress_region(plane);
+            assert!(!registry.borrow().pending.contains(&live_turf));
+            vm.world.light_requeue_region(plane);
+            assert!(registry.borrow().pending.contains(&live_turf));
+        });
+    }
+
+    #[test]
+    fn world_edge_anonymous_receivers_suppress_and_requeue_cleanly_on_whole_level_release() {
+        with_lighting_fixture(0, |vm, _| {
+            let (w, h, _) = vm.world.grid.borrow().dimensions;
+            let plane = Rect { z: 1, x: 1, y: 1, w: w as u16, h: h as u16 };
+
+            // Install receivers across the entire whole-level plane including physical world edges.
+            test_light_call(vm, "rd_light_region", &[1., 1., 1., w as f32, h as f32, 1.].map(Val::num)).unwrap();
+            let registry = vm.world.lighting.get().unwrap();
+            let edge_sw = vm.turf_at(1, 1, 1).unwrap();
+            let edge_ne = vm.turf_at(w, h, 1).unwrap();
+            let edge_nw = vm.turf_at(1, h, 1).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(edge_sw), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            test_light_call(vm, "rd_light_set", &[Val::object(edge_ne), Val::num(4.), Val::num(1.), Val::null()]).unwrap();
+            vm.run_tick_window(&[], |_, _| {});
+            assert!(registry.borrow().receivers.has((1, 1, 1)));
+            assert!(registry.borrow().receivers.has((w, h, 1)));
+            assert!(registry.borrow().receivers.has((1, h, 1)));
+
+            // Begin whole-level release: suppress whole plane, then release bottom band including (1,1).
+            vm.world.light_suppress_region(plane);
+            let bottom = Rect { z: 1, x: 1, y: 1, w: w as u16, h: 2 };
+            vm.world.light_replace_region(bottom, true, Some(plane));
+            {
+                let lights = registry.borrow();
+                assert!(!lights.receivers.has((1, 1, 1)));
+                assert!(!lights.sources.contains_key(&edge_sw));
+                // Surviving edge receivers and emitters inside `plane` stay quiet while suppressed.
+                assert!(lights.receivers.has((w, h, 1)));
+                assert!(!lights.dirty.has((w, h, 1)));
+                assert!(!lights.dirty.has((1, h, 1)));
+                assert!(!lights.pending.contains(&edge_ne));
+            }
+
+            // Simulate cancel/abort: requeue_region must restore surviving world-edge receivers & emitters.
+            vm.world.light_requeue_region(plane);
+            {
+                let lights = registry.borrow();
+                assert!(lights.pending.contains(&edge_ne));
+                assert!(lights.dirty.has((w, h, 1)));
+                assert!(lights.dirty.has((1, h, 1)));
+                assert!(!lights.dirty.has((1, 1, 1)));
+            }
+
+            // Finish releasing remaining rows; zero receivers/dirty/sources remain on the plane.
+            vm.world.light_suppress_region(plane);
+            let rest = Rect { z: 1, x: 1, y: 3, w: w as u16, h: (h - 2) as u16 };
+            vm.world.light_replace_region(rest, true, Some(plane));
+            let lights = registry.borrow();
+            assert!(!lights.receivers.has((w, h, 1)));
+            assert!(!lights.receivers.has((1, h, 1)));
+            assert!(!lights.dirty.has((w, h, 1)));
+            assert!(!lights.sources.contains_key(&edge_ne));
+            assert!(lights.pending.is_empty());
         });
     }
 }

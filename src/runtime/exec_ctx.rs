@@ -66,8 +66,12 @@ pub(crate) struct ExecCtx {
     pub(super) hard_delete_base: Cell<u64>,
     /// Active interpreter/resume scopes on the Rust stack.
     pub(super) hard_delete_depth: Cell<usize>,
-    /// Values hard-deleted while at least one execution scope is active.
-    pub(super) recent_hard_deletes: RefCell<Vec<Val>>,
+    /// Values hard-deleted while at least one execution scope is active, tagged
+    /// with the `hard_delete_epoch` at which they were recorded.
+    pub(super) recent_hard_deletes: RefCell<Vec<(u64, Val)>>,
+    /// Shrunk TileMap coordinate bounds `(keep_x, keep_y, keep_z)` recorded
+    /// while an execution scope is active, tagged with `hard_delete_epoch`.
+    pub(super) recent_shrunk_tiles: RefCell<Vec<(u64, (u16, u16, u16))>>,
 }
 
 thread_local! {
@@ -133,6 +137,7 @@ impl ExecCtx {
             hard_delete_base: Cell::new(0),
             hard_delete_depth: Cell::new(0),
             recent_hard_deletes: Default::default(),
+            recent_shrunk_tiles: Default::default(),
         }
     }
 
@@ -145,15 +150,36 @@ impl ExecCtx {
         if vals.is_empty() {
             return;
         }
-        let next = self.hard_delete_epoch.get() + vals.len() as u64;
+        let next = self.hard_delete_epoch.get() + 1;
         self.hard_delete_epoch.set(next);
         if self.hard_delete_depth.get() > 0 {
             let mut recent = self.recent_hard_deletes.borrow_mut();
-            recent.extend_from_slice(vals);
-            debug_assert_eq!(self.hard_delete_base.get() + recent.len() as u64, next);
+            recent.extend(vals.iter().copied().map(|v| (next, v)));
         } else {
             self.hard_delete_base.set(next);
         }
+    }
+
+    pub(super) fn record_shrunk_tiles(&self, keep: (u16, u16, u16)) {
+        let next = self.hard_delete_epoch.get() + 1;
+        self.hard_delete_epoch.set(next);
+        if self.hard_delete_depth.get() > 0 {
+            self.recent_shrunk_tiles.borrow_mut().push((next, keep));
+        } else {
+            self.hard_delete_base.set(next);
+        }
+    }
+
+    pub(super) fn with_hard_deletes_since<R>(
+        &self,
+        since_epoch: u64,
+        visit: impl FnOnce(&[(u64, Val)], &[(u64, (u16, u16, u16))]) -> R,
+    ) -> R {
+        let vals = self.recent_hard_deletes.borrow();
+        let v_start = vals.partition_point(|&(ep, _)| ep <= since_epoch);
+        let tiles = self.recent_shrunk_tiles.borrow();
+        let t_start = tiles.partition_point(|&(ep, _)| ep <= since_epoch);
+        visit(&vals[v_start..], &tiles[t_start..])
     }
 
     pub(crate) fn set_world(&self, world: &Rc<WorldOwner>) {
@@ -214,6 +240,10 @@ impl Drop for HardDeleteScope<'_> {
             let mut recent = self.0.recent_hard_deletes.borrow_mut();
             if !recent.is_empty() {
                 recent.clear();
+            }
+            let mut shrunk = self.0.recent_shrunk_tiles.borrow_mut();
+            if !shrunk.is_empty() {
+                shrunk.clear();
             }
             self.0.hard_delete_base.set(self.0.hard_delete_epoch.get());
         }

@@ -27,7 +27,11 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_preserve_turf_refs", 2, preserve_turf_refs),
         entry("rd_region_contents", 5, contents),
         entry("rd_region_all_type", 6, region_all_type),
-        BridgeEntry { max_args: 6, ..entry("rd_region_obligations", 5, cleanup::query) },
+        BridgeEntry { max_args: 7, ..entry("rd_region_obligations", 5, cleanup::query) },
+        BridgeEntry { max_args: 6, ..entry("rd_region_scrub_safe_signals", 5, cleanup::scrub_safe_signals) },
+        entry("rd_movable_unload_certify", 2, movable_unload::certify),
+        entry("rd_region_movable_candidates", 5, movable_unload::candidates),
+        BridgeEntry { max_args: 6, ..entry("rd_region_bulk_delete_movables", 5, movable_unload::bulk_delete) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
@@ -186,6 +190,8 @@ fn area_count_type(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 mod session;
 #[path = "level/cleanup.rs"]
 pub(crate) mod cleanup;
+#[path = "level/movable_unload.rs"]
+pub(crate) mod movable_unload;
 pub(crate) use session::Sessions;
 use session::{band,cancel,commit,commit_begin,finish,release_begin,release_rect};
 
@@ -198,6 +204,7 @@ const WALLS: &[&str] = &[
     "/turf/closed/mineral/random/volcanic/voidcrew",
     "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
     "/turf/closed/mineral/random/snow",
+    "/turf/closed/mineral/random/beach",
 ];
 /// The air-finishing path receives a class path without a VM argument.
 pub(crate) fn reviewed(path: &str) -> bool {
@@ -704,7 +711,7 @@ mod image_tests {
             "/turf/open/misc/asteroid/basalt", "/turf/open/misc/asteroid/basalt/lava_land_surface",
             "/turf/open/misc/asteroid/snow/icemoon/breathable",
             "/turf/closed/mineral/random/volcanic/voidcrew", "/turf/closed/mineral/random/high_chance/volcanic/voidcrew",
-            "/turf/closed/mineral/random/snow", "/turf/open/floor/plating/mossy_stone",
+            "/turf/closed/mineral/random/snow", "/turf/closed/mineral/random/beach", "/turf/open/floor/plating/mossy_stone",
             "/turf/open/floor/plating/rubble", "/turf/open/floor/plating/tunnel",
             "/turf/open/misc/asteroid/planetary_basalt/lava_land_surface", "/turf/open/misc/asteroid/snow/breathable",
             "/turf/open/misc/asteroid/sand/beach", "/turf/open/misc/asteroid/sand/beach/dense",

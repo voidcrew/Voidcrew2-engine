@@ -478,3 +478,635 @@ fn synthetic_level_stack() {
         }
     });
 }
+
+#[test]
+fn chunk_band_release_clears_bound_pages_updates_areas_and_verifies_births() {
+    with_tiles(|vm, tiles, proto| {
+        let air_field = vm.alloc_name("atmos_adjacent_turfs");
+        bind(vm, "name", "palette8");
+        bind(vm, "atmos_adjacent_turfs", "val");
+        let other = vm.heap().alloc(vm.world.default_area, &[]);
+        let kept_obj = datum(vm);
+        let dropped_obj = datum(vm);
+        let frame = vm.standalone_frame(WORLD, 0);
+        // Populate an aligned 16x16 chunk plus edge columns (19x18 plane).
+        for y in 1..=HEIGHT {
+            for x in 1..=WIDTH {
+                let id = tile_id(x, y, 1);
+                if x <= 17 && y <= 17 {
+                    tiles.set_area(id, other);
+                    vm.heap().set(id, vm.name_id, Val { tag: 6, data: vm.alloc_name("sand") });
+                    let list = vm.lists().create(vec![Val::object(tile_id(1, 1, 1))], false);
+                    vm.heap().set(id, air_field, Val { tag: 0x28, data: list });
+                } else {
+                    vm.heap().set(id, vm.name_id, kept_obj);
+                }
+            }
+        }
+        let list_inside = vm.lists().create(vec![dropped_obj], false);
+        let release_rect = crate::engine::level::Rect { z: 1, x: 1, y: 1, w: 17, h: 17 };
+        assert!(!tiles.matches_pristine(release_rect, proto));
+        assert_eq!(tiles.areas_in(release_rect), vec![other]);
+        // Release 17x17 in bounded slices (16 rows + 1 row), leaving row 18 & cols 18..19 intact.
+        let args = [
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(17.),
+            Val::num(17.),
+            Val { tag: 10, data: proto.class },
+            Val::object(proto.area),
+        ];
+        let h = call(vm, "rd_level_release_checked_begin", &args).unwrap();
+        loop {
+            let step = ready(vm, "rd_level_band", &[h, Val::num(17.), Val::num(2000.)]);
+            if field(vm, step, "done").truthy() {
+                break;
+            }
+        }
+        let finished = ready(vm, "rd_level_finish", &[h]);
+        let cert = field(vm, finished, "certificate");
+        assert!(field(vm, cert, "clean").truthy());
+        assert_eq!(field(vm, cert, "exception_count"), Val::num(0.));
+        assert!(tiles.matches_pristine(release_rect, proto));
+        assert_eq!(tiles.area_tile_count(other, 1), 0);
+        assert_eq!(tiles.area_tile_count(proto.area, 1), u32::from(WIDTH) * u32::from(HEIGHT));
+        // Bound palette refcount outside the released rect survives intact.
+        let outside_count = u32::from(WIDTH) * u32::from(HEIGHT) - 17 * 17;
+        assert_eq!(vm.world.ref_counts.borrow().object(kept_obj.data), outside_count);
+        // Read-only release seal succeeds on the released sub-rect.
+        let status = call(vm, "rd_region_released", &args).unwrap();
+        assert_eq!(status, Val::num(1.));
+        let _ = (frame, list_inside);
+    });
+}
+
+#[test]
+fn sparse_boundary_air_and_forget_tile_rect_preserve_outside_state() {
+    with_tiles(|vm, tiles, proto| {
+        bind(vm, "atmos_adjacent_turfs", "val");
+        tiles.grow_z(2, proto);
+        let air_field = vm.alloc_name("atmos_adjacent_turfs");
+        let inside_z1 = tile_id(4, 5, 1);
+        let outside_z2 = tile_id(4, 5, 2);
+        let untouched_z2 = tile_id(10, 10, 2);
+        let list_vertical = vm.lists().create(vec![Val::object(inside_z1)], false);
+        let list_horizontal = vm.lists().create(vec![Val::object(tile_id(11, 10, 2))], false);
+        vm.heap().set(outside_z2, air_field, Val { tag: 0x28, data: list_vertical });
+        vm.heap().set(untouched_z2, air_field, Val { tag: 0x28, data: list_horizontal });
+        // Mark dir_set on one tile inside and one tile outside the released rect on z=1.
+        let outside_z1 = tile_id(19, 18, 1);
+        vm.world.dir_set.set_dir_valid(inside_z1, true);
+        vm.world.dir_set.set_dir_valid(outside_z1, true);
+        // Release (1,1)-(16,16) on z=1.
+        let args = [
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(16.),
+            Val::num(16.),
+            Val { tag: 10, data: proto.class },
+            Val::object(proto.area),
+        ];
+        call(vm, "rd_level_release", &args).unwrap();
+        // Vertical link on z=2 pointing at inside_z1 was unlinked and cleared; unrelated z=2 link kept.
+        assert_eq!(vm.heap().get(outside_z2, air_field), Some(Val::null()));
+        assert_eq!(vm.lists().items(list_horizontal), vec![Val::object(tile_id(11, 10, 2))]);
+        // dir_set inside cleared, outside preserved.
+        assert!(!vm.world.dir_set.bits(inside_z1).dir_valid);
+        assert!(vm.world.dir_set.bits(outside_z1).dir_valid);
+    });
+}
+
+#[test]
+fn cleanup_allows_plain_matrix_and_scalar_traits_but_flags_dirty_values() {
+    with_tiles(|vm, _tiles, _proto| {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let transform = vm.alloc_name("transform");
+        let traits = vm.alloc_name("_status_traits");
+        let t_ok_matrix = tile_id(2, 2, 1);
+        let t_bad_transform = tile_id(3, 2, 1);
+        let t_ok_traits = tile_id(4, 2, 1);
+        let t_bad_traits = tile_id(5, 2, 1);
+        let m = vm.new_matrix(&frame, [1.0, 0.0, 0.0, 1.0, 2.0, 3.0]).unwrap();
+        vm.heap().set(t_ok_matrix, transform, m);
+        vm.heap().set(t_bad_transform, transform, datum(vm));
+        let ok_list = vm.lists().create(vec![], false);
+        let src_list = vm.lists().create(vec![Val { tag: 6, data: vm.alloc_name("innate") }], false);
+        vm.lists().set(ok_list, Val { tag: 6, data: vm.alloc_name("catch_and_release") }, Val { tag: 0x28, data: src_list });
+        vm.heap().set(t_ok_traits, traits, Val { tag: 0x28, data: ok_list });
+        let bad_list = vm.lists().create(vec![], false);
+        vm.lists().set(bad_list, Val { tag: 6, data: vm.alloc_name("obj_trait") }, datum(vm));
+        vm.heap().set(t_bad_traits, traits, Val { tag: 0x28, data: bad_list });
+        let args = [1., 1., 1., 8., 4.].map(Val::num);
+        let q = ready(vm, "rd_region_obligations", &args);
+        let rows: Vec<_> = vm
+            .lists()
+            .items(field(vm, q, "rows").data)
+            .into_iter()
+            .map(|r| {
+                let items = vm.lists().items(r.data);
+                (items[0], items[1])
+            })
+            .collect();
+        assert_eq!(
+            rows,
+            vec![
+                (Val::object(t_bad_transform), Val::num(512.)),
+                (Val::object(t_bad_traits), Val::num(512.)),
+            ]
+        );
+    });
+}
+
+#[test]
+fn scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe() {
+    with_tiles(|vm, _tiles, _proto| {
+        // Add a safe element class and an unsafe element class directly to a fresh world?
+        // Reuse the test world's existing datum class for external non-qdeleting listener,
+        // self-signals, and an unsafe COMSIG_QDELETING listener (unknown datum class).
+        let listen = vm.alloc_name("_listen_lookup");
+        let sigproc = vm.alloc_name("_signal_procs");
+        let comps = vm.alloc_name("_datum_components");
+        let sig_fish = Val { tag: 6, data: vm.alloc_name("fishing_rod_cast") };
+        let sig_dir = Val { tag: 6, data: vm.alloc_name("atom_dir_change") };
+        let sig_qdel = Val { tag: 6, data: vm.alloc_name("parent_qdeleting") };
+        let sig_star = Val { tag: 6, data: vm.alloc_name("starlight_changed") };
+
+        let t_self = tile_id(2, 2, 1);
+        let t_ext = tile_id(3, 2, 1);
+        let t_unsafe_qdel = tile_id(4, 2, 1);
+        let t_has_comp = tile_id(5, 2, 1);
+        let t_outside = tile_id(10, 2, 1);
+
+        // External listener (like SSdcs) listening to t_ext and t_outside on atom_dir_change.
+        let ext_listener = datum(vm);
+        let ext_sp = vm.lists().create(vec![], false);
+        let ext_tp_in = vm.lists().create(vec![], false);
+        vm.lists().set(ext_tp_in, sig_dir, Val::num(1.));
+        let ext_tp_out = vm.lists().create(vec![], false);
+        vm.lists().set(ext_tp_out, sig_dir, Val::num(1.));
+        vm.lists().set(ext_sp, Val::object(t_ext), Val { tag: 0x28, data: ext_tp_in });
+        vm.lists().set(ext_sp, Val::object(t_outside), Val { tag: 0x28, data: ext_tp_out });
+        vm.heap().set(ext_listener.data, sigproc, Val { tag: 0x28, data: ext_sp });
+
+        // External target that t_ext listens to on starlight_changed (with t_outside also listening).
+        let ext_target = datum(vm);
+        let target_lookup = vm.lists().create(vec![], false);
+        let pair_list = vm.lists().create(vec![Val::object(t_ext), Val::object(t_outside)], false);
+        vm.lists().set(target_lookup, sig_star, Val { tag: 0x28, data: pair_list });
+        vm.heap().set(ext_target.data, listen, Val { tag: 0x28, data: target_lookup });
+
+        // t_self: self-signal only (like add_lazy_fishing).
+        let self_ll = vm.lists().create(vec![], false);
+        vm.lists().set(self_ll, sig_fish, Val::object(t_self));
+        let self_sp = vm.lists().create(vec![], false);
+        let self_tp = vm.lists().create(vec![], false);
+        vm.lists().set(self_tp, sig_fish, Val::num(1.));
+        vm.lists().set(self_sp, Val::object(t_self), Val { tag: 0x28, data: self_tp });
+        vm.heap().set(t_self, listen, Val { tag: 0x28, data: self_ll });
+        vm.heap().set(t_self, sigproc, Val { tag: 0x28, data: self_sp });
+
+        // t_ext: external non-qdel listener + listening to ext_target.
+        let ext_ll = vm.lists().create(vec![], false);
+        vm.lists().set(ext_ll, sig_dir, ext_listener);
+        let t_ext_sp = vm.lists().create(vec![], false);
+        let t_ext_tp = vm.lists().create(vec![], false);
+        vm.lists().set(t_ext_tp, sig_star, Val::num(1.));
+        vm.lists().set(t_ext_sp, ext_target, Val { tag: 0x28, data: t_ext_tp });
+        vm.heap().set(t_ext, listen, Val { tag: 0x28, data: ext_ll });
+        vm.heap().set(t_ext, sigproc, Val { tag: 0x28, data: t_ext_sp });
+
+        // t_unsafe_qdel: uncertified external listener on parent_qdeleting -> must be skipped!
+        let unsafe_ll = vm.lists().create(vec![], false);
+        vm.lists().set(unsafe_ll, sig_qdel, ext_listener);
+        vm.heap().set(t_unsafe_qdel, listen, Val { tag: 0x28, data: unsafe_ll });
+
+        // t_has_comp: has _datum_components -> must be skipped!
+        let comp_ll = vm.lists().create(vec![], false);
+        vm.lists().set(comp_ll, sig_fish, Val::object(t_has_comp));
+        let comp_list = vm.lists().create(vec![datum(vm)], false);
+        vm.heap().set(t_has_comp, listen, Val { tag: 0x28, data: comp_ll });
+        vm.heap().set(t_has_comp, comps, Val { tag: 0x28, data: comp_list });
+
+        let res = call(
+            vm,
+            "rd_region_scrub_safe_signals",
+            &[1., 1., 1., 8., 4., 5000.].map(Val::num),
+        )
+        .unwrap();
+        assert_eq!(field(vm, res, "scrubbed"), Val::num(2.));
+        assert_eq!(field(vm, res, "skipped"), Val::num(2.));
+        assert_eq!(field(vm, res, "done"), Val::num(1.));
+
+        // t_self and t_ext are completely cleared (unbound fields removed).
+        assert_eq!(vm.heap().get(t_self, listen).unwrap_or_else(Val::null), Val::null());
+        assert_eq!(vm.heap().get(t_self, sigproc).unwrap_or_else(Val::null), Val::null());
+        assert_eq!(vm.heap().get(t_ext, listen).unwrap_or_else(Val::null), Val::null());
+        assert_eq!(vm.heap().get(t_ext, sigproc).unwrap_or_else(Val::null), Val::null());
+
+        // ext_listener._signal_procs dropped t_ext and preserved t_outside.
+        assert_eq!(vm.lists().get(ext_sp, Val::object(t_ext)), None);
+        assert!(vm.lists().get(ext_sp, Val::object(t_outside)).is_some());
+
+        // ext_target._listen_lookup[sig_star] collapsed from 2-element list to single scalar t_outside.
+        assert_eq!(vm.lists().get(target_lookup, sig_star), Some(Val::object(t_outside)));
+
+        // Unsafe tiles were left completely intact for DM cleanup.
+        assert_eq!(vm.heap().get(t_unsafe_qdel, listen), Some(Val { tag: 0x28, data: unsafe_ll }));
+        assert_eq!(vm.heap().get(t_has_comp, listen), Some(Val { tag: 0x28, data: comp_ll }));
+    });
+}
+
+#[test]
+fn movable_unload_certification_and_bulk_delete_enforce_contract_and_fallbacks() {
+    with_tiles(|vm, _tiles, _proto| {
+        let obj_class = vm.class_paths.iter().position(|s| s == "/obj").unwrap() as u32;
+        let obj_type = Val { tag: 0x09, data: obj_class };
+        let frame = vm.standalone_frame(WORLD, 0);
+
+        let spawn_on = |tile: u32| -> u32 {
+            let id = vm.heap().alloc(obj_class, &[]);
+            set_loc(&frame, id, Val::object(tile));
+            id
+        };
+
+        let make_report = |events: &[(&str, &str, &str, f32)]| -> Val {
+            let other_items: Vec<Val> = events
+                .iter()
+                .map(|&(t, m, s, l)| {
+                    let row = vm.lists().create(
+                        vec![
+                            Val { tag: 6, data: vm.alloc_name(t) },
+                            Val { tag: 6, data: vm.alloc_name(m) },
+                            Val { tag: 6, data: vm.alloc_name(s) },
+                            Val::num(l),
+                        ],
+                        false,
+                    );
+                    Val { tag: 0x28, data: row }
+                })
+                .collect();
+            let other = vm.lists().create(other_items, false);
+            let self_l = vm.lists().create(vec![], false);
+            let rep = vm.lists().create(vec![], false);
+            vm.lists().set(rep, Val { tag: 6, data: vm.alloc_name("self") }, Val { tag: 0x28, data: self_l });
+            vm.lists().set(rep, Val { tag: 6, data: vm.alloc_name("other") }, Val { tag: 0x28, data: other });
+            Val { tag: 0x28, data: rep }
+        };
+
+        let t_clean = tile_id(2, 2, 1);
+        let t_non_exit_sig = tile_id(3, 2, 1);
+        let t_ext_ref = tile_id(4, 2, 1);
+        let t_damaged = tile_id(5, 2, 1);
+        let t_uprooted = tile_id(6, 2, 1);
+        let t_nested = tile_id(2, 3, 1);
+        let t_turf_exit = tile_id(3, 3, 1);
+        let t_rooted = tile_id(4, 3, 1);
+        let t_processing = tile_id(5, 3, 1);
+
+        let id_clean = spawn_on(t_clean);
+        let id_non_exit = spawn_on(t_non_exit_sig);
+        let id_ext_ref = spawn_on(t_ext_ref);
+        let id_damaged = spawn_on(t_damaged);
+        let id_uprooted = spawn_on(t_uprooted);
+        let id_nested = spawn_on(t_nested);
+        let id_child = vm.heap().alloc(obj_class, &[]);
+        set_loc(&frame, id_child, Val::object(id_nested));
+        let id_turf_exit = spawn_on(t_turf_exit);
+        let id_rooted = spawn_on(t_rooted);
+        let id_processing = spawn_on(t_processing);
+
+        // Clean movable with plain matrix and scalar _status_traits still qualifies.
+        let m = vm.new_matrix(&frame, [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).unwrap();
+        vm.heap().set(id_clean, vm.alloc_name("transform"), m);
+        let traits_l = vm.lists().create(vec![], false);
+        vm.lists().set(traits_l, Val { tag: 6, data: vm.alloc_name("innate") }, Val::num(1.));
+        vm.heap().set(id_clean, vm.alloc_name("_status_traits"), Val { tag: 0x28, data: traits_l });
+
+        // Non-exit turf listener (e.g. decal dir change) does not block bulk delete.
+        let listen = vm.alloc_name("_listen_lookup");
+        let benign_ll = vm.lists().create(vec![], false);
+        vm.lists().set(benign_ll, Val { tag: 6, data: vm.alloc_name("atom_dir_change") }, datum(vm));
+        vm.heap().set(t_non_exit_sig, listen, Val { tag: 0x28, data: benign_ll });
+
+        // Exit turf listener blocks bulk delete on that turf.
+        let exit_ll = vm.lists().create(vec![], false);
+        vm.lists().set(exit_ll, Val { tag: 6, data: vm.alloc_name("atom_exited") }, datum(vm));
+        vm.heap().set(t_turf_exit, listen, Val { tag: 0x28, data: exit_ll });
+
+        // External stored reference raises counts.object(id_ext_ref) to 2.
+        let ext_holder = vm.lists().create(vec![Val::object(id_ext_ref)], false);
+
+        // Damaged / uprooted / processing flags force DM fallback.
+        vm.heap().set(id_damaged, vm.alloc_name("max_integrity"), Val::num(100.));
+        vm.heap().set(id_damaged, vm.alloc_name("atom_integrity"), Val::num(50.));
+        vm.heap().set(id_uprooted, vm.alloc_name("uprooted"), Val::num(1.));
+        vm.heap().set(id_processing, vm.alloc_name("datum_flags"), Val::num(4.));
+
+        // Before certification, candidates lists /obj.
+        let cands = call(vm, "rd_region_movable_candidates", &[1., 1., 1., 8., 4.].map(Val::num)).unwrap();
+        assert_eq!(vm.lists().items(cands.data), vec![obj_type]);
+
+        // Dirty probe is rejected.
+        let bad_claim = vm.lists().create(vec![], false);
+        vm.lists().set(bad_claim, Val { tag: 6, data: vm.alloc_name("evidence") }, Val { tag: 6, data: vm.alloc_name("probe") });
+        vm.lists().set(bad_claim, Val { tag: 6, data: vm.alloc_name("ctor_probe") }, make_report(&[("/datum/controller", "list", "/obj/New", 1.)]));
+        vm.lists().set(bad_claim, Val { tag: 6, data: vm.alloc_name("dtor_probe") }, make_report(&[]));
+        let reject = call(vm, "rd_movable_unload_certify", &[obj_type, Val { tag: 0x28, data: bad_claim }]).unwrap();
+        assert_eq!(reject.tag, 6);
+
+        // Clean probe certifies /obj.
+        let good_claim = vm.lists().create(vec![], false);
+        vm.lists().set(good_claim, Val { tag: 6, data: vm.alloc_name("evidence") }, Val { tag: 6, data: vm.alloc_name("probe") });
+        vm.lists().set(good_claim, Val { tag: 6, data: vm.alloc_name("ctor_probe") }, make_report(&[
+            ("/mutable_appearance/emissive_blocker", "icon", "/atom/movable/Initialize", 171.),
+            ("/list (new)", "list", "/atom/movable/Initialize", 181.),
+        ]));
+        vm.lists().set(good_claim, Val { tag: 6, data: vm.alloc_name("dtor_probe") }, make_report(&[
+            ("/list", "list", "/atom/Destroy", 172.),
+        ]));
+        let ok = call(vm, "rd_movable_unload_certify", &[obj_type, Val { tag: 0x28, data: good_claim }]).unwrap();
+        assert_eq!(ok, Val::num(1.));
+
+        // After certification, candidates is empty.
+        let cands2 = call(vm, "rd_region_movable_candidates", &[1., 1., 1., 8., 4.].map(Val::num)).unwrap();
+        assert!(vm.lists().items(cands2.data).is_empty());
+
+        // Hold id_rooted in the calling frame's locals so active-frame root check protects it.
+        let mut caller = vm.standalone_frame(WORLD, 0);
+        caller.locals.push(Val::object(id_rooted));
+        let entry = level::bridge::entries()
+            .iter()
+            .find(|e| e.name == "rd_region_bulk_delete_movables")
+            .unwrap();
+        let cx = BridgeCx {
+            vm,
+            frame: &caller,
+            depth: 0,
+            func: entry.name,
+        };
+        let res = match (entry.call)(&cx, &[1., 1., 1., 8., 4., 5000.].map(Val::num)).unwrap() {
+            BridgeOut::Value(v) => v,
+            _ => panic!("bulk delete parked"),
+        };
+
+        assert_eq!(field(vm, res, "deleted"), Val::num(2.));
+        assert_eq!(field(vm, res, "skipped"), Val::num(7.));
+        assert_eq!(field(vm, res, "done"), Val::num(1.));
+
+        // Eligible movables were tombstoned and removed from their turfs.
+        assert!(!vm.heap().exists(id_clean));
+        assert!(!vm.heap().exists(id_non_exit));
+        assert!(vm.world.contents.borrow().get(t_clean).is_empty());
+        assert!(vm.world.contents.borrow().get(t_non_exit_sig).is_empty());
+
+        // Every fallback case survived untouched for DM qdel.
+        for survived in [id_ext_ref, id_damaged, id_uprooted, id_nested, id_child, id_turf_exit, id_rooted, id_processing] {
+            assert!(vm.heap().exists(survived), "expected object {survived} to survive fallback");
+        }
+        let _ = ext_holder;
+    });
+}
+
+#[test]
+fn overlay_watchers_are_per_z_and_signal_scrub_updates_index_in_place() {
+    with_test_vm(|vm| {
+        vm.engine.jobs = crate::engine::jobs::JobSystem::new(1);
+        let area = vm.heap().alloc(vm.world.default_area, &[]);
+        let proto = Proto {
+            class: vm.world.default_turf,
+            area,
+        };
+        let watcher_name = vm.alloc_name("rd_overlay_watchers");
+        let watcher_list = vm.lists().create(vec![Val::object(tile_id(1, 1, 1))], false);
+        let world = Rc::get_mut(&mut vm.world).unwrap();
+        let tiles = Rc::new(TileMap::new(
+            vm.type_field,
+            vm.density_id,
+            vm.opacity_id,
+            vec![],
+            world.ref_counts.clone(),
+            world.next_object_creation.clone(),
+        ));
+        tiles.resize_xy(16, 16);
+        tiles.grow_z(2, proto);
+        world.tiles = Some(tiles.clone());
+        world.bindings = tiles.bindings.clone();
+        let grid = world.grid.get_mut();
+        grid.dimensions = (16, 16, 2);
+        grid.positions.tiles = Some(tiles.clone());
+        grid.turfs.clear();
+        world.contents.get_mut().tiles = Some(tiles.clone());
+        let slot = world.globals.get_mut().len();
+        world.globals.get_mut().push(Val { tag: 0x28, data: watcher_list });
+        if let Err(pos) = world.global_vars.entries.binary_search_by_key(&watcher_name, |e| e.0) {
+            world.global_vars.entries.insert(pos, (watcher_name, slot, 0));
+        }
+        let _binding = vm.exec.bind_world(&vm.world);
+        vm.rebuild_ref_counts();
+        crate::engine::lighting::test_light_call(
+            vm,
+            "rd_light_stack",
+            &[2., 1., 1., 0.].map(Val::num),
+        )
+        .unwrap();
+
+        let holder_class = vm
+            .class_paths
+            .iter()
+            .position(|p| p == "/datum/lighting_object")
+            .expect("lighting_object class in test vm") as u32;
+        let holder_field = vm.alloc_name("lighting_object");
+        let affected_field = vm.alloc_name("affected_turf");
+        let make_holder = |tile: u32| {
+            let h = vm.heap().alloc(holder_class, &[]);
+            vm.heap().set(h, affected_field, Val::object(tile));
+            vm.heap().set(tile, holder_field, Val::object(h));
+            h
+        };
+        let t_z1 = tile_id(2, 2, 1);
+        let t_z2 = tile_id(2, 2, 2);
+        let t_z2_unknown = tile_id(4, 2, 2);
+        let _h1 = make_holder(t_z1);
+        let _h2 = make_holder(t_z2);
+        let _h3 = make_holder(t_z2_unknown);
+        // An unknown datum field on t_z2_unknown forces DM retirement, so HOLDER
+        // must NOT be suppressed on that tile even under native_mode=2.
+        let unknown_field = vm.alloc_name("custom_turf_datum");
+        let extra = vm.heap().alloc(vm.world.default_area, &[]);
+        vm.heap().set(t_z2_unknown, unknown_field, Val::object(extra));
+
+        // Sync cleanup index, then verify native_mode=2 blocks z=1 (HOLDER=1),
+        // suppresses HOLDER on clean t_z2, and keeps HOLDER|UNKNOWN (513) on t_z2_unknown.
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let z1_ob = call(
+            vm,
+            "rd_region_obligations",
+            &[1., 1., 1., 16., 16., 0., 2.].map(Val::num),
+        )
+        .unwrap();
+        let z2_ob = call(
+            vm,
+            "rd_region_obligations",
+            &[2., 1., 1., 16., 16., 0., 2.].map(Val::num),
+        )
+        .unwrap();
+        assert_eq!(vm.lists().items(field(vm, z1_ob, "rows").data).len(), 1);
+        let z2_rows = vm.lists().items(field(vm, z2_ob, "rows").data);
+        assert_eq!(z2_rows.len(), 1);
+        let row = vm.lists().items(z2_rows[0].data);
+        assert_eq!(row[0], Val::object(t_z2_unknown));
+        assert_eq!(row[1], Val::num(513.));
+        vm.heap().set(t_z2_unknown, unknown_field, Val::null());
+        vm.heap().set(t_z2_unknown, holder_field, Val::null());
+
+        // Self-signal on a clean turf on z=2: scrub removes it from level.fields
+        // and updates cleanup::Index in place.
+        let t_sig = tile_id(3, 2, 2);
+        let listen = vm.alloc_name("_listen_lookup");
+        let sig_list = vm.lists().create(vec![], false);
+        vm.lists().set(sig_list, Val { tag: 6, data: vm.alloc_name("atom_entered") }, Val::object(t_sig));
+        vm.heap().set(t_sig, listen, Val { tag: 0x28, data: sig_list });
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let scrub = call(
+            vm,
+            "rd_region_scrub_safe_signals",
+            &[2., 1., 1., 16., 16., 5000.].map(Val::num),
+        )
+        .unwrap();
+        assert_eq!(field(vm, scrub, "scrubbed"), Val::num(1.));
+        assert_eq!(vm.heap().get(t_sig, listen).unwrap_or_else(Val::null), Val::null());
+        // Cleanup index is already synced (in-place removal left 0 pending work).
+        assert_eq!(call(vm, "rd_cleanup_sync", &[]).unwrap(), Val::num(1.));
+        let z2_after = call(
+            vm,
+            "rd_region_obligations",
+            &[2., 1., 1., 16., 16., 0., 2.].map(Val::num),
+        )
+        .unwrap();
+        assert!(vm.lists().items(field(vm, z2_after, "rows").data).is_empty());
+    });
+}
+
+#[test]
+fn movable_probe_allows_obj_stop_processing_in_dtor_and_overlay_stats_in_ctor() {
+    use crate::engine::level::bridge::movable_unload::validate_probe_report;
+    with_tiles(|vm, _, _| {
+        let make_report = |entries: &[(&str, &str, &str, i32)]| {
+            let mut rows = Vec::with_capacity(entries.len());
+            for &(target, member, site, line) in entries {
+                let row = vm.lists().create(
+                    vec![
+                        Val { tag: 0x06, data: vm.alloc_name(target) },
+                        Val { tag: 0x06, data: vm.alloc_name(member) },
+                        Val { tag: 0x06, data: vm.alloc_name(site) },
+                        Val::num(line as f32),
+                    ],
+                    false,
+                );
+                rows.push(Val { tag: 0x28, data: row });
+            }
+            let other = vm.lists().create(rows, false);
+            let report = vm.lists().create(vec![], false);
+            vm.lists().set(
+                report,
+                Val { tag: 0x06, data: vm.alloc_name("other") },
+                Val { tag: 0x28, data: other },
+            );
+            Val { tag: 0x28, data: report }
+        };
+
+        let dtor_ok = make_report(&[
+            ("/datum/controller/subsystem/processing/obj", "processing", "/obj/Destroy", 69),
+            ("/datum/controller/subsystem/processing/obj", "currentrun", "/obj/Destroy", 69),
+            ("/list", "list", "/obj/Destroy", 69),
+            ("/list", "list", "/atom/Destroy", 172),
+        ]);
+        assert!(validate_probe_report(vm, dtor_ok, false).is_ok());
+        assert!(validate_probe_report(vm, dtor_ok, true).is_err());
+
+        let ctor_overlay = make_report(&[
+            ("/mutable_appearance", "<new>", "/proc/fast_emissive_blocker", 39),
+            ("/list", "list", "/atom/proc/add_overlay", 86),
+        ]);
+        assert!(validate_probe_report(vm, ctor_overlay, true).is_ok());
+
+        let dtor_bad = make_report(&[("/list", "list", "/datum/proc/UnregisterSignal", 42)]);
+        assert!(validate_probe_report(vm, dtor_bad, false).is_err());
+    });
+}
+
+#[test]
+fn wp255_native_deletion_paths_keep_holder_index_and_live_counts_consistent() {
+    with_tiles(|vm, _, _| {
+        let frame = vm.standalone_frame(WORLD, 0);
+        let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+        let datum_class = vm.class_paths.iter().position(|p| p == "/datum").unwrap() as u32;
+        let shared = Val::object(vm.heap().alloc(datum_class, &[]));
+        let tag_field = vm.alloc_name("wp262_ref");
+        let base_atoms = vm.heap().live_atom_count();
+
+        // 1. Bulk-deleted movables (delete_movable -> tombstone) decrement live_atom_count
+        //    and mark dead_holders[1] so HolderTable compacts them out without overflowing.
+        for i in 0..160u32 {
+            let m = vm.heap().alloc(obj_class, &[(tag_field, shared)]);
+            let tile = tile_id((i % 16) as u16 + 1, (i / 16) as u16 + 1, 1);
+            crate::runtime::state::set_loc(&frame, m, Val::object(tile));
+            assert_eq!(vm.heap().live_atom_count(), base_atoms + 1);
+            vm.delete_movable(&frame, m);
+            assert_eq!(vm.heap().live_atom_count(), base_atoms);
+            assert_eq!(vm.world.ref_counts.borrow().object(m), 0);
+        }
+        let live_holder = vm.heap().alloc(obj_class, &[(tag_field, shared)]);
+        let holders = vm.world.ref_counts.borrow().holders_for(&[shared]);
+        assert!(holders.overflow.is_empty(), "bulk-deleted movables should compact out of HolderTable");
+        assert!(holders.objects.contains(&live_holder));
+
+        // 2. collect_ordinary_batch marks dead_holders[0] so temporary lists also compact
+        //    out of HolderTable without overflowing across repeated <=64-list batches.
+        let mut di = Vec::new();
+        let mut da = Vec::new();
+        for _ in 0..4 {
+            let mut batch = Vec::with_capacity(50);
+            for _ in 0..50 {
+                batch.push(vm.lists().create(vec![shared], false));
+            }
+            assert_eq!(vm.lists().collect_ordinary_batch(&batch, &mut di, &mut da), 50);
+        }
+        let live_list = vm.lists().create(vec![shared], false);
+        let holders = vm.world.ref_counts.borrow().holders_for(&[shared]);
+        assert!(holders.overflow.is_empty(), "batch-collected lists should compact out of HolderTable");
+        assert!(holders.lists.contains(&live_list));
+        assert!(holders.objects.contains(&live_holder));
+
+        // 3. rd_region_scrub_safe_signals collapsing a 2-element listener list into 1 sole
+        //    surviving datum records Holder::List(tl_id) so HolderTable tracks the promoted datum.
+        let tile = tile_id(4, 4, 1);
+        let target_obj = vm.heap().alloc(datum_class, &[]);
+        let survivor = Val::object(vm.heap().alloc(datum_class, &[]));
+        let sig = Val { tag: 0x06, data: vm.alloc_name("wp262_sig") };
+        let listen_f = vm.alloc_name("_listen_lookup");
+        let sigproc_f = vm.alloc_name("_signal_procs");
+
+        let pair_list = vm.lists().create(vec![Val::object(tile), survivor], false);
+        let target_lookup = vm.lists().create(vec![], false);
+        vm.lists().set(target_lookup, sig, Val { tag: 0x28, data: pair_list });
+        vm.heap().set(target_obj, listen_f, Val { tag: 0x28, data: target_lookup });
+
+        let tile_procs = vm.lists().create(vec![sig], false);
+        let tile_sigprocs = vm.lists().create(vec![], false);
+        vm.lists().set(tile_sigprocs, Val::object(target_obj), Val { tag: 0x28, data: tile_procs });
+        vm.heap().set(tile, sigproc_f, Val { tag: 0x28, data: tile_sigprocs });
+
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let scrub = call(vm, "rd_region_scrub_safe_signals", &[1., 1., 1., 16., 16., 5000.].map(Val::num)).unwrap();
+        assert_eq!(field(vm, scrub, "scrubbed"), Val::num(1.));
+        assert_eq!(vm.lists().get(target_lookup, sig), Some(survivor));
+        let surv_holders = vm.world.ref_counts.borrow().holders_for(&[survivor]);
+        assert!(surv_holders.lists.contains(&target_lookup));
+        // Deleting the promoted survivor via del() must scrub target_lookup cleanly.
+        vm.delete_object(&frame, survivor, 0).unwrap();
+        assert_eq!(vm.lists().get(target_lookup, sig), Some(Val::null()));
+    });
+}

@@ -1585,7 +1585,7 @@ impl Frame {
     }
 
     pub(crate) fn world_contents_len(&self) -> usize {
-        self.world_atoms().count()
+        self.heap().live_atom_count()
     }
 
     pub(crate) fn world_contents_index(&self, key: Val) -> Val {

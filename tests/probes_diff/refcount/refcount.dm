@@ -205,10 +205,30 @@ var/global/datum/rc_global
 	M |= e
 	return "[a]|[b]|[c]|[refcount(e)]"
 
+/proc/rc_make_list(datum/d)
+	var/list/L = list()
+	L += d
+	return L
+
+/proc/rc_consume_returned(datum/d)
+	var/seen = 0
+	for(var/x in rc_make_list(d))
+		if(x == d)
+			seen++
+	var/n = length(rc_make_list(d))
+	return "[seen]|[n]"
+
+/proc/t24()
+	var/datum/d = new
+	var/a = rc_consume_returned(d)
+	var/b = refcount(d)
+	var/c = length(rc_make_list(d))
+	return "[a]|[b]|[c]|[refcount(d)]"
+
 /world
 	maxx = 2
 	maxy = 2
 	maxz = 1
 
 /world/New()
-	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\nT14=[t14()]\nT15=[t15()]\nT16=[t16()]\nT17=[t17()]\nT18=[t18()]\nT19=[t19()]\nT20=[t20()]\nT21=[t21()]\nT22=[t22()]\nT23=[t23()]\n", "oracle_refcount.txt")
+	text2file("T1=[t1()]\nT2=[t2()]\nT3=[t3()]\nT4=[t4()]\nT5=[t5()]\nT6=[t6()]\nT7=[t7()]\nT8=[t8()]\nT9=[t9()]\nT10=[t10()]\nT11=[t11()]\nT12=[t12()]\nT13=[t13()]\nT14=[t14()]\nT15=[t15()]\nT16=[t16()]\nT17=[t17()]\nT18=[t18()]\nT19=[t19()]\nT20=[t20()]\nT21=[t21()]\nT22=[t22()]\nT23=[t23()]\nT24=[t24()]\n", "oracle_refcount.txt")

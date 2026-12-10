@@ -1367,11 +1367,11 @@ impl<'a> Vm<'a> {
     #[inline(never)]
     fn scrub_frame_after_hard_delete(&self, f: &mut Frame, stack: &mut [Val], del_epoch: &mut u64) -> bool {
         let now = self.exec.hard_delete_epoch.get();
-        let base = self.exec.hard_delete_base.get();
-        let recent = self.exec.recent_hard_deletes.borrow();
-        let start = del_epoch.saturating_sub(base) as usize;
-        let slice = &recent[start.min(recent.len())..];
-        let src_dead = super::spatial::scrub_frame_vals(f, stack, slice);
+        let src_dead = self.exec.with_hard_deletes_since(*del_epoch, |vals, tiles| {
+            super::spatial::scrub_frame_matching(f, stack, |v| {
+                super::spatial::matches_delete_log(vals, tiles, v)
+            })
+        });
         *del_epoch = now;
         src_dead
     }
@@ -1724,7 +1724,7 @@ impl<'a> Vm<'a> {
                                 }
                                 self.call_frame(proc, nargs, depth + 1, builtin, f)?;
                                 if self.exec.suspended.get() {
-                                    self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(builtin));
+                                    self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(builtin), *del_epoch);
                                     return Ok(Outcome::Yielded);
                                 }
                             }
@@ -1877,7 +1877,7 @@ impl<'a> Vm<'a> {
                         }
                     }
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj));
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::PushConst(obj), *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     if replaced_turf && let Some(tiles) = self.world.tiles.as_deref() {
@@ -2489,7 +2489,7 @@ impl<'a> Vm<'a> {
                         temporary_argument = Some(TemporaryArgument { call_pc, after, id, len, proc });
                     }
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     // BOTH 0x29 (Call) and 0x2a (CallStatement) leave a result on the
@@ -2515,7 +2515,7 @@ impl<'a> Vm<'a> {
                         None => return Err("bad proc".into()),
                     };
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
@@ -2543,7 +2543,7 @@ impl<'a> Vm<'a> {
                         };
                         out = self.call_frame_args(pidx, argv, depth + 1, f.src, f)?;
                         if self.exec.suspended.get() {
-                            self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                            self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag, *del_epoch);
                             return Ok(Outcome::Yielded);
                         }
                         f.flag = self.truthy(&out);
@@ -2572,14 +2572,14 @@ impl<'a> Vm<'a> {
                                 return Ok(Outcome::Done(f.dot));
                             }
                             if self.exec.suspended.get() {
-                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag, *del_epoch);
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
                         } else if let Some(result) = self.client_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.exec.suspended.get() {
-                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag, *del_epoch);
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
@@ -2589,7 +2589,7 @@ impl<'a> Vm<'a> {
                         } else if let Some(result) = self.atom_builtin(name, f.src, &argv, f, depth) {
                             out = result?;
                             if self.exec.suspended.get() {
-                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag);
+                                self.suspend_frame(words, pc, stack, f, ResumeAction::PushSetFlag, *del_epoch);
                                 return Ok(Outcome::Yielded);
                             }
                             f.flag = self.truthy(&out);
@@ -2616,7 +2616,7 @@ impl<'a> Vm<'a> {
                     let argv = pop_frame_args(stack, argc);
                     let r = self.call_frame_args(pid, argv, depth + 1, Val::null(), f)?;
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
@@ -3409,7 +3409,7 @@ impl<'a> Vm<'a> {
                     // Enter/Exit/Cross checks all run (checked against dd.exe).
                     let moved = self.call_hook(from, "Move", move_args, f, depth)?;
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Discard);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Discard, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     f.flag = self.truthy(&moved);
@@ -4559,7 +4559,7 @@ impl<'a> Vm<'a> {
                         // call(object, "name")(): a virtual call by name on the receiver.
                         out = self.invoke(Var::DynamicProc(name.data), argv, f, depth, None, Some(recv))?;
                         if self.exec.suspended.get() {
-                            self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                            self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                             return Ok(Outcome::Yielded);
                         }
                         stack.push(out);
@@ -4584,7 +4584,7 @@ impl<'a> Vm<'a> {
                     if let Some(i) = found {
                         out = self.call_frame_args(i, argv, depth + 1, recv, f)?;
                         if self.exec.suspended.get() {
-                            self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                            self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                             return Ok(Outcome::Yielded);
                         }
                     } else {
@@ -4664,7 +4664,7 @@ impl<'a> Vm<'a> {
                         None => return Err("bad proc".into()),
                     };
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
@@ -4684,7 +4684,7 @@ impl<'a> Vm<'a> {
                         _ => return Err(self.missing_call_selector(f, receiver)),
                     };
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(result);
@@ -5259,7 +5259,7 @@ impl<'a> Vm<'a> {
                     let argv = self.bind_arglist(pid, lst, f)?;
                     let r = self.call_frame(pid, argv, depth + 1, Val::null(), f)?;
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
@@ -5576,6 +5576,8 @@ impl<'a> Vm<'a> {
                         self.vis_clear(owner, side);
                     } else if v.tag == 0x28 && self.list_has_mutation_protocol(v.data) {
                         self.list_method("Cut", v.data, &[], f)?;
+                    } else if v.tag == 0x28 && self.lists().is_alist(v.data) {
+                        return Err("bad del".into());
                     } else if v.tag == 0x28 && self.ordinary_list(v.data) {
                         // A killed list drops its item/assoc buffers immediately.
                         // The id is not recycled, so stale values and weakrefs
@@ -5583,6 +5585,11 @@ impl<'a> Vm<'a> {
                         self.lists().kill(v.data);
                         self.scrub_deleted_refs(&[v]);
                         self.settle_zero_queue_in_frame(f, stack);
+                    } else if v.tag == PIXELS {
+                        if self.delete_icon(v.data) {
+                            self.exec.record_hard_deletes(&[v]);
+                            self.scrub_untracked_refs(|val| val == v);
+                        }
                     } else if matches!(v.tag, 0x06 | 0x2A | 0x20 | 0x08..=0x0B) {
                         // del of a number, text or typepath (OPCODES 0x00c; dd.exe,
                         // probe `worldfix`).
@@ -5731,7 +5738,7 @@ impl<'a> Vm<'a> {
                     let pid = self.exec.cur_proc.get();
                     let r = self.call_frame(pid, Vec::new(), depth + 1, f.src, f)?;
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
@@ -5750,7 +5757,7 @@ impl<'a> Vm<'a> {
                     let pid = self.exec.cur_proc.get();
                     let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
@@ -6167,7 +6174,7 @@ impl<'a> Vm<'a> {
                     let argv = self.bind_arglist(pid, list, f)?;
                     let r = self.call_frame(pid, argv, depth + 1, f.src, f)?;
                     if self.exec.suspended.get() {
-                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push);
+                        self.suspend_frame(words, pc, stack, f, ResumeAction::Push, *del_epoch);
                         return Ok(Outcome::Yielded);
                     }
                     stack.push(r);
