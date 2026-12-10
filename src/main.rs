@@ -2808,13 +2808,14 @@ pub(crate) fn start_builder_world(ticks: u64) -> Result<(), String> {
     let mut process = env::args();
     while let Some(arg) = process.next() {
         match arg.as_str() {
-            "--listen" | "--boot-max-rss-mib" | "--boot-wall-limit" => {
+            "--listen" | "--boot-max-rss-mib" | "--boot-wall-limit" | "--jobs" | "--until-mc" | "--serve" => {
                 process.next();
             }
+            "--boot" => {}
             _ => args.push(arg),
         }
     }
-    args.extend(["--boot", "--until-mc", "400000", "--serve"].map(String::from));
+    args.extend(["--jobs", "1", "--boot", "--until-mc", "400000", "--serve"].map(String::from));
     args.push(ticks.to_string());
     std::thread::Builder::new()
         .name("rustyond-builder".to_string())
@@ -2845,8 +2846,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     #[cfg(feature = "vm-counters")]
     vm_counters::initialize();
     let started = std::time::Instant::now();
-    let mut tick_report = metrics::Reporter::from_env();
-    let mut census = engine::memory::Census::from_env();
+    let is_builder = engine::handover::is_builder();
+    let mut tick_report = (!is_builder).then(metrics::Reporter::from_env).flatten();
+    let mut census = (!is_builder).then(engine::memory::Census::from_env).flatten();
     let args: Vec<String> = world_args();
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);

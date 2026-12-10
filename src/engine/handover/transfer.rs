@@ -4301,6 +4301,7 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         heap.replace(id, class, &[(type_field, kind), (loc_field, area_value)]);
         f.world.dir_set.init_image_family(id, class);
         f.world.light_turf_replaced(id);
+        f.world.liquid_turf_replaced(id);
         f.world.note_mutation(MapMutation::Visual(id));
         replaced_turfs.push(id);
     }

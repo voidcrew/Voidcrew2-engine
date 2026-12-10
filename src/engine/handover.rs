@@ -1175,6 +1175,7 @@ mod tests {
         let name_id = vm.alloc_name(name);
         let world = Rc::get_mut(&mut vm.world).unwrap();
         let slot = world.globals.get_mut().len();
+        crate::runtime::refcount::counted::track_replace(&world.ref_counts, None, Some(initial));
         world.globals.get_mut().push(initial);
         world.global_vars.entries.push((name_id, slot, 0));
         slot
@@ -1734,6 +1735,222 @@ mod tests {
             let items = vm.lists().items(t5_srcs.data);
             assert_eq!(items.len(), 1);
             assert_eq!(vm.string_of(items[0].data), expected_ref);
+
+            let _ = std::fs::remove_file(&tmp);
+            let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
+        });
+    }
+
+    #[test]
+    fn installed_ruin_unload_leaves_holder_index_live_counts_and_stores_clean() {
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 12, 12, 2);
+            let listen_id = vm.alloc_name("_listen_lookup");
+            let sig_procs_id = vm.alloc_name("_signal_procs");
+            let held_field = vm.alloc_name("held_ruin_obj");
+            let shared_field = vm.alloc_name("shared_ext_ref");
+            let turf_datum_field = vm.alloc_name("turf_owned_datum");
+            let owned_list_field = vm.alloc_name("owned_list_ref");
+            let default_turf = vm.world.default_turf;
+            let default_area = vm.world.default_area;
+            Rc::get_mut(&mut vm.world).unwrap().class_var_order[default_turf as usize]
+                .push(turf_datum_field);
+
+            // Outside holders in the live world before mark:
+            let reg_list = vm.lists().create(Vec::new(), false);
+            add_global(vm, "unload_test_reg", Val { tag: LIST, data: reg_list });
+            let z1_list = vm.lists().create(Vec::new(), false);
+            let z2_list = vm.lists().create(Vec::new(), false);
+            let z_outer = vm.lists().create(
+                vec![Val { tag: LIST, data: z1_list }, Val { tag: LIST, data: z2_list }],
+                false,
+            );
+            add_global(vm, "unload_z_reg", Val { tag: LIST, data: z_outer });
+            let ext_holder = vm.heap().alloc(0, &[]);
+            add_global(vm, "unload_ext_holder", Val::object(ext_holder));
+            let shared_ext = vm.heap().alloc(0, &[]);
+            add_global(vm, "unload_shared_ext", Val::object(shared_ext));
+
+            // Pre-existing listener on ext_holder._listen_lookup["sig_u"] to exercise 1 -> 2 merge.
+            let pre_listener = vm.heap().alloc(0, &[]);
+            let sig_u = Val { tag: 0x06, data: vm.alloc_string("sig_u".to_owned()) };
+            let ext_lookup = vm.lists().create(Vec::new(), false);
+            vm.lists().set(ext_lookup, sig_u, Val::object(pre_listener));
+            vm.heap().set(ext_holder, listen_id, Val { tag: LIST, data: ext_lookup });
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            let rect_b = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+
+            // Build a 2x1 ruin at (2,2,1)..(3,2,1):
+            // - t0 (2,2,1): replaced turf in ruin_area holding simple_obj (bulk-delete eligible) + turf_datum
+            // - t1 (3,2,1): replaced turf in ruin_area holding complex_obj (registered in outside lists/fields/signals/z-list)
+            let t0 = tile_id(2, 2, 1);
+            let t1 = tile_id(3, 2, 1);
+            let ruin_area = vm.heap().alloc(default_area, &[]);
+            set_loc(&f, t0, Val::object(ruin_area));
+            set_loc(&f, t1, Val::object(ruin_area));
+
+            let simple_obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, simple_obj, Val::object(t0));
+            vm.heap().set(simple_obj, shared_field, Val::object(shared_ext));
+
+            let turf_datum = vm.heap().alloc(0, &[]);
+            vm.heap().set(t0, turf_datum_field, Val::object(turf_datum));
+
+            let complex_obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, complex_obj, Val::object(t1));
+            let owned_list = vm.lists().create(vec![Val::object(turf_datum)], false);
+            vm.heap().set(complex_obj, owned_list_field, Val { tag: LIST, data: owned_list });
+
+            // Outside registrations pointing at complex_obj:
+            vm.lists().append(reg_list, &[Val::object(complex_obj)], &[]);
+            vm.lists().append(z1_list, &[Val::object(complex_obj)], &[]);
+            vm.heap().set(ext_holder, held_field, Val::object(complex_obj));
+            let promoted_b = vm.lists().create(vec![Val::object(pre_listener), Val::object(complex_obj)], false);
+            vm.lists().set(ext_lookup, sig_u, Val { tag: LIST, data: promoted_b });
+            let sp_outer = vm.lists().create(Vec::new(), false);
+            let sp_inner = vm.lists().create(Vec::new(), false);
+            vm.lists().set(sp_inner, sig_u, Val { tag: 0x26, data: 0 });
+            vm.lists().set(sp_outer, Val::object(complex_obj), Val { tag: LIST, data: sp_inner });
+            vm.heap().set(ext_holder, sig_procs_id, Val { tag: LIST, data: sp_outer });
+
+            // Register native lighting receiver/source on builder ruin.
+            crate::engine::lighting::bridge::handover_install(
+                &cx,
+                &[t0, t1],
+                &[t0, t1],
+                &[(t0, [3.0, 1.0, 1.0, 1.0, 1.0, 1.0, 360.0, 0.0, 0.0, 0.0])],
+            );
+
+            let tmp = std::env::temp_dir().join(format!("wp264_ho_unload_{}.capture", std::process::id()));
+            let tmp_str = tmp.to_string_lossy().into_owned();
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_b),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let cap_rep: Value = serde_json::from_str(&call_text(transfer::capture(&cx, &[cap_spec]), &cx)).unwrap();
+            assert_eq!(cap_rep["objects"], 6, "unexpected capture count: {cap_rep}");
+
+            // Clear ext_holder.held_field before installing into live z=2 so set_if_empty succeeds cleanly.
+            vm.heap().set(ext_holder, held_field, Val::null());
+
+            let tiles = vm.world.tiles.as_ref().unwrap().clone();
+            let base_tiles = tiles.live_tile_count();
+            let base_atoms = vm.heap().live_atom_count();
+
+            let rules = api::make_list(
+                &cx,
+                &[
+                    api::make_assoc(&cx, &[("kind", api::make_text(&cx, "list")), ("global", api::make_text(&cx, "unload_test_reg")), ("action", api::make_text(&cx, "append_unique"))]),
+                    api::make_assoc(&cx, &[("kind", api::make_text(&cx, "list")), ("path_prefix", api::make_text(&cx, "g:unload_z_reg")), ("action", api::make_text(&cx, "z_indexed_append_unique"))]),
+                    api::make_assoc(&cx, &[("kind", api::make_text(&cx, "field")), ("field", api::make_text(&cx, "held_ruin_obj")), ("action", api::make_text(&cx, "set_if_empty"))]),
+                    api::make_assoc(&cx, &[("kind", api::make_text(&cx, "listen")), ("action", api::make_text(&cx, "signal_merge"))]),
+                    api::make_assoc(&cx, &[("kind", api::make_text(&cx, "sig_procs")), ("action", api::make_text(&cx, "signal_merge"))]),
+                ],
+            );
+            let rect_i = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(5.0), api::make_num(5.0), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            let inst_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("file", api::make_text(&cx, &tmp_str)),
+                    ("rules", rules),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let rep: Value = serde_json::from_str(&call_text(transfer::install(&cx, &[inst_spec]), &cx)).unwrap();
+            assert_eq!(rep["ok"], true, "install failed: {rep}");
+            assert_eq!(rep["refused"], false, "unexpected refusal: {rep}");
+
+            // Check live counts immediately after install (+3 atoms: ruin_area, simple_obj, complex_obj).
+            assert_eq!(tiles.live_tile_count(), base_tiles);
+            assert_eq!(vm.heap().live_atom_count(), base_atoms + 3);
+
+            let it0 = tile_id(5, 5, 2);
+            let it1 = tile_id(6, 5, 2);
+            let inst_area = vm.heap().own(it0, vm.world.loc_id_spatial).unwrap().data;
+            let inst_simple = vm.world.contents.borrow().get(it0)[0];
+            let inst_complex = vm.world.contents.borrow().get(it1)[0];
+            let inst_turf_datum = vm.heap().own(it0, turf_datum_field).unwrap().data;
+            let inst_owned_list = vm.heap().own(inst_complex, owned_list_field).unwrap().data;
+
+            // Verify HolderTable recorded every installed reference (object, list, tile, signal table, z-list).
+            {
+                let counts = vm.world.ref_counts.borrow();
+                assert_eq!(counts.object(inst_simple), 1, "simple movable should have refcount 1 (contents only)");
+                let h_complex = counts.holders_for(&[Val::object(inst_complex)]);
+                assert!(h_complex.lists.contains(&reg_list), "reg_list missing from HolderTable: {h_complex:?}");
+                assert!(h_complex.lists.contains(&z2_list), "z2_list missing from HolderTable: {h_complex:?}");
+                assert!(h_complex.objects.contains(&ext_holder), "ext_holder missing from HolderTable: {h_complex:?}");
+                let h_td = counts.holders_for(&[Val::object(inst_turf_datum)]);
+                assert!(h_td.objects.contains(&it0), "tile holder missing from HolderTable: {h_td:?}");
+                let h_shared = counts.holders_for(&[Val::object(shared_ext)]);
+                assert!(h_shared.objects.contains(&inst_simple), "simple_obj missing as holder of shared_ext: {h_shared:?}");
+            }
+
+            // Now unload the installed ruin via the real planet unload mechanisms:
+            // 1. Native bulk delete for simple_obj (wp255 path).
+            vm.delete_movable(&f, inst_simple);
+            assert_eq!(vm.world.ref_counts.borrow().object(inst_simple), 0);
+
+            // 2. Explicit del() for complex_obj and ruin_area (exercises HolderTable-indexed scrub_deleted_refs).
+            vm.delete_object(&f, Val::object(inst_complex), 0).unwrap();
+            vm.delete_object(&f, Val::object(inst_area), 0).unwrap();
+
+            // 3. Native tile release + lighting/liquid region clear (wp255/wp262 path).
+            let unload_rect = crate::engine::level::Rect { z: 2, x: 5, y: 5, w: 2, h: 1 };
+            vm.world.light_replace_region(unload_rect, true, None);
+            vm.world.liquid_replace_region(unload_rect, true);
+            tiles.replace_rect(unload_rect, Proto { class: default_turf, area: ground_area }, None);
+
+            // 4. Advance tick-boundary collector so zero-ref installed lists and datums reclaim cleanly.
+            vm.now.set(1);
+            vm.collect_tick();
+            vm.now.set(2);
+            vm.collect_tick();
+
+            // Verify ZERO stale references remain in any outside holder or engine store.
+            assert_eq!(tiles.live_tile_count(), base_tiles);
+            assert_eq!(vm.heap().live_atom_count(), base_atoms);
+            assert_eq!(vm.heap().own(ext_holder, held_field), Some(Val::null()));
+            assert!(!vm.lists().items(reg_list).contains(&Val::object(inst_complex)));
+            assert!(!vm.lists().items(z2_list).contains(&Val::object(inst_complex)));
+            let ext_sig_entry = vm.lists().get(ext_lookup, sig_u).unwrap();
+            assert_eq!(ext_sig_entry.tag, LIST);
+            assert!(!vm.lists().items(ext_sig_entry.data).contains(&Val::object(inst_complex)));
+            assert!(vm.lists().get(sp_outer, Val::object(inst_complex)).is_none());
+            assert!(vm.world.contents.borrow().get(it0).is_empty());
+            assert!(vm.world.contents.borrow().get(it1).is_empty());
+            assert_eq!(vm.world.ref_counts.borrow().object(inst_simple), 0);
+            assert_eq!(vm.world.ref_counts.borrow().object(inst_complex), 0);
+            assert_eq!(vm.world.ref_counts.borrow().object(inst_area), 0);
+            assert_eq!(vm.world.ref_counts.borrow().object(inst_turf_datum), 0);
+            assert!(!vm.lists().is_live(inst_owned_list));
+            assert!(vm.heap().class_of(inst_turf_datum).is_none());
+            assert!(!crate::engine::lighting::bridge::handover_receiver(vm, it0));
+            assert!(crate::engine::lighting::bridge::handover_source(vm, it0).is_none());
+
+            // Deleting shared_ext must also succeed cleanly via HolderTable with dead inst_simple compacted/ignored.
+            vm.delete_object(&f, Val::object(shared_ext), 0).unwrap();
+            assert_eq!(vm.world.ref_counts.borrow().object(shared_ext), 0);
 
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
