@@ -61,25 +61,25 @@ impl MapLink {
         if !self.sent_refresh {
             let referenced: std::collections::HashSet<u32> =
                 hud.placements.iter().map(|p| p.appid).collect();
+            let new_ids: std::collections::HashSet<u32> =
+                hud.appearances.iter().map(|(id, _)| *id).collect();
             let mut appearances: Vec<(u32, Vec<u8>)> = self
                 .hud
                 .as_ref()
                 .map(|old| {
                     old.appearances
                         .iter()
-                        .filter(|(id, _)| referenced.contains(id))
+                        .filter(|(id, _)| referenced.contains(id) && !new_ids.contains(id))
                         .cloned()
                         .collect()
                 })
                 .unwrap_or_default();
-            for (id, body) in &hud.appearances {
-                if let Some(slot) = appearances.iter_mut().find(|(old, _)| old == id) {
-                    slot.1 = body.clone();
-                } else {
-                    appearances.push((*id, body.clone()));
-                }
+            if !hud.appearances.is_empty() {
+                appearances.extend(hud.appearances.iter().cloned());
+                appearances.sort_by_key(|(id, _)| *id);
+            } else if !appearances.windows(2).all(|w| w[0].0 <= w[1].0) {
+                appearances.sort_by_key(|(id, _)| *id);
             }
-            appearances.sort_by_key(|(id, _)| *id);
             self.set_hud(Arc::new(WireHud { appearances, ..hud }));
             return true;
         }
@@ -111,19 +111,21 @@ impl MapLink {
         // Only nodes DD emits as op 2 get a fresh animate() list. A replaced
         // UI block also re-adds the trailing item atoms, not just the new UI.
         self.anim_pending.extend(diff.added_ids.iter().copied());
+        fn lookup_sorted<'a>(list: &'a [(u32, Vec<u8>)], appid: u32) -> Option<&'a [u8]> {
+            list.binary_search_by_key(&appid, |(id, _)| *id)
+                .ok()
+                .map(|i| list[i].1.as_slice())
+                .or_else(|| list.iter().find(|(id, _)| *id == appid).map(|(_, b)| b.as_slice()))
+        }
+        let new_apps: std::collections::HashMap<u32, &[u8]> = hud
+            .appearances
+            .iter()
+            .map(|(id, body)| (*id, body.as_slice()))
+            .collect();
         let mut appearances = 0usize;
         for appid in &diff.appids {
-            let new_body = hud
-                .appearances
-                .iter()
-                .find(|(id, _)| id == appid)
-                .map(|(_, body)| body);
-            let old_body = old.as_ref().and_then(|o| {
-                o.appearances
-                    .iter()
-                    .find(|(id, _)| id == appid)
-                    .map(|(_, body)| body)
-            });
+            let new_body = new_apps.get(appid).copied();
+            let old_body = old.as_ref().and_then(|o| lookup_sorted(&o.appearances, *appid));
             if let Some(body) = new_body.filter(|body| Some(*body) != old_body) {
                 match world {
                     Some(world) => self.send_appearance(world, body),
@@ -149,19 +151,17 @@ impl MapLink {
             .map(|old| {
                 old.appearances
                     .iter()
-                    .filter(|(id, _)| referenced.contains(id))
+                    .filter(|(id, _)| referenced.contains(id) && !new_apps.contains_key(id))
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
-        for (id, body) in &hud.appearances {
-            if let Some(slot) = stored_appearances.iter_mut().find(|(old, _)| old == id) {
-                slot.1 = body.clone();
-            } else {
-                stored_appearances.push((*id, body.clone()));
-            }
+        if !hud.appearances.is_empty() {
+            stored_appearances.extend(hud.appearances.iter().cloned());
+            stored_appearances.sort_by_key(|(id, _)| *id);
+        } else if !stored_appearances.windows(2).all(|w| w[0].0 <= w[1].0) {
+            stored_appearances.sort_by_key(|(id, _)| *id);
         }
-        stored_appearances.sort_by_key(|(id, _)| *id);
         self.set_hud(Arc::new(WireHud {
             appearances: stored_appearances,
             ..hud

@@ -202,3 +202,181 @@ fn unviewed_pending_objects_do_not_cause_quadratic_vis_scans() {
     assert!(stack_v_s <= 60, "expected <= 60 view scans across 3 ticks, got {stack_v_s}");
     assert!(stack_v_p <= 60, "expected <= 60 view scans across 3 ticks, got {stack_v_p}");
 }
+
+/// Regression test for `refresh_client_huds` (`span:hud_screens`):
+/// with 60 clients holding 50 screen objects each, mutating 1 screen object per
+/// client must rebuild only those 60 objects (not all 3,000) while producing
+/// byte-identical wire output to a full uncached rebuild.
+#[test]
+fn incremental_hud_refresh_only_rebuilds_changed_screen_objects() {
+    fn run_hud(serial: bool, clear_cache_before_update: bool) -> (Vec<Vec<u8>>, usize, usize, usize) {
+        let mut out_bytes = Vec::new();
+        let mut init_rebuilt = 0;
+        let mut idle_rebuilt = 0;
+        let mut delta_rebuilt = 0;
+        crate::runtime::with_test_vm(|vm| {
+            vm.engine.jobs = crate::engine::jobs::JobSystem::new(4);
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = serial;
+            server.set_world(multi_client_world(2));
+
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let client_class = vm.class_paths.iter().position(|p| p == "/client").unwrap_or(0) as u32;
+            let screen_field = vm.alloc_name("screen");
+            let icon_state_field = vm.alloc_name("icon_state");
+            let state_a = Val { tag: 0x06, data: vm.alloc_name("hud_a") };
+            let state_b = Val { tag: 0x06, data: vm.alloc_name("hud_b") };
+
+            let mut first_screen_objs = Vec::with_capacity(60);
+            for i in 0..60 {
+                let mut screen_items = Vec::with_capacity(50);
+                for j in 0..50 {
+                    let obj = vm.heap().alloc(obj_class, &[
+                        (vm.type_field, Val { tag: 0x3f, data: obj_class }),
+                        (icon_state_field, state_a),
+                    ]);
+                    if j == 0 {
+                        first_screen_objs.push(obj);
+                    }
+                    screen_items.push(Val::object(obj));
+                }
+                let list_id = vm.lists().create(screen_items, false);
+                let vm_client = vm.heap().alloc(client_class, &[
+                    (screen_field, Val { tag: 0x28, data: list_id }),
+                ]);
+                let (mut c, _peer) = loopback_client();
+                c.conn_id = 200 + i as u64;
+                c.key = Some(0x3040_5000 + i as u32);
+                c.phase = Phase::Active;
+                c.sent_refresh = true;
+                c.skin_sent = true;
+                c.res_listed = true;
+                c.vm_client = Some(vm_client);
+                server.push_client(c);
+            }
+
+            // Pass 1: initial build of 60 * 50 = 3,000 screen objects.
+            server.test_hud_objects_rebuilt = 0;
+            if !serial { server.begin_map_tick(vm); }
+            server.refresh_client_huds(vm, &[]);
+            if !serial { server.finish_map_tick(vm); }
+            init_rebuilt = server.test_hud_objects_rebuilt;
+
+            // Pass 2: idle tick, nothing changed.
+            server.test_hud_objects_rebuilt = 0;
+            if !serial { server.begin_map_tick(vm); }
+            server.refresh_client_huds(vm, &[]);
+            if !serial { server.finish_map_tick(vm); }
+            idle_rebuilt = server.test_hud_objects_rebuilt;
+
+            // Pass 3: mutate 1 screen object per client (simulating SSmobs/Life).
+            for &obj in &first_screen_objs {
+                vm.heap().allocated_set(obj, icon_state_field, state_b);
+            }
+            if clear_cache_before_update {
+                for c in &mut server.clients {
+                    c.hud_object_digests.clear();
+                }
+            }
+            server.test_hud_objects_rebuilt = 0;
+            if !serial { server.begin_map_tick(vm); }
+            server.refresh_client_huds(vm, &[]);
+            if !serial { server.finish_map_tick(vm); }
+            delta_rebuilt = server.test_hud_objects_rebuilt;
+
+            out_bytes = server.clients.iter().map(|c| c.out.to_vec()).collect();
+        });
+        (out_bytes, init_rebuilt, idle_rebuilt, delta_rebuilt)
+    }
+
+    let (full_bytes, full_init, full_idle, full_delta) = run_hud(true, true);
+    let (inc_serial, inc_s_init, inc_s_idle, inc_s_delta) = run_hud(true, false);
+    let (inc_par, inc_p_init, inc_p_idle, inc_p_delta) = run_hud(false, false);
+
+    assert_eq!(full_init, 3000);
+    assert_eq!(full_idle, 0);
+    assert_eq!(full_delta, 3000, "uncached baseline rebuilds all 3,000 objects");
+
+    assert_eq!(inc_s_init, 3000);
+    assert_eq!(inc_s_idle, 0);
+    assert_eq!(inc_s_delta, 60, "incremental serial must rebuild only the 60 changed objects");
+    assert_eq!(inc_p_init, 3000);
+    assert_eq!(inc_p_idle, 0);
+    assert_eq!(inc_p_delta, 60, "incremental parallel must rebuild only the 60 changed objects");
+
+    assert_eq!(full_bytes, inc_serial, "incremental serial HUD wire stream must match full rebuild byte-for-byte");
+    assert_eq!(full_bytes, inc_par, "incremental parallel HUD wire stream must match full rebuild byte-for-byte");
+}
+
+/// Regression test for `sync_player_identities`: unchanged mobs must not rebuild
+/// full appearances every tick, while changed mobs rebuild and emit `0x0026`+`0x0009`.
+#[test]
+fn sync_player_identities_skips_unchanged_mobs_and_rebuilds_on_change() {
+    crate::runtime::with_test_vm(|vm| {
+        vm.engine.jobs = crate::engine::jobs::JobSystem::new(4);
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        }).unwrap();
+        server.set_world(multi_client_world(2));
+
+        let mob_class = vm.class_paths.iter().position(|p| p == "/mob").unwrap() as u32;
+        let client_class = vm.class_paths.iter().position(|p| p == "/client").unwrap_or(0) as u32;
+        let mob_field = vm.alloc_name("mob");
+        let icon_state_field = vm.alloc_name("icon_state");
+        let state_a = Val { tag: 0x06, data: vm.alloc_name("mob_a") };
+        let state_b = Val { tag: 0x06, data: vm.alloc_name("mob_b") };
+
+        let mut mobs = Vec::with_capacity(60);
+        for i in 0..60 {
+            let mob = vm.heap().alloc(mob_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: mob_class }),
+                (icon_state_field, state_a),
+            ]);
+            let vm_client = vm.heap().alloc(client_class, &[
+                (mob_field, Val::object(mob)),
+            ]);
+            let (mut c, _peer) = loopback_client();
+            c.conn_id = 300 + i as u64;
+            c.key = Some(0x4050_6000 + i as u32);
+            c.phase = Phase::Active;
+            c.sent_refresh = true;
+            c.skin_sent = true;
+            c.res_listed = true;
+            c.vm_client = Some(vm_client);
+            server.push_client(c);
+            mobs.push(mob);
+        }
+
+        // Tick 1: builds all 60 identities.
+        server.test_identity_rebuilds = 0;
+        crate::sync_player_identities(vm, &mut server, &[]);
+        assert_eq!(server.test_identity_rebuilds, 60);
+        for c in &mut server.clients {
+            c.out.clear();
+        }
+
+        // Tick 2: nothing changed -> zero rebuilds, zero bytes sent.
+        server.test_identity_rebuilds = 0;
+        crate::sync_player_identities(vm, &mut server, &[]);
+        assert_eq!(server.test_identity_rebuilds, 0);
+        assert!(server.clients.iter().all(|c| c.out.is_empty()));
+
+        // Tick 3: 2 mobs change icon_state -> exactly 2 rebuilds and 2 clients emit frames.
+        vm.heap().allocated_set(mobs[5], icon_state_field, state_b);
+        vm.heap().allocated_set(mobs[42], icon_state_field, state_b);
+        server.test_identity_rebuilds = 0;
+        crate::sync_player_identities(vm, &mut server, &[]);
+        assert_eq!(server.test_identity_rebuilds, 2);
+        for (i, c) in server.clients.iter().enumerate() {
+            if i == 5 || i == 42 {
+                assert!(!c.out.is_empty(), "changed mob {i} must send identity update");
+            } else {
+                assert!(c.out.is_empty(), "unchanged mob {i} must emit nothing");
+            }
+        }
+    });
+}

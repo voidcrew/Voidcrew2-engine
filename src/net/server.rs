@@ -777,6 +777,15 @@ struct Client {
     pending_vis_held_len: usize,
     pending_vis_hud_len: usize,
     pending_vis_refresh_seen: bool,
+    /// Per-screen-object digests matching the stored `hud` snapshot (cleared
+    /// when `hud` is replaced directly or after a build with missed ordinals).
+    hud_object_digests: HashMap<u32, u64>,
+    /// Cached `(appid, dir, moved_flag)` of `identity_body` to avoid decoding
+    /// `AppearanceRecord` on every tick and every movement step.
+    identity_meta: Option<(u32, u8, bool)>,
+    /// Cached `(mob, dir, moved, atom_digest)` of the last published live
+    /// own-mob identity.
+    identity_digest: Option<(u32, u8, bool, u64)>,
     map: MapLink,
 }
 
@@ -1129,7 +1138,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, pending_vis_checked_epoch: 0, pending_vis_cache_seen: None, pending_vis_self_seen: None, pending_vis_held_len: 0, pending_vis_hud_len: 0, pending_vis_refresh_seen: false, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, pending_vis_checked_epoch: 0, pending_vis_cache_seen: None, pending_vis_self_seen: None, pending_vis_held_len: 0, pending_vis_hud_len: 0, pending_vis_refresh_seen: false, hud_object_digests: HashMap::new(), identity_meta: None, identity_digest: None, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig, hub: &str) {
@@ -1348,6 +1357,12 @@ impl MapLink {
     }
 
     pub(super) fn set_hud(&mut self, hud: Arc<WireHud>) {
+        let records_changed = self.hud.as_deref().is_none_or(|prev| {
+            prev.placements.len() != hud.placements.len()
+                || prev.placements.iter().zip(&hud.placements).any(|(a, b)| {
+                    a.object_id != b.object_id || a.kind != b.kind || a.ref_id != b.ref_id || a.key != b.key
+                })
+        });
         let mut by_ref = HashMap::with_capacity(hud.placements.len());
         let mut by_object = HashMap::with_capacity(hud.placements.len());
         for &p in &hud.placements {
@@ -1357,7 +1372,9 @@ impl MapLink {
         self.hud = Some(hud);
         self.hud_by_ref = Arc::new(by_ref);
         self.hud_by_object = Arc::new(by_object);
-        self.particles_records_dirty = true;
+        if records_changed {
+            self.particles_records_dirty = true;
+        }
     }
 
     /// Queue DD's `0x0000` quit message: `[reason u16]`, plus the version word
@@ -2691,6 +2708,10 @@ pub struct Server {
     pub(crate) test_vis_pending_client_scans: usize,
     #[cfg(test)]
     pub(crate) test_vis_pending_view_scans: usize,
+    #[cfg(test)]
+    pub(crate) test_hud_objects_rebuilt: usize,
+    #[cfg(test)]
+    pub(crate) test_identity_rebuilds: usize,
     /// What each movable's `particles` currently is on the wire (`flush_particles`).
     particles: Arc<ParticleDefs>,
     /// The VM's particle write count `particles` was built at.
@@ -3674,6 +3695,10 @@ impl Server {
             test_vis_pending_client_scans: 0,
             #[cfg(test)]
             test_vis_pending_view_scans: 0,
+            #[cfg(test)]
+            test_hud_objects_rebuilt: 0,
+            #[cfg(test)]
+            test_identity_rebuilds: 0,
             particles: Default::default(),
             particles_seen: None,
             particles_live: false,
@@ -4008,6 +4033,9 @@ impl Server {
                 .is_none_or(|(old,hud)| world.can_keep_hud(old,hud))).collect();
         for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
             client.pending_vis_checked_epoch = 0;
+            client.hud_object_digests.clear();
+            client.identity_meta = None;
+            client.identity_digest = None;
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
             client.desktop_appid = None;
@@ -4603,6 +4631,10 @@ impl Server {
         dir: u8,
         moved: bool,
     ) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            self.test_identity_rebuilds += 1;
+        }
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
         let body = super::wire::live_mob_appearance(vm, resources, mob, appid, dir, moved, &mut sink);
@@ -4610,6 +4642,44 @@ impl Server {
             self.invalidate_appid(id);
         }
         body
+    }
+
+    /// Whether this connection already holds a live own-mob identity built for
+    /// the exact `(mob, dir, moved, atom_digest)` without needing a rebuild.
+    pub fn identity_matches_digest(
+        &self,
+        connection: u64,
+        mob: u32,
+        dir: u8,
+        moved: bool,
+        digest: u64,
+    ) -> bool {
+        let Some(idx) = self.client_index_by_conn(connection) else {
+            return false;
+        };
+        let c = &self.clients[idx];
+        c.identity_mob == Some(mob)
+            && c.identity_appid.is_some()
+            && c.identity_digest == Some((mob, dir, moved, digest))
+    }
+
+    /// Cache metadata and atom digest for the identity just installed on `connection`.
+    pub fn record_identity_cache(
+        &mut self,
+        connection: u64,
+        mob: u32,
+        appid: u32,
+        dir: u8,
+        moved: bool,
+        digest: u64,
+    ) {
+        if let Some(idx) = self.client_index_by_conn(connection) {
+            let c = &mut self.clients[idx];
+            if c.identity_mob == Some(mob) && c.identity_appid == Some(appid) {
+                c.identity_meta = Some((appid, dir, moved));
+                c.identity_digest = Some((mob, dir, moved, digest));
+            }
+        }
     }
 
     /// The live identity this connection already holds for `mob`: its appid,
@@ -4623,6 +4693,11 @@ impl Server {
             return None;
         }
         let appid = c.identity_appid?;
+        if let Some((meta_appid, dir, moved)) = c.identity_meta
+            && meta_appid == appid
+        {
+            return Some((appid, dir, moved));
+        }
         let (dir, moved) = c.identity_body.as_deref()
             .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
             .map_or((0, false), |record| (record.dir, record.word & 0x200 != 0));
@@ -4653,6 +4728,8 @@ impl Server {
         {
             return false;
         }
+        c.identity_meta = None;
+        c.identity_digest = None;
         if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, body); }
         let c = &mut c.map;
         if c.plan.is_some() {
@@ -4790,26 +4867,56 @@ impl Server {
         self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None, &HashMap::new())
     }
 
+    fn hud_unchanged_objects(client: &Client, obj_digests: &[(u32, u64)]) -> HashSet<u32> {
+        let mut unchanged = HashSet::new();
+        let Some(prev) = client.hud.as_deref() else { return unchanged };
+        if client.hud_object_digests.is_empty() || client.hud_fingerprint.is_none() {
+            return unchanged;
+        }
+        for &(id, digest) in obj_digests {
+            if client.hud_object_digests.get(&id) == Some(&digest)
+                && let Some(old_p) = client.hud_by_object.get(&id)
+                && (prev.appearances.binary_search_by_key(&old_p.appid, |(a, _)| *a).is_ok()
+                    || prev.appearances.iter().any(|(a, _)| *a == old_p.appid))
+            {
+                unchanged.insert(id);
+            }
+        }
+        unchanged
+    }
+
     pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
         self.declare_vm_resources(vm);
-        let clients = self.active_vm_clients();
+        let clients: Vec<(u64, u32, Option<u64>)> = self.clients.iter()
+            .filter(|c| c.phase == Phase::Active)
+            .filter_map(|c| c.vm_client.map(|id| (c.conn_id, id, c.hud.is_some().then_some(c.hud_fingerprint).flatten())))
+            .collect();
         // Each digest reads only the frozen VM, including for a between-tick
         // input flush. Wire plans are needed for publication, not for reading.
         // HUD traces time each individual digest and retain that measurement.
         let parallel = clients.len() > 1 && !self.capture_serial && self.world.is_some()
             && !crate::net::trace("hud");
-        let fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
+        let fingerprints = parallel.then(|| super::wire::hud_fingerprints_with_objects(vm, &clients, &self.link_workers))
             .unwrap_or_default();
-        // active_vm_clients walks links in this same order. A missing frozen
-        // fingerprint retains the ordinary live lookup and publication path.
-        let active = self.clients.iter().filter(|c| c.phase == Phase::Active && c.vm_client.is_some());
-        let dirty = active.zip(&fingerprints).filter_map(|(c, &fp)| {
-            let fp = fp?;
-            (c.hud.is_none() || c.hud_fingerprint != Some(fp)).then_some(c.vm_client?)
-        });
-        let fields = super::wire::prepare_hud_fields(vm, dirty, &self.link_workers);
+        // Collect only the individual screen objects whose digest changed (or are
+        // new) across dirty clients, instead of preparing all ~100 objects per client.
+        let mut dirty_objects = HashSet::new();
+        if parallel {
+            let active = self.clients.iter().filter(|c| c.phase == Phase::Active && c.vm_client.is_some());
+            for (c, fp) in active.zip(&fingerprints) {
+                if let Some(super::wire::HudFingerprintResult::Changed(_, obj_digests)) = fp {
+                    let unchanged = Self::hud_unchanged_objects(c, obj_digests);
+                    for &(id, _) in obj_digests {
+                        if !unchanged.contains(&id) {
+                            dirty_objects.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        let fields = super::wire::prepare_hud_fields_for_objects(vm, dirty_objects, &self.link_workers);
         let mut fingerprints = fingerprints.into_iter();
-        for (conn, client) in clients {
+        for (conn, client, _) in clients {
             self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten(), &fields);
         }
     }
@@ -4820,7 +4927,7 @@ impl Server {
         resources: &[ResourceFile],
         connection: u64,
         client_id: u32,
-        prepared: Option<u64>,
+        prepared: Option<super::wire::HudFingerprintResult>,
         fields: &HashMap<u32, super::wire::PreparedAppearanceFields>,
     ) -> bool {
         let Some(idx) = self.client_index_by_conn(connection) else {
@@ -4830,8 +4937,10 @@ impl Server {
         // Rebuilding walks every screen atom and its overlays; skip it while
         // nothing the snapshot is built from changed.
         let timing = crate::net::trace("hud").then(Instant::now);
-        let fingerprint = prepared.or_else(|| super::wire::hud_fingerprint(vm, client_id));
+        let prev_fp = self.clients[idx].hud.is_some().then_some(self.clients[idx].hud_fingerprint).flatten();
+        let fp_result = prepared.or_else(|| super::wire::hud_fingerprint_with_objects(vm, client_id, prev_fp));
         let fingerprinted = timing.map(|t| t.elapsed());
+        let fingerprint = fp_result.as_ref().map(super::wire::HudFingerprintResult::screen);
         if self.clients[idx].hud.is_some() && fingerprint.is_some()
             && self.clients[idx].hud_fingerprint == fingerprint
         {
@@ -4840,27 +4949,62 @@ impl Server {
             }
             return true;
         }
+        let obj_digests = match fp_result {
+            Some(super::wire::HudFingerprintResult::Changed(_, objs)) => Some(objs),
+            _ => None,
+        };
+        let unchanged = obj_digests.as_deref()
+            .map(|objs| Self::hud_unchanged_objects(&self.clients[idx], objs))
+            .unwrap_or_default();
         let previous = self.clients[idx].hud.as_deref();
         let missed = vm.icon_store.missed_ordinals();
         let built = Instant::now();
-        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous, fields);
-        self.clients[idx].publish(|link| link.vis_full = true);
+        let mut rebuilt = 0usize;
+        let (hud, recycled) = world.hud_from_vm_incremental(
+            vm, resources, client_id, previous, fields, &unchanged, &mut rebuilt,
+        );
+        #[cfg(test)]
+        {
+            self.test_hud_objects_rebuilt += rebuilt;
+        }
+        let membership_changed = previous.is_none_or(|prev| {
+            prev.placements.len() != hud.placements.len()
+                || prev.placements.iter().zip(&hud.placements).any(|(a, b)| {
+                    a.object_id != b.object_id || a.kind != b.kind || a.ref_id != b.ref_id
+                })
+        });
+        if membership_changed {
+            self.clients[idx].publish(|link| link.vis_full = true);
+        }
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));
         }
         hud_detail_trace(vm, connection, client_id, &hud);
-        self.clients[idx].hud_fingerprint = fingerprint
-            .filter(|_| vm.icon_store.missed_ordinals() == missed);
+        let complete = vm.icon_store.missed_ordinals() == missed;
+        self.clients[idx].hud_fingerprint = fingerprint.filter(|_| complete);
         let fingerprint = self.clients[idx].hud_fingerprint;
         if self.clients[idx].plan.is_some() { self.clients[idx].publish(move |link| link.hud_fingerprint = fingerprint); }
         for id in recycled {
             self.invalidate_appid(id);
         }
-        if self.clients[idx].hud.is_none() {
+        let ok = if self.clients[idx].hud.is_none() {
             self.set_client_hud(connection, hud)
         } else {
             self.update_client_hud(connection, hud)
+        };
+        if let Some(idx) = self.client_index_by_conn(connection) {
+            if complete && let Some(objs) = obj_digests {
+                let map = &mut self.clients[idx].hud_object_digests;
+                map.clear();
+                map.reserve(objs.len());
+                for (id, digest) in objs {
+                    map.insert(id, digest);
+                }
+            } else {
+                self.clients[idx].hud_object_digests.clear();
+            }
         }
+        ok
     }
 
     /// Replay the VM's `client.images` changes since the last call as
@@ -5368,6 +5512,7 @@ impl Server {
         };
         let client = &mut self.clients[idx];
         client.pending_vis_checked_epoch = 0;
+        client.hud_object_digests.clear();
         if let Some(world) = &mut self.world { client.retain_hud_members(world, &hud, true); }
         if client.plan.is_some() { client.set_hud(Arc::new(hud.clone())); }
         client.publish(move |link| {
@@ -5418,7 +5563,16 @@ impl Server {
         };
         self.reserve_hud_appids(&hud);
         let c = &mut self.clients[idx];
-        c.pending_vis_checked_epoch = 0;
+        let membership_changed = c.hud.as_deref().is_none_or(|prev| {
+            prev.placements.len() != hud.placements.len()
+                || prev.placements.iter().zip(&hud.placements).any(|(a, b)| {
+                    a.object_id != b.object_id || a.kind != b.kind || a.ref_id != b.ref_id
+                })
+        });
+        if membership_changed {
+            c.pending_vis_checked_epoch = 0;
+        }
+        c.hud_object_digests.clear();
         if let Some(world) = &mut self.world { c.retain_hud_members(world, &hud, false); }
         if c.plan.is_some() { c.set_hud(Arc::new(hud.clone())); }
         match self.world.as_ref() {
@@ -9659,14 +9813,21 @@ impl Server {
         };
         let client_id = self.clients[idx].vm_client;
         let identity_appid = self.clients[idx].identity_appid;
+        let cached_meta = self.clients[idx].identity_meta;
         let (view_mode, current_dir) = {
             let Some(world) = self.world.as_ref() else { return };
             // Start from this client's own last appearance, not the shared boot
             // map: the latter would forget a turn back to the boot direction.
             let appid = identity_appid.unwrap_or_else(|| world.player_appid(dir));
-            let current_dir = world.appearance_body(appid)
-                .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
-                .map_or(0, |record| record.dir);
+            let current_dir = if let Some((meta_appid, meta_dir, _)) = cached_meta
+                && meta_appid == appid
+            {
+                meta_dir
+            } else {
+                world.appearance_body(appid)
+                    .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
+                    .map_or(0, |record| record.dir)
+            };
             (world.view_mode, current_dir)
         };
         let moved = step_changes_appearance(current_dir, dir);
@@ -9688,6 +9849,7 @@ impl Server {
         let c = &mut self.clients[idx];
         if c.plan.is_some() { c.step_eye(mob, eye_atom, mob_mapped, dir, eye); }
         c.publish(move |link| link.step_eye(mob,eye_atom,mob_mapped,dir,eye));
+        let missed = vm.icon_store.missed_ordinals();
         let Some(probe) = self.own_mob_body(vm, resources, mob, 0, dir, moved) else {
             return;
         };
@@ -9698,7 +9860,11 @@ impl Server {
         let Some((appid, body)) = self.intern_identity_body(idx, probe) else {
             return;
         };
+        let digest = (vm.icon_store.missed_ordinals() == missed)
+            .then(|| super::wire::atom_appearance_digest(vm, mob));
         let c = &mut self.clients[idx];
+        c.identity_meta = Some((appid, dir, moved));
+        c.identity_digest = digest.map(|d| (mob, dir, moved, d));
         if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, &body); }
         if c.plan.is_some() {
             c.identity_mob = Some(mob);
