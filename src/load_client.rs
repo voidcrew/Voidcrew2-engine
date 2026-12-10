@@ -45,7 +45,9 @@ const HELP: &str = "byond-dmb load-client --connect 127.0.0.1:PORT --clients N -
                        each link) and every timing frame (0x0037) to each player row
   --walk-log PATH      record each timed-walk request and client-observed delay to the next
                        map update / position update as JSON Lines (enables 2 ms polling)
-N is 1..80. Each player holds one guest identity. Output is JSON Lines on stdout.
+  --walk-stagger-ms MS spread clients evenly across MS milliseconds once after wait-file
+                       (default 0, preserves lockstep)
+N is 1..200. Each player holds one guest identity. Output is JSON Lines on stdout.
 Scripts repeat. One command per line. # begins a comment on its own line:
   walk north|south|east|west     turn north|south|east|west
   timed-walk DIR                normal walk with a per-input timestamp in the NDJSON output
@@ -771,6 +773,10 @@ struct Link {
     walk_log: Option<Rc<RefCell<WalkLog>>>,
     pending_walks: VecDeque<PendingWalk>,
     walk_seq: u64,
+    /// One-shot phase offset applied when a client clears its first `wait-file`
+    /// (or before its first walk action if no `wait-file` is present), so a
+    /// cohort spreads across ticks instead of firing all walks in lockstep.
+    walk_stagger: Option<Duration>,
 }
 
 impl Link {
@@ -834,6 +840,7 @@ impl Link {
             walk_log: None,
             pending_walks: VecDeque::new(),
             walk_seq: 0,
+            walk_stagger: None,
         })
     }
 
@@ -1377,8 +1384,16 @@ impl Link {
             let mut advance = true;
             match &script[self.action] {
                 Action::Send(name, typ, body) => {
-                    *stats.attempted.entry(name).or_default() += 1;
-                    self.queue(*typ, body, Some(name))?;
+                    if matches!(*name, "walk" | "timed-walk")
+                        && let Some(stagger) = self.walk_stagger.take()
+                        && !stagger.is_zero()
+                    {
+                        advance = false;
+                        delay = stagger;
+                    } else {
+                        *stats.attempted.entry(name).or_default() += 1;
+                        self.queue(*typ, body, Some(name))?;
+                    }
                 }
                 Action::Click(dx, dy, button, modifiers) => {
                     *stats.attempted.entry("click").or_default() += 1;
@@ -1468,7 +1483,11 @@ impl Link {
                 }
                 Action::WaitFile(path) => {
                     advance = path.is_file();
-                    delay = if advance { Duration::ZERO } else { Duration::from_millis(50) };
+                    delay = if advance {
+                        self.walk_stagger.take().unwrap_or(Duration::ZERO)
+                    } else {
+                        Duration::from_millis(50)
+                    };
                 }
                 Action::Stop => {
                     self.finished_script = true;
@@ -1657,6 +1676,14 @@ impl Player {
     }
 }
 
+fn walk_stagger_delay(id: usize, count: usize, stagger_ms: u64) -> Option<Duration> {
+    if stagger_ms == 0 || count <= 1 {
+        return None;
+    }
+    let ms = (id.saturating_sub(1) as u64).saturating_mul(stagger_ms) / (count as u64);
+    Some(Duration::from_millis(ms))
+}
+
 fn emit(mut value: Value) -> Result<(), String> {
     let unix_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1694,6 +1721,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
     let mut picture_path = None;
     let mut sequence_path = None;
     let mut walk_log_path = None;
+    let mut walk_stagger_ms: u64 = 0;
     let mut timeline = false;
     let mut bodies = false;
     let mut page_scripts = false;
@@ -1729,12 +1757,20 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
             "--picture" => picture_path = Some(PathBuf::from(value)),
             "--sequence" => sequence_path = Some(PathBuf::from(value)),
             "--walk-log" => walk_log_path = Some(PathBuf::from(value)),
+            "--walk-stagger-ms" => {
+                walk_stagger_ms = value
+                    .parse::<u64>()
+                    .map_err(|_| "invalid --walk-stagger-ms")?;
+                if walk_stagger_ms > 60_000 {
+                    return Err("--walk-stagger-ms must be 0..=60000".into());
+                }
+            }
             _ => return Err(format!("unknown option {arg}")),
         }
     }
     let count = clients
-        .filter(|n| (1..=80).contains(n))
-        .ok_or("--clients must be 1..80")?;
+        .filter(|n| (1..=200).contains(n))
+        .ok_or("--clients must be 1..200")?;
     let connect = connect.ok_or("missing --connect")?;
     let addrs: Vec<_> = connect
         .to_socket_addrs()
@@ -1812,6 +1848,7 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), String> {
                     }
                     link.page_scripts = page_scripts;
                     link.walk_log = walk_log.clone();
+                    link.walk_stagger = walk_stagger_delay(id, count, walk_stagger_ms);
                     (Some(link), None)
                 }
                 Err(e) => (None, Some(format!("connect: {e}"))),
@@ -2497,5 +2534,24 @@ mod tests {
         assert_eq!(stats.walks_pos_updated, 5);
         assert_eq!(stats.walks_missed_map, 1);
         assert_eq!(stats.walks_missed_pos, 8);
+    }
+
+    #[test]
+    fn walk_stagger_spreads_clients_evenly_and_preserves_lockstep_at_zero() {
+        assert_eq!(walk_stagger_delay(1, 60, 0), None);
+        assert_eq!(walk_stagger_delay(60, 60, 0), None);
+        assert_eq!(walk_stagger_delay(1, 1, 1000), None);
+        let delays: Vec<u64> = (1..=60)
+            .map(|id| walk_stagger_delay(id, 60, 1000).unwrap().as_millis() as u64)
+            .collect();
+        assert_eq!(delays[0], 0);
+        assert_eq!(delays[30], 500);
+        assert_eq!(delays[59], 983);
+        // Every 50ms tick bucket receives exactly 3 of the 60 clients.
+        let mut buckets = [0usize; 20];
+        for ms in delays {
+            buckets[(ms / 50) as usize] += 1;
+        }
+        assert!(buckets.iter().all(|&n| n == 3), "expected uniform 3 clients/tick, got {buckets:?}");
     }
 }
