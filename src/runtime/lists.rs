@@ -2384,8 +2384,12 @@ mod tests {
                 vals.push(v);
             }
             // Add an unindexed assoc-only key via set_assoc (holder recorded without item).
+            // Give the key one external stored reference so hard-delete runs the HolderTable
+            // path and verifies set_assoc recorded `Holder::List(id)` for the Hashed table.
             let assoc_only_key = Val::object(vm.heap().alloc(0, &[]));
             let assoc_only_val = Val::object(vm.heap().alloc(0, &[]));
+            let holder_field = vm.alloc_name("wp263_ext_ref");
+            let ext_holder = vm.heap().alloc(0, &[(holder_field, assoc_only_key)]);
             lists.set_assoc(id, assoc_only_key, assoc_only_val);
             // Trigger PosIndex on the now non-assoc_only large list.
             let extra_key = Val::object(vm.heap().alloc(0, &[]));
@@ -2393,18 +2397,23 @@ mod tests {
             assert!(lists.pos_index.borrow().contains_key(&id));
 
             // Hard-delete a hashed key, a hashed value, and the set_assoc-only key; HolderTable
-            // must locate `id` and scrub each without leaving dangling refs or underflows.
+            // must locate `id`, scrub each without leaving dangling refs or underflows, and drop
+            // the stale PosIndex when items are nulled.
             let f = vm.standalone_frame(Val::null(), 0);
             vm.delete_object(&f, keys[10], 0).unwrap();
             assert_eq!(vm.world.ref_counts.borrow().object(keys[10].data), 0);
             assert_eq!(vm.world.ref_counts.borrow().object(vals[10].data), 0);
             assert_eq!(lists.get(id, keys[10]), None);
+            assert!(!lists.pos_index.borrow().contains_key(&id));
+            assert!(!lists.contains(id, keys[10]));
 
             vm.delete_object(&f, vals[20], 0).unwrap();
             assert_eq!(vm.world.ref_counts.borrow().object(vals[20].data), 0);
             assert_eq!(lists.get(id, keys[20]), Some(Val::null()));
 
             vm.delete_object(&f, assoc_only_key, 0).unwrap();
+            assert_eq!(vm.heap().get(ext_holder, holder_field), Some(Val::null()));
+            assert_eq!(vm.world.ref_counts.borrow().object(assoc_only_key.data), 0);
             assert_eq!(vm.world.ref_counts.borrow().object(assoc_only_val.data), 0);
             assert_eq!(lists.get(id, assoc_only_key), None);
 
