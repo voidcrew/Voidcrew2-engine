@@ -364,6 +364,42 @@ impl Vm<'_> {
         }
     }
 
+    pub(crate) fn forget_animation_targets_in(&self, rect: crate::engine::level::Rect) {
+        let mut registry = self.world.animations.inner.borrow_mut();
+        if registry.objects.is_empty() && registry.client_matrices.is_empty() && registry.last.is_none() {
+            return;
+        }
+        if !registry.client_matrices.is_empty() {
+            registry.client_matrices.retain(|&id, _| !rect.contains(id));
+        }
+        if registry.last.is_some_and(|(target, _)| rect.contains(target.owner) || rect.contains(target.write))
+            && let Some((target, _)) = registry.last.take()
+            && !rect.contains(target.write)
+        {
+            super::refcount::counted::candidate(&self.world.ref_counts, Val::object(target.write));
+        }
+        if registry.objects.is_empty() {
+            return;
+        }
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        if registry.objects.len() < area {
+            let ids: Vec<u32> = registry.objects.keys().copied().filter(|&id| rect.contains(id)).collect();
+            for id in ids {
+                if let Some(mut anim) = registry.objects.remove(&id) {
+                    clear_steps(&self.world.ref_counts, &mut anim.steps);
+                    registry.dirty.insert(id, UpdateCause::Pruned);
+                }
+            }
+        } else {
+            for id in rect.ids() {
+                if let Some(mut anim) = registry.objects.remove(&id) {
+                    clear_steps(&self.world.ref_counts, &mut anim.steps);
+                    registry.dirty.insert(id, UpdateCause::Pruned);
+                }
+            }
+        }
+    }
+
     /// Opcode 0x129: `animate(object)` stops every animation on the object.
     /// An object that cannot be animated is ignored: the type error belongs to 0x128's
     /// argument parsing, which this opcode skips.

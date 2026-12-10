@@ -5,75 +5,111 @@ use std::collections::{BinaryHeap, HashMap};
 
 type Coords = (i32, i32, i32);
 
-/// Null every value in `f` and `stack` that appears in `dead`, leaving `f.src`
+static HARD_DELETE_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn hard_delete_log_enabled() -> bool {
+    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let limit = *LIMIT.get_or_init(|| {
+        std::env::var("RUSTYOND_HARD_DELETE_LOG")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    });
+    limit > 0 && HARD_DELETE_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < limit
+}
+
+#[inline]
+pub(crate) fn is_tile_outside(v: Val, keep: (u16, u16, u16)) -> bool {
+    if v.tag != 0x29 || !crate::engine::tiles::is_tile(v.data) {
+        return false;
+    }
+    let (x, y, z) = crate::engine::tiles::tile_xyz(v.data);
+    x > keep.0 || y > keep.1 || z > keep.2
+}
+
+#[inline]
+pub(super) fn matches_delete_log(vals: &[(u64, Val)], tiles: &[(u64, (u16, u16, u16))], v: Val) -> bool {
+    vals.iter().any(|&(_, dead)| dead == v)
+        || tiles.iter().any(|&(_, keep)| is_tile_outside(v, keep))
+}
+
+/// Null every value in `f` and `stack` satisfying `pred`, leaving `f.src`
 /// untouched so the caller can detect and abort a frame whose `src` was deleted.
-/// Returns `true` if `f.src` was among `dead`.
-pub(super) fn scrub_frame_vals(f: &mut Frame, stack: &mut [Val], dead: &[Val]) -> bool {
-    let src_dead = dead.contains(&f.src);
+/// Returns `true` if `f.src` satisfied `pred`.
+pub(super) fn scrub_frame_matching(
+    f: &mut Frame,
+    stack: &mut [Val],
+    pred: impl Fn(Val) -> bool,
+) -> bool {
+    let src_dead = pred(f.src);
     for slot in &mut f.locals {
-        if dead.contains(slot) {
+        if pred(*slot) {
             *slot = Val::null();
         }
     }
-    if f.args_list.get().is_none() && f.args.iter().any(|v| dead.contains(v)) {
+    if f.args_list.get().is_none() && f.args.iter().any(|&v| pred(v)) {
         for slot in std::rc::Rc::make_mut(&mut f.args).iter_mut() {
-            if dead.contains(slot) {
+            if pred(*slot) {
                 *slot = Val::null();
             }
         }
     }
-    if dead.contains(&f.usr) {
+    if pred(f.usr) {
         f.usr = Val::null();
     }
-    if dead.contains(&f.dot) {
+    if pred(f.dot) {
         f.dot = Val::null();
     }
-    if dead.contains(&f.aug_rhs) {
+    if pred(f.aug_rhs) {
         f.aug_rhs = Val::null();
     }
-    if dead.contains(&f.cache.get()) {
+    if pred(f.cache.get()) {
         f.cache.set(Val::null());
     }
-    if dead.contains(&f.cache_key.get()) {
+    if pred(f.cache_key.get()) {
         f.cache_key.set(Val::null());
     }
     for iter in &mut f.iters {
         for item in &mut iter.items {
-            if dead.contains(item) {
+            if pred(*item) {
                 *item = Val::null();
             }
         }
     }
     for iter in &mut f.saved_iters {
         for item in &mut iter.items {
-            if dead.contains(item) {
+            if pred(*item) {
                 *item = Val::null();
             }
         }
     }
     if let Some(proc_ref) = f.proc_ref.borrow().as_ref() {
-        if dead.contains(&proc_ref.usr.get()) {
+        if pred(proc_ref.usr.get()) {
             proc_ref.usr.set(Val::null());
         }
-        if dead.contains(&proc_ref.src.get()) {
-            proc_ref.src.set(Val::null());
+        if pred(proc_ref.src.get()) {
+            proc_ref.src.set(Val { tag: 0x22, data: 0 });
         }
     }
     for slot in stack.iter_mut() {
-        if dead.contains(slot) {
+        if pred(*slot) {
             *slot = Val::null();
         }
     }
     src_dead
 }
 
-pub(super) fn scrub_cont(cont: &mut Cont, dead: &[Val]) {
-    scrub_frame_vals(&mut cont.f, &mut cont.stack, dead);
+pub(super) fn scrub_cont_matching(cont: &mut Cont, pred: impl Fn(Val) -> bool) {
+    scrub_frame_matching(&mut cont.f, &mut cont.stack, &pred);
     if let ResumeAction::PushConst(val) = &mut cont.action
-        && dead.contains(val)
+        && pred(*val)
     {
         *val = Val::null();
     }
+}
+
+pub(super) fn scrub_cont(cont: &mut Cont, dead: &[Val]) {
+    scrub_cont_matching(cont, |v| dead.contains(&v));
 }
 
 /// Whether a proc's bytecode unconditionally returns without observable side
@@ -177,7 +213,7 @@ impl Vm<'_> {
         {
             self.world.grid.borrow_mut().dimensions.2 = n as i32;
             if let Some(tiles) = &self.world.tiles {
-                tiles.truncate_z(0);
+                tiles.truncate_z_defer(0, &self.engine.jobs);
             }
             return Ok(());
         }
@@ -215,7 +251,10 @@ impl Vm<'_> {
                     }
                 }
                 self.delete_shrunk_turfs(f, &shrunk);
-                tiles.truncate_z(new_z as u16);
+                tiles.truncate_z_defer(new_z as u16, &self.engine.jobs);
+                let keep = (width as u16, height as u16, new_z as u16);
+                self.exec.record_shrunk_tiles(keep);
+                self.scrub_untracked_refs(|v| is_tile_outside(v, keep));
                 f.world.note_mutation(MapMutation::WorldResized);
                 return Ok(());
             }
@@ -427,6 +466,9 @@ impl Vm<'_> {
             self.delete_shrunk_turfs(f, &removed);
             if new_w < old_w || new_h < old_h {
                 tiles.resize_xy(new_w as u16, new_h as u16);
+                let keep = (new_w as u16, new_h as u16, old_d as u16);
+                self.exec.record_shrunk_tiles(keep);
+                self.scrub_untracked_refs(|v| is_tile_outside(v, keep));
             }
             self.world.set(id, value);
             f.world.note_mutation(MapMutation::WorldResized);
@@ -723,7 +765,7 @@ impl Vm<'_> {
         Ok(())
     }
 
-    fn remove_from_client_screens(&self, f: &Frame, id: u32) {
+    pub(crate) fn remove_from_client_screens(&self, f: &Frame, id: u32) {
         let client_ids: smallvec::SmallVec<[u32; 8]> = {
             let clients = self.vm_clients.borrow();
             if clients.is_empty() {
@@ -814,7 +856,8 @@ impl Vm<'_> {
 
     /// Eagerly null every surviving DM reference to `dead` (objects, killed
     /// lists, expired views). Live-object reads pay zero per-read overhead;
-    /// stored containers are scanned only while a target has stored refcount > 0.
+    /// stored containers are scrubbed via the reverse holder index in O(actual
+    /// holders), falling back to a filtered scan only for overflowed values.
     pub(crate) fn scrub_deleted_refs(&self, dead: &[Val]) {
         if dead.is_empty() {
             return;
@@ -841,6 +884,7 @@ impl Vm<'_> {
             }
         }
         self.lifecycle.scrub_hook_results(dead);
+        self.scrub_proc_refs_matching(|v| dead.contains(&v));
         if let Ok(mut world_fields) = self.world.dynamic_fields.try_borrow_mut() {
             for val in world_fields.values_mut() {
                 if dead.contains(val) {
@@ -871,10 +915,20 @@ impl Vm<'_> {
                 .collect()
         };
         if active.is_empty() {
+            self.world.ref_counts.borrow_mut().forget_holders(dead);
             return;
         }
 
-        // 1. World globals (cheapest: small flat Vec).
+        let log_this = hard_delete_log_enabled();
+        let initial_counts: smallvec::SmallVec<[(Val, u32); 4]> = if log_this {
+            let counts = self.world.ref_counts.borrow();
+            active.iter().map(|&v| (v, counts.stored_count(v))).collect()
+        } else {
+            smallvec::SmallVec::new()
+        };
+        let mut diag_hits: Vec<String> = Vec::new();
+
+        // 1. World globals (cheapest: small flat Vec, independent of world size).
         {
             let mut globals = self.world.globals.borrow_mut();
             for (slot, val) in globals.iter_mut().enumerate() {
@@ -882,6 +936,10 @@ impl Vm<'_> {
                     let old = std::mem::replace(val, Val::null());
                     super::refcount::RefCounts::guard_dirty_global(&self.world.ref_counts, slot);
                     super::refcount::counted::track_remove(&self.world.ref_counts, old);
+                    if log_this {
+                        let name = self.global_name(slot);
+                        diag_hits.push(format!("global[{slot}:{name}]"));
+                    }
                 }
             }
         }
@@ -890,45 +948,284 @@ impl Vm<'_> {
             active.retain(|v| counts.stored_count(*v) > 0);
         }
         if active.is_empty() {
+            if log_this {
+                self.emit_hard_delete_log(&initial_counts, &diag_hits, false, false);
+            }
+            self.world.ref_counts.borrow_mut().forget_holders(dead);
             return;
         }
 
-        // 2. Lists & alists (assoc first, then positional items).
-        self.lists().scrub_deleted(&mut active, |list_id| {
-            self.world.contents.borrow().vis.is_locs_view(list_id)
-        });
-        if active.is_empty() {
-            return;
+        // 2. Reverse-indexed exact holders (O(actual holders), zero turf scaling).
+        let mut holder_set = self.world.ref_counts.borrow().holders_for(&active);
+        let had_overflow = !holder_set.overflow.is_empty();
+        let overflow_tiles = holder_set.overflow_tiles;
+
+        if !holder_set.lists.is_empty() {
+            let list_hits = self
+                .lists()
+                .scrub_deleted_ids(&holder_set.lists, &active, |list_id| {
+                    self.world.contents.borrow().vis.is_locs_view(list_id)
+                });
+            if log_this {
+                for (id, assoc) in list_hits {
+                    let kind = if assoc { "assoc" } else { "items" };
+                    let len = self.lists().len(id);
+                    let owners = self.describe_list_owners(id);
+                    diag_hits.push(format!("list#{id}({kind},len={len}{owners})"));
+                }
+            }
+        }
+        if !holder_set.objects.is_empty() {
+            let mut field_hits = Vec::new();
+            let heap = self.heap();
+            for &owner in &holder_set.objects {
+                heap.find_fields_on(owner, &active, &mut field_hits);
+            }
+            for (owner, field) in field_hits {
+                if log_this {
+                    diag_hits.push(self.describe_field_holder(owner, field));
+                }
+                heap.set(owner, field, Val::null());
+            }
+        }
+        if !holder_set.images.is_empty()
+            && let Some(tiles) = self.world.tiles.as_deref()
+        {
+            tiles.scrub_image_rows_at(&holder_set.images, &active);
+            if log_this {
+                for &idx in &holder_set.images {
+                    diag_hits.push(format!("tile_image#{idx}"));
+                }
+            }
         }
 
-        // 3. Heap objects, bound columns, and sparse tile fields.
-        let mut holders = Vec::new();
-        let heap = self.heap();
-        heap.find_field_holders(&active, &mut holders);
-        for (owner, field) in holders {
-            heap.set(owner, field, Val::null());
+        // 3. Overflow fallback (only for values held in >64 distinct containers).
+        // Even here, tiles and tile bound columns are skipped unless a tile ever
+        // held one of the overflowed targets.
+        if !holder_set.overflow.is_empty() {
+            {
+                let counts = self.world.ref_counts.borrow();
+                holder_set.overflow.retain(|v| counts.stored_count(*v) > 0);
+            }
+            if !holder_set.overflow.is_empty() {
+                self.lists().scrub_deleted(&mut holder_set.overflow, |list_id| {
+                    self.world.contents.borrow().vis.is_locs_view(list_id)
+                });
+            }
+            if !holder_set.overflow.is_empty() {
+                let mut holders = Vec::new();
+                let heap = self.heap();
+                heap.find_field_holders_filtered(
+                    &holder_set.overflow,
+                    holder_set.overflow_tiles,
+                    &mut holders,
+                );
+                for (owner, field) in holders {
+                    if log_this {
+                        diag_hits.push(self.describe_field_holder(owner, field));
+                    }
+                    heap.set(owner, field, Val::null());
+                }
+                let counts = self.world.ref_counts.borrow();
+                holder_set.overflow.retain(|v| counts.stored_count(*v) > 0);
+            }
+            if !holder_set.overflow.is_empty()
+                && holder_set.overflow_tiles
+                && let Some(tiles) = self.world.tiles.as_deref()
+            {
+                tiles.scrub_image_rows(&holder_set.overflow);
+            }
+        }
+
+        if log_this {
+            self.emit_hard_delete_log(&initial_counts, &diag_hits, had_overflow, overflow_tiles);
+        }
+        self.world.ref_counts.borrow_mut().forget_holders(dead);
+    }
+
+    /// Scrub untracked values matching `pred` (such as shrunk `TileMap` tiles
+    /// or deleted `/icon` handles) from every root set, global, live list/alist,
+    /// arena object field, bound column, live tile field, and tile image row.
+    pub(crate) fn scrub_untracked_refs(&self, pred: impl Fn(Val) -> bool + Copy) {
+        if let Some(v) = self.exec.pending_throw.get() && pred(v) {
+            self.exec.pending_throw.set(Some(Val::null()));
+        }
+        if let Some(v) = self.exec.move_obstacle.get() && pred(v) {
+            self.exec.move_obstacle.set(Some(Val::null()));
+        }
+        if let Ok(mut roots) = self.exec.host_roots.try_borrow_mut() {
+            for slot in roots.iter_mut() {
+                if pred(*slot) {
+                    *slot = Val::null();
+                }
+            }
+        }
+        if let Ok(mut roots) = self.exec.counted_roots.try_borrow_mut() {
+            for slot in roots.iter_mut() {
+                if pred(*slot) {
+                    *slot = Val::null();
+                }
+            }
+        }
+        self.lifecycle.scrub_hook_results_matching(pred);
+        self.scrub_proc_refs_matching(pred);
+        if let Ok(mut world_fields) = self.world.dynamic_fields.try_borrow_mut() {
+            for val in world_fields.values_mut() {
+                if pred(*val) {
+                    *val = Val::null();
+                }
+            }
+        }
+        if let Ok(mut pending) = self.pending.try_borrow_mut() {
+            pending.for_each_mut(|task| {
+                for cont in &mut task.frames {
+                    scrub_cont_matching(cont, pred);
+                }
+                if let Some(prompt) = &mut task.prompt {
+                    for choice in &mut prompt.choices {
+                        if pred(*choice) {
+                            *choice = Val::null();
+                        }
+                    }
+                }
+            });
         }
         {
-            let counts = self.world.ref_counts.borrow();
-            active.retain(|v| counts.stored_count(*v) > 0);
+            let mut globals = self.world.globals.borrow_mut();
+            for (slot, val) in globals.iter_mut().enumerate() {
+                if pred(*val) {
+                    let old = std::mem::replace(val, Val::null());
+                    super::refcount::RefCounts::guard_dirty_global(&self.world.ref_counts, slot);
+                    super::refcount::counted::track_remove(&self.world.ref_counts, old);
+                }
+            }
         }
-        if active.is_empty() {
-            return;
+        self.lists().scrub_matching(pred, |list_id| {
+            self.world.contents.borrow().vis.is_locs_view(list_id)
+        });
+        {
+            let mut holders = Vec::new();
+            let heap = self.heap();
+            heap.find_field_holders_matching(pred, true, &mut holders);
+            for (owner, field) in holders {
+                heap.set(owner, field, Val::null());
+            }
         }
-
-        // 4. Rare fallback: interned map-tile image rows.
         if let Some(tiles) = self.world.tiles.as_deref() {
-            tiles.scrub_image_rows(&active);
+            tiles.scrub_image_rows_matching(pred);
         }
     }
 
+    fn scrub_proc_refs_matching(&self, pred: impl Fn(Val) -> bool) {
+        if let Ok(refs) = self.proc_refs.try_borrow() {
+            for weak in refs.iter() {
+                if let Some(proc_ref) = weak.upgrade() {
+                    if pred(proc_ref.usr.get()) {
+                        proc_ref.usr.set(Val::null());
+                    }
+                    if pred(proc_ref.src.get()) {
+                        proc_ref.src.set(Val { tag: 0x22, data: 0 });
+                    }
+                }
+            }
+        }
+    }
+
+    fn describe_field_holder(&self, owner: u32, field: u32) -> String {
+        let field_name = self
+            .world
+            .strings
+            .get(field as usize)
+            .map_or("?", String::as_str);
+        let class_name = self
+            .heap()
+            .class_of(owner)
+            .and_then(|c| self.class_paths.get(c as usize))
+            .map_or("<unknown>", String::as_str);
+        let prefix = if crate::engine::tiles::is_tile(owner) {
+            "tile"
+        } else {
+            "obj"
+        };
+        format!("{prefix}#{owner}({class_name}.{field_name})")
+    }
+
+    fn describe_list_owners(&self, list_id: u32) -> String {
+        let list_val = Val { tag: 0x28, data: list_id };
+        let set = self.world.ref_counts.borrow().holders_for(&[list_val]);
+        let mut parts = Vec::new();
+        for &owner in set.objects.iter().take(3) {
+            let class_name = self
+                .heap()
+                .class_of(owner)
+                .and_then(|c| self.class_paths.get(c as usize))
+                .map_or("<unknown>", String::as_str);
+            parts.push(format!("{class_name}#{owner}"));
+        }
+        for &parent in set.lists.iter().take(3) {
+            parts.push(format!("list#{parent}"));
+        }
+        if !set.overflow.is_empty() {
+            parts.push("overflow".to_owned());
+        }
+        if parts.is_empty() {
+            let globals = self.world.globals.borrow();
+            for (slot, val) in globals.iter().enumerate() {
+                if *val == list_val {
+                    let name = self.global_name(slot);
+                    parts.push(format!("global:{name}"));
+                    if parts.len() >= 3 {
+                        break;
+                    }
+                }
+            }
+        }
+        if parts.is_empty() {
+            String::new()
+        } else {
+            format!(",in=[{}]", parts.join(","))
+        }
+    }
+
+    fn global_name(&self, slot: usize) -> &str {
+        self.world
+            .global_vars
+            .entries
+            .iter()
+            .find(|&&(_, s, _)| s == slot)
+            .and_then(|&(name_id, _, _)| self.world.strings.get(name_id as usize))
+            .map_or("<unnamed>", String::as_str)
+    }
+
+    fn emit_hard_delete_log(
+        &self,
+        initial: &[(Val, u32)],
+        hits: &[String],
+        overflow: bool,
+        overflow_tiles: bool,
+    ) {
+        let counts = self.world.ref_counts.borrow();
+        let targets: Vec<String> = initial
+            .iter()
+            .map(|&(v, before)| {
+                let after = counts.stored_count(v);
+                let kind = counts.describe_value(v);
+                format!("{kind}#{}({before}->{after})", v.data)
+            })
+            .collect();
+        eprintln!(
+            "[hard-delete] targets=[{}] overflow={overflow}(tiles={overflow_tiles}) hits=[{}]",
+            targets.join(", "),
+            hits.join(", ")
+        );
+    }
+
     /// Batch deletion for map shrink (`world.maxx`/`maxy`/`maxz`), avoiding
-    /// per-turf full-heap scans while scrubbing deleted movables and small shrinks.
+    /// per-turf full-heap scans while scrubbing deleted movables and shrunk tiles.
     fn delete_shrunk_turfs(&self, f: &Frame, turfs: &[u32]) {
         if turfs.is_empty() {
             return;
         }
-        let record_tiles = turfs.len() <= 256;
         let mut dead = Vec::new();
         for &turf in turfs {
             f.world.note_mutation(MapMutation::Deleted(turf));
@@ -938,19 +1235,17 @@ impl Vm<'_> {
                 let is_tile_id = crate::engine::tiles::is_tile(id);
                 if let Some(class) = f.heap().class_of(id) {
                     let kind = f.world.class_tags.get(class as usize).copied().unwrap_or(0x20);
-                    if !is_tile_id {
-                        if matches!(kind, 0x08 | 0x09) {
-                            self.remove_from_client_screens(f, id);
-                        }
-                        dead.extend(self.expire_owner_views(id, class, kind));
+                    if !is_tile_id && matches!(kind, 0x08 | 0x09) {
+                        self.remove_from_client_screens(f, id);
                     }
+                    dead.extend(self.expire_owner_views(id, class, kind));
                 }
                 dead.extend(self.forget_object(id));
                 self.image_loc_deleted(f, id);
                 set_loc(f, id, Val::null());
                 f.heap().tombstone(id);
                 f.world.light_deleted(id);
-                if !is_tile_id || record_tiles {
+                if !is_tile_id {
                     dead.push(Val::object(id));
                 }
             }
@@ -991,6 +1286,31 @@ impl Vm<'_> {
         self.builtin_types.borrow_mut().remove(&id);
         self.savefiles.borrow_mut().remove(&id, &self.world.ref_counts);
         expired
+    }
+
+    /// Sparse equivalent of `forget_object` + vis/dir_set scrub across a tile
+    /// rectangle being replaced. Tile ids never inhabit arena-only stores
+    /// (range_members, wire_images, filters proxy owners, regex/db/savefile/builtin),
+    /// and lighting for `rect` is already cleared by `light_replace_region`.
+    pub(crate) fn forget_tile_rect(&self, rect: crate::engine::level::Rect) {
+        self.appearances.borrow_mut().forget_snapshots_in(rect);
+        self.forget_animation_targets_in(rect);
+        self.forget_owned_filters_in(rect);
+        if !self.lifecycle.walks.borrow().is_empty() {
+            self.lifecycle.walks.borrow_mut().retain(|&mover, walk| {
+                !rect.contains(mover) && !(walk.target.tag == 0x29 && rect.contains(walk.target.data))
+            });
+        }
+        self.world.dir_set.forget_rect(rect);
+        self.world.ref_counts.borrow_mut().forget_finalizers_in(rect);
+        let vis_ids = self.world.contents.borrow().vis.ids_in(rect);
+        for id in vis_ids {
+            self.vis_forget(id);
+        }
+        let view_ids: Vec<u32> = self.world.contents.borrow().atom_view_owners().filter(|&id| rect.contains(id)).collect();
+        for id in view_ids {
+            self.contents_view_forget(id);
+        }
     }
 
     pub(crate) fn contents_view_forget(&self, id: u32) -> Option<Val> {
@@ -1622,6 +1942,177 @@ mod tests {
             assert_eq!(vm.refcount(&f, &[], aliased), 1);
             vm.finish_delete(&f, aliased, 0).unwrap();
             assert_eq!(vm.world.globals.borrow()[0], Val::null());
+        });
+    }
+
+    #[test]
+    fn hard_delete_scrubs_indexed_and_overflowed_holders_across_all_containers() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let field = vm.alloc_name("held");
+
+            // 1. Exact reverse-indexed path: object var, positional list, assoc list, alist.
+            let target = Val::object(vm.heap().alloc(0, &[]));
+            let holder_obj = vm.heap().alloc(0, &[]);
+            vm.heap().set(holder_obj, field, target);
+            let pos_list = vm.lists().create(vec![target, Val::num(1.0)], false);
+            let assoc_list = vm.lists().create(vec![], false);
+            vm.lists().set(assoc_list, target, Val::num(42.0));
+            let val_list = vm.lists().create(vec![], false);
+            vm.lists().set(val_list, Val::num(7.0), target);
+            let alist_k = vm.lists().create(vec![], true);
+            vm.lists().set(alist_k, target, Val::num(9.0));
+            let alist_v = vm.lists().create(vec![], true);
+            vm.lists().set(alist_v, Val::num(8.0), target);
+
+            let set = vm.world.ref_counts.borrow().holders_for(&[target]);
+            assert!(set.overflow.is_empty());
+            assert_eq!(set.objects, vec![holder_obj]);
+            assert_eq!(set.lists.len(), 5);
+
+            vm.delete_object(&f, target, 0).unwrap();
+            assert_eq!(vm.heap().get(holder_obj, field), Some(Val::null()));
+            assert_eq!(vm.lists().items(pos_list), vec![Val::null(), Val::num(1.0)]);
+            assert!(vm.lists().get(assoc_list, target).is_none());
+            assert_eq!(vm.lists().get(val_list, Val::num(7.0)), Some(Val::null()));
+            assert!(vm.lists().get(alist_k, target).is_none());
+            assert_eq!(vm.lists().get(alist_v, Val::num(8.0)), Some(Val::null()));
+            assert_eq!(vm.world.ref_counts.borrow().stored_count(target), 0);
+
+            // 2. Overflow path (>128 distinct live holders) without any tile holders.
+            let popular = Val::object(vm.heap().alloc(0, &[]));
+            let mut owners = Vec::new();
+            for _ in 0..130 {
+                let o = vm.heap().alloc(0, &[]);
+                vm.heap().set(o, field, popular);
+                owners.push(o);
+            }
+            let set = vm.world.ref_counts.borrow().holders_for(&[popular]);
+            assert_eq!(set.overflow.as_slice(), &[popular]);
+            assert!(!set.overflow_tiles);
+
+            vm.delete_object(&f, popular, 0).unwrap();
+            for o in owners {
+                assert_eq!(vm.heap().get(o, field), Some(Val::null()));
+            }
+            assert_eq!(vm.world.ref_counts.borrow().stored_count(popular), 0);
+        });
+    }
+
+    #[test]
+    fn client_screen_images_eye_mob_statobj_and_disconnect_scrub_cleanly() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let f = vm.standalone_frame(Val::null(), 0);
+            let field = vm.alloc_name("held");
+            let loc_id = vm.alloc_name("loc");
+            let client = Val::object(vm.heap().alloc(BUILTIN_CLIENT_CLASS, &[]));
+            vm.vm_clients.borrow_mut().push(client.data);
+            vm.init_client_builtin_fields(client);
+
+            let screen_id = vm.field_by_name(client, "screen").expect("client.screen").data;
+            let images_id = vm.field_by_name(client, "images").expect("client.images").data;
+            let movable = Val::object(vm.heap().alloc(4, &[]));
+            let datum = Val::object(vm.heap().alloc(0, &[]));
+            let mob = Val::object(vm.heap().alloc(4, &[]));
+            let img = Val::object(vm.heap().alloc(0, &[(loc_id, movable)]));
+            let holder_obj = vm.heap().alloc(0, &[]);
+            let holder_list = vm.lists().create(vec![client], false);
+
+            vm.lists().append(screen_id, &[movable, datum], &[]);
+            vm.lists().append(images_id, &[img], &[]);
+            vm.set_field_by_name(client, "mob", mob);
+            vm.set_field_by_name(client, "eye", mob);
+            vm.set_field_by_name(client, "statobj", mob);
+            vm.set_field_by_name(mob, "client", client);
+            vm.heap().set(holder_obj, field, client);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = client;
+                super::super::refcount::counted::track_add(&vm.world.ref_counts, client);
+            }
+
+            // Deleting a movable removes it from client.screen and scrubs image.loc.
+            vm.delete_object(&f, movable, 0).unwrap();
+            assert_eq!(vm.lists().items(screen_id), vec![datum]);
+            assert_eq!(vm.heap().own(img.data, loc_id), Some(Val::null()));
+
+            // Deleting a non-movable datum in client.screen scrubs its slot to null.
+            vm.delete_object(&f, datum, 0).unwrap();
+            assert_eq!(vm.lists().items(screen_id), vec![Val::null()]);
+
+            // Deleting client's mob nulls client.mob, client.eye, and client.statobj.
+            vm.delete_object(&f, mob, 0).unwrap();
+            assert_eq!(vm.field_by_name(client, "mob"), Some(Val::null()));
+            assert_eq!(vm.field_by_name(client, "eye"), Some(Val::null()));
+            assert_eq!(vm.field_by_name(client, "statobj"), Some(Val::null()));
+
+            // Disconnecting the client scrubs all surviving references to it.
+            vm.client_gone(client.data);
+            assert!(!vm.heap().exists(client.data));
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert_eq!(vm.heap().get(holder_obj, field), Some(Val::null()));
+            assert_eq!(vm.lists().items(holder_list), vec![Val::null()]);
+        });
+    }
+
+    #[test]
+    fn untracked_shrunk_tile_scrub_clears_image_loc_lists_globals_and_pending() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let loc_id = vm.alloc_name("loc");
+            let field = vm.alloc_name("held");
+            let shrunk = Val::object(tile_id(15, 15, 2));
+            let kept = Val::object(tile_id(3, 3, 1));
+
+            let img = vm.heap().alloc(0, &[(loc_id, shrunk)]);
+            let holder = vm.heap().alloc(0, &[(field, shrunk)]);
+            let keep_holder = vm.heap().alloc(0, &[(field, kept)]);
+            let lst = vm.lists().create(vec![shrunk, kept], false);
+            let al = vm.lists().create(vec![], true);
+            vm.lists().set(al, shrunk, Val::num(1.0));
+            vm.lists().set(al, Val::num(2.0), shrunk);
+            vm.lists().set(al, kept, kept);
+            {
+                let mut globals = vm.world.globals.borrow_mut();
+                if globals.is_empty() { globals.push(Val::null()); }
+                globals[0] = shrunk;
+            }
+            let mut parked = vm.standalone_frame(Val::null(), 0);
+            parked.locals = vec![shrunk, kept];
+            vm.pending.borrow_mut().push(TaskState {
+                frames: vec![Cont {
+                    code: CodeRef::Owned(std::rc::Rc::from([0x00u32])),
+                    pc: 0,
+                    stack: vec![shrunk],
+                    f: parked,
+                    proc: 0,
+                    action: ResumeAction::PushConst(shrunk),
+                    hook: None,
+                    stat_cycle: None,
+                }],
+                wake: 0,
+                winget: None,
+                prompt: None,
+            });
+
+            let keep = (10, 10, 1);
+            vm.scrub_untracked_refs(|v| is_tile_outside(v, keep));
+
+            assert_eq!(vm.heap().own(img, loc_id), Some(Val::null()));
+            assert_eq!(vm.heap().own(holder, field), Some(Val::null()));
+            assert_eq!(vm.heap().own(keep_holder, field), Some(kept));
+            assert_eq!(vm.world.globals.borrow()[0], Val::null());
+            assert_eq!(vm.lists().items(lst), vec![Val::null(), kept]);
+            assert!(vm.lists().get(al, shrunk).is_none());
+            assert_eq!(vm.lists().get(al, Val::num(2.0)), Some(Val::null()));
+            assert_eq!(vm.lists().get(al, kept), Some(kept));
+            let task = vm.pending.borrow_mut().pop_due(0).expect("parked task");
+            assert_eq!(task.frames[0].f.locals, vec![Val::null(), kept]);
+            assert_eq!(task.frames[0].stack, vec![Val::null()]);
+            assert!(matches!(task.frames[0].action, ResumeAction::PushConst(v) if v == Val::null()));
         });
     }
 }

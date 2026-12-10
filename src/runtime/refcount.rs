@@ -25,7 +25,9 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 mod counters;
 mod edges;
+mod holders;
 use counters::Counters;
+pub(crate) use holders::{Holder, HolderSet};
 use super::id_pages::IdBits;
 use super::exec_ctx::ExecCtx;
 use super::state::*;
@@ -174,6 +176,11 @@ pub(crate) struct RefCounts {
     alists: std::rc::Weak<crate::engine::phase::PhaseCell<HashSet<u32>>>,
     objects: Counters,
     lists: Counters,
+    object_holders: holders::HolderTable,
+    list_holders: holders::HolderTable,
+    /// Dead holder IDs (`[0]` lists, `[1]` objects) for compacting `HolderTable`
+    /// multi-holder slots before falling back to overflow.
+    dead_holders: [IdBits; 2],
     /// Typed appearance edges do not participate in datum/list collapse.
     appearance_values: HashMap<u32, u32>,
     /// Lists owned by native stores (interned appearances, vis indexes, wire
@@ -381,12 +388,17 @@ impl RefCounts {
     }
 
     pub(crate) fn remember_class(&mut self, id: u32, class: u32) {
-        if class == DELETED_CLASS { self.forget_class(id); }
-        else { self.object_classes.set(id as usize, class); }
+        if class == DELETED_CLASS {
+            self.forget_class(id);
+        } else {
+            self.dead_holders[1].remove(id);
+            self.object_classes.set(id as usize, class);
+        }
     }
 
     pub(crate) fn forget_class(&mut self, id: u32) {
         self.object_classes.take(id as usize);
+        self.dead_holders[1].insert(id);
     }
 
     pub(crate) fn observe_text_target(&mut self, value: Val) {
@@ -448,6 +460,37 @@ impl RefCounts {
         self.soft_dels.remove(&id);
     }
 
+    pub(crate) fn forget_finalizers_in(&mut self, rect: crate::engine::level::Rect) {
+        if !self.finalizing.is_empty() {
+            self.finalizing.retain(|&id| !rect.contains(id));
+        }
+        if !self.soft_dels.is_empty() {
+            self.soft_dels.retain(|&id| !rect.contains(id));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_object_dirty(&mut self, id: u32) {
+        if collector_mode() == CollectorMode::Guard {
+            self.edges.dirty(true, id);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn mark_list_dirty(&mut self, id: u32) {
+        if let Some((lists, watch)) = &self.band_lists
+            && watch.active()
+            && let Some(owners) = lists.get(&id)
+        {
+            for &owner in owners {
+                watch.write(owner);
+            }
+        }
+        if collector_mode() == CollectorMode::Guard {
+            self.edges.dirty(false, id);
+        }
+    }
+
     pub(crate) fn guard_dirty(table: &RefCell<Self>, object: bool, id: u32) {
         if !object {
             let counts = table.borrow();
@@ -480,6 +523,80 @@ impl RefCounts {
         // The tick collector queues stable IDs and never consults a frame address.
         if self.large.is_some() { return 0; }
         self.exec.upgrade().map_or(0, |exec| exec.current_frame.get())
+    }
+
+    #[inline]
+    pub(crate) fn record_holder(&mut self, holder: Holder, value: Val) {
+        let dead_lists = &self.dead_holders[0];
+        let dead_objects = &self.dead_holders[1];
+        let is_live = |h: Holder| match h {
+            Holder::List(id) => !dead_lists.contains(id),
+            Holder::Object(id) => !dead_objects.contains(id),
+            Holder::Tile(_) | Holder::TileImage(_) => true,
+        };
+        match value.tag {
+            0x29 if !is_tile(value.data) => self.object_holders.record(value.data, holder, is_live),
+            0x28 if value.data != u32::MAX => self.list_holders.record(value.data, holder, is_live),
+            _ => {}
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_in(&mut self, holder: Holder, value: Val) {
+        let dead_lists = &self.dead_holders[0];
+        let dead_objects = &self.dead_holders[1];
+        let is_live = |h: Holder| match h {
+            Holder::List(id) => !dead_lists.contains(id),
+            Holder::Object(id) => !dead_objects.contains(id),
+            Holder::Tile(_) | Holder::TileImage(_) => true,
+        };
+        match value.tag {
+            0x29 if !is_tile(value.data) => {
+                let count = self.objects.increment(value.data);
+                watch_log(value.data, "add", count);
+                self.object_holders.record(value.data, holder, is_live);
+            }
+            0x28 if value.data != u32::MAX => {
+                self.lists.increment(value.data);
+                self.list_holders.record(value.data, holder, is_live);
+            }
+            super::appearance::APPEARANCE => {
+                *self.appearance_values.entry(value.data).or_default() += 1;
+            }
+            _ => {}
+        }
+    }
+
+    #[inline]
+    fn forget_holder_slot(&mut self, value: Val) {
+        match value.tag {
+            0x29 if !is_tile(value.data) => self.object_holders.clear(value.data),
+            0x28 if value.data != u32::MAX => self.list_holders.clear(value.data),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn forget_holders(&mut self, dead: &[Val]) {
+        for &v in dead {
+            self.forget_holder_slot(v);
+        }
+    }
+
+    pub(crate) fn holders_for(&self, targets: &[Val]) -> HolderSet {
+        let mut out = HolderSet::default();
+        for &v in targets {
+            match v.tag {
+                0x29 if !is_tile(v.data) => self.object_holders.collect(v.data, v, &mut out),
+                0x28 if v.data != u32::MAX => self.list_holders.collect(v.data, v, &mut out),
+                _ => {}
+            }
+        }
+        out.dedup();
+        out
+    }
+
+    pub(crate) fn describe_value(&self, value: Val) -> String {
+        self.underflow_class(value).to_owned()
     }
 
     pub(crate) fn add(&mut self, value: Val) {
@@ -532,6 +649,7 @@ impl RefCounts {
         if object { watch_log(value.data, "remove", count); }
         self.release_view_alias(value);
         if count == 0 {
+            self.forget_holder_slot(value);
             self.queue_owner_release(value);
         }
     }
@@ -625,6 +743,8 @@ impl RefCounts {
         serde_json::json!({
             "object_slots": self.objects.len(), "list_slots": self.lists.len(),
             "counter_bytes": self.objects.storage_bytes() + self.lists.storage_bytes(),
+            "holder_index_bytes": self.object_holders.storage_bytes() + self.list_holders.storage_bytes(),
+            "dead_holders_bytes": self.dead_holders.iter().map(IdBits::bytes).sum::<usize>(),
             "list_counter_bytes": self.lists.storage_bytes(), "object_counter_bytes": self.objects.storage_bytes(),
             "release_bitmap_bytes": self.released.iter().map(IdBits::bytes).sum::<usize>(),
             "guard_edge_bytes": self.edges.storage_bytes(),
@@ -656,6 +776,10 @@ impl RefCounts {
         self.deferred.push(entry);
     }
 
+    fn has_deferred_for(&self, frame: usize) -> bool {
+        self.deferred_frames.contains(&frame)
+    }
+
     /// Move values parked for `frame` back into the active queue as that frame
     /// ends. Its own operand stack is gone, so the exit scan can check them
     /// against the caller's roots exactly once.
@@ -665,9 +789,27 @@ impl RefCounts {
         while index < self.deferred.len() {
             if self.deferred[index].2 == frame {
                 let (tag, id, origin) = self.deferred.swap_remove(index);
-                self.queue(tag, id, origin);
+                if self.stored_zero(Val { tag, data: id }) {
+                    self.queue(tag, id, origin);
+                }
             } else {
                 index += 1;
+            }
+        }
+    }
+
+    /// Park zero-count operands already on a resumed frame's stack under `frame`
+    /// so child calls during the resumed slice cannot prematurely reclaim them,
+    /// and `promote_deferred(frame)` will reclaim them when `frame` exits even if
+    /// a mid-sleep settle dropped their earlier queue entry.
+    pub(crate) fn defer_resumed_stack(&mut self, frame: usize, stack: &[Val]) {
+        if self.large.is_some() || stack.is_empty() {
+            return;
+        }
+        for &value in stack {
+            if counted::tracked(value) && self.stored_zero(value) {
+                self.zero.retain(|&(tag, id, _)| tag != value.tag || id != value.data);
+                self.defer_one((value.tag, value.data, frame));
             }
         }
     }
@@ -689,6 +831,7 @@ impl RefCounts {
     }
 
     pub(crate) fn forget_dead_list(&mut self, id: u32) {
+        self.dead_holders[0].insert(id);
         self.pinned.remove(&id);
         if self.pinned.capacity() > 1024 && self.pinned.len() < self.pinned.capacity() / 4 {
             self.pinned.shrink_to_fit();
@@ -768,7 +911,7 @@ impl Drop for CurrentFrame<'_> {
 /// The count barriers for every caller with an owning world or heap. Never keep
 /// a counter borrow across a visitor, list operation, or DM call.
 pub(crate) mod counted {
-    use super::{RefCell, RefCounts, Val};
+    use super::{Holder, RefCell, RefCounts, Val};
 
     #[inline]
     pub(crate) fn tracked(v: Val) -> bool {
@@ -776,7 +919,7 @@ pub(crate) mod counted {
     }
 
     #[inline]
-    pub(super) fn tracked_stored(v: Val) -> bool {
+    pub(crate) fn tracked_stored(v: Val) -> bool {
         tracked(v) || v.tag == super::super::appearance::APPEARANCE
     }
 
@@ -789,8 +932,31 @@ pub(crate) mod counted {
     }
 
     #[inline]
+    pub(crate) fn track_replace_in(
+        table: &RefCell<RefCounts>,
+        holder: Holder,
+        old: Option<Val>,
+        new: Option<Val>,
+    ) {
+        if !old.is_some_and(tracked_stored) && !new.is_some_and(tracked_stored) { return; }
+        let mut counts = table.borrow_mut();
+        if let Some(old) = old { counts.remove(old); }
+        if let Some(new) = new { counts.add_in(holder, new); }
+    }
+
+    #[inline]
     pub(crate) fn track_add(table: &RefCell<RefCounts>, value: Val) {
         if tracked_stored(value) { table.borrow_mut().add(value); }
+    }
+
+    #[inline]
+    pub(crate) fn track_add_in(table: &RefCell<RefCounts>, holder: Holder, value: Val) {
+        if tracked_stored(value) { table.borrow_mut().add_in(holder, value); }
+    }
+
+    #[inline]
+    pub(crate) fn record_holder(table: &RefCell<RefCounts>, holder: Holder, value: Val) {
+        if tracked(value) { table.borrow_mut().record_holder(holder, value); }
     }
 
     #[inline]
@@ -995,7 +1161,14 @@ impl Vm<'_> {
     pub(super) fn release_call_frame(&self, f: &Frame, returned: Option<Val>, entry_seq: u64) {
         let mut counts = self.world.ref_counts.borrow_mut();
         queue_frame_roots(f, &mut counts);
-        let Some(value) = returned else { return };
+        let Some(value) = returned else {
+            // A yielding or unwinding frame's stack address will not be seen again;
+            // promote any entries deferred to it so they are not stranded.
+            if counts.large.is_none() {
+                counts.promote_deferred(f as *const Frame as usize);
+            }
+            return;
+        };
         if counts.large.is_some() {
             let changed = counts.candidate_seq > entry_seq;
             drop(counts);
@@ -1095,9 +1268,12 @@ impl Drop for HostRoots<'_> {
     fn drop(&mut self) { self.slots.borrow_mut().truncate(self.start); }
 }
 
-/// A suspended continuation also owns the value its call site will deliver.
+/// A suspended continuation also owns its operand stack and the value its call site will deliver.
 pub(crate) fn release_cont_roots(cont: &Cont) {
     release_frame_roots(&cont.f);
+    for &value in &cont.stack {
+        counted::candidate(&cont.f.world.ref_counts, value);
+    }
     if let ResumeAction::PushConst(value) = cont.action {
         counted::candidate(&cont.f.world.ref_counts, value);
     }
@@ -1459,7 +1635,7 @@ impl<'a> Vm<'a> {
 
     /// Look at the effective value immediately before release. This covers
     /// class/map defaults and native field writes as well as DM assignment.
-    fn has_gc_tag(&self, id: u32) -> bool {
+    pub(crate) fn has_gc_tag(&self, id: u32) -> bool {
         if self.world.tag_ids.get().is_none() && !self.world.ref_counts.borrow().no_static_tag {
             let ids: Vec<_> = self.strings.iter().enumerate()
                 .filter_map(|(i, s)| (s == "tag").then_some(i as u32)).collect();
@@ -1554,6 +1730,35 @@ impl<'a> Vm<'a> {
     pub(super) fn tick_roots(&self) -> Result<HashSet<u64>, &'static str> {
         self.check_scheduler_boundary()?;
         self.transient_roots()
+    }
+
+    /// Root keys (`tag`/`data`) held by active DM frames, sleeping tasks, and
+    /// native stores during a synchronous bridge call. Fails if any store is
+    /// already mutably borrowed or a native Byondapi context is active.
+    pub(crate) fn active_and_transient_roots(&self, extra_frame: &Frame) -> Result<HashSet<u64>, &'static str> {
+        let mut roots = HashSet::new();
+        let mut record = |v: Val| {
+            if counted::tracked(v) {
+                roots.insert(key(v));
+            }
+        };
+        self.for_each_transient_value(&mut record)?;
+        if self.exec.active.try_borrow().is_err() {
+            return Err("active frames");
+        }
+        with_frames(&self.exec, |frames| {
+            for frame in frames {
+                for_each_frame_value(frame, &mut record);
+                for_each_frame_native_value(frame, &mut record);
+            }
+        });
+        for_each_frame_value(extra_frame, &mut record);
+        for_each_frame_native_value(extra_frame, &mut record);
+        Ok(roots)
+    }
+
+    pub(crate) fn root_key(v: Val) -> u64 {
+        key(v)
     }
 
     pub(crate) fn ordinary_list(&self, id: u32) -> bool {
@@ -1652,7 +1857,7 @@ impl<'a> Vm<'a> {
         true
     }
 
-    fn retire_private_movable_views(&self, id: u32) {
+    pub(crate) fn retire_private_movable_views(&self, id: u32) {
         self.appearances.borrow_mut().detach_owner_views(id, |list| {
             self.world.ref_counts.borrow_mut().pinned.remove(&list);
             counted::candidate(&self.world.ref_counts, Val { tag: 0x28, data: list });
@@ -1664,7 +1869,7 @@ impl<'a> Vm<'a> {
     /// DD's vars view keeps its owner alive while the view is held, even when
     /// the datum has no stored owners of its own. The owner's memo is an
     /// implementation detail. That one edge, by itself, never escapes the pair.
-    fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
+    pub(crate) fn vars_view_holds(&self, id: u32, roots: &HashSet<u64>) -> bool {
         if (matches!(self.heap().kind_of(id), 0x08 | 0x09)
             || self.is_image_view_owner(id))
             && self.movable_views_hold(id, roots) {
@@ -1890,9 +2095,11 @@ impl<'a> Vm<'a> {
             }
             let pending = counts.large.as_ref().unwrap();
             let lists = self.world.dmlists.borrow();
+            let assoc = self.world.assoc.borrow();
             for id in (first..end).rev() {
                 if pending.contains_list(id) && counts.lists.is_zero(id)
-                    && lists.get(id as usize).is_some_and(|items| items.contains(&target))
+                    && (lists.get(id as usize).is_some_and(|items| items.contains(&target))
+                        || assoc.get(id as usize).is_some_and(|row| row.contains_any(&[target])))
                 { ids.push(id); }
                 if ids.len() >= counts.query_checks_left { break; }
             }
@@ -2047,6 +2254,10 @@ impl<'a> Vm<'a> {
         let mut retired_objects = 0;
         let mut retired_lists = 0;
         let mut exhausted = false;
+        let list_batch_cap = if collector_mode() == CollectorMode::Guard { 1 } else { 64 };
+        let mut ordinary_lists = Vec::with_capacity(list_batch_cap);
+        let mut dropped_items = Vec::new();
+        let mut dropped_assoc = Vec::new();
         let slice_budget = std::time::Duration::from_millis(if unloading { 5 } else { 7 });
         // Finish an entire object/list scheduling group before yielding, and
         // recheck immediately after any DM Del callback.
@@ -2055,13 +2266,34 @@ impl<'a> Vm<'a> {
         static TEST_BATCH: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
         let batch = *TEST_BATCH.get_or_init(|| std::env::var("RUSTYOND_TEST_GC_BATCH")
             .ok().map_or(131072, |n| n.parse::<usize>().expect("invalid test GC batch").max(1)));
+        let flush_lists = |vm: &Vm<'_>,
+                           pending_lists: &mut Vec<u32>,
+                           dropped_items: &mut Vec<crate::runtime::Positions>,
+                           dropped_assoc: &mut Vec<crate::runtime::Assoc>,
+                           retired_lists: &mut usize| {
+            if pending_lists.is_empty() {
+                return;
+            }
+            let n = vm.lists().collect_ordinary_batch(pending_lists, dropped_items, dropped_assoc);
+            if measure {
+                *retired_lists += n;
+            }
+            pending_lists.clear();
+            if dropped_items.len() + dropped_assoc.len() >= 1024 {
+                let items = std::mem::take(dropped_items);
+                let assoc = std::mem::take(dropped_assoc);
+                vm.engine.jobs.defer_drop((items, assoc));
+            }
+        };
         for i in 0..=batch {
             if i == batch {
+                flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick candidate limit");
                 break;
             }
             if i != 0 && (i % CLOCK_INTERVAL == 0 || check_clock) && start.elapsed() >= slice_budget {
+                flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
                 self.world.ref_counts.borrow_mut().budget_stops += 1;
                 self.gc_limit("tick time budget");
                 break;
@@ -2070,6 +2302,10 @@ impl<'a> Vm<'a> {
             // Lists carry the outgoing references. Give them most of a slice
             // while allowing standalone datums to make progress every tick.
             let Some(v) = self.world.ref_counts.borrow_mut().large.as_mut().and_then(|p| p.pop(i % 16 == 0)) else {
+                if !ordinary_lists.is_empty() {
+                    flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
+                    continue;
+                }
                 exhausted = true;
                 break;
             };
@@ -2081,13 +2317,19 @@ impl<'a> Vm<'a> {
             }
             let id = v.data;
             if v.tag == 0x28 {
-                if self.ordinary_list(id) || self.world.contents.borrow().vis.expired.contains(&id)
-                    || self.detach_unheld_overlay(id)
-                {
+                let expired = {
+                    let vis = &self.world.contents.borrow().vis;
+                    !vis.expired.is_empty() && vis.expired.contains(&id)
+                };
+                if expired || self.ordinary_list(id) || self.detach_unheld_overlay(id) {
                     self.guard_release(&mut guard, &roots, v);
-                    self.world.contents.borrow_mut().vis.expired.remove(&id);
-                    self.lists().collect(id);
-                    if measure { retired_lists += 1; }
+                    if expired {
+                        self.world.contents.borrow_mut().vis.expired.remove(&id);
+                    }
+                    ordinary_lists.push(id);
+                    if ordinary_lists.len() >= list_batch_cap {
+                        flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
+                    }
                 } else {
                     let proxy = self.world.vars_proxies.borrow().get(&id).copied();
                     if let Some(VarProxy::Obj(owner)) = proxy
@@ -2097,6 +2339,7 @@ impl<'a> Vm<'a> {
                     {
                         // The owner memo has been cleared. An external stored
                         // or transient alias was already ruled out above.
+                        flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
                         self.guard_release(&mut guard, &roots, v);
                         self.world.vars_proxies.borrow_mut().remove(&id);
                         let mut counts = self.world.ref_counts.borrow_mut();
@@ -2109,6 +2352,7 @@ impl<'a> Vm<'a> {
                 }
                 continue;
             }
+            flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
             let Some(class) = self.heap().class_of(id) else {
                 self.world.ref_counts.borrow_mut().finalizing.remove(&id);
                 continue;
@@ -2162,6 +2406,10 @@ impl<'a> Vm<'a> {
                 self.heap().tombstone(id);
             }
             if measure { retired_objects += 1; }
+        }
+        flush_lists(self, &mut ordinary_lists, &mut dropped_items, &mut dropped_assoc, &mut retired_lists);
+        if !dropped_items.is_empty() || !dropped_assoc.is_empty() {
+            self.engine.jobs.defer_drop((dropped_items, dropped_assoc));
         }
         let mut counts = self.world.ref_counts.borrow_mut();
         let pending = counts.large.as_mut().unwrap();
@@ -2858,6 +3106,9 @@ impl<'a> Vm<'a> {
                 );
             }
         };
+        if frame_roots && text_batch.is_none() && !self.uses_tick_collector() {
+            self.world.ref_counts.borrow_mut().promote_deferred(f as *const Frame as usize);
+        }
         // A nested caller can own operands which are not in its Frame.
         if self.uses_tick_collector() {
             if count_target {
@@ -2978,6 +3229,18 @@ impl<'a> Vm<'a> {
             && candidates.iter().all(|&(tag, data, _)| extra_roots.contains(&Val { tag, data }))
             && self.native_roots_available()
         {
+            let parent = self.caller_frame_addr(f);
+            let mut counts = self.world.ref_counts.borrow_mut();
+            for &(tag, data, _) in &candidates {
+                if !counts.stored_zero(Val { tag, data }) {
+                    continue;
+                }
+                if let Some(caller_addr) = parent {
+                    counts.defer_one((tag, data, caller_addr));
+                } else {
+                    counts.zero.push((tag, data, 0));
+                }
+            }
             *direct = 0;
             *outer = 0;
             if stats {
@@ -3075,6 +3338,7 @@ impl<'a> Vm<'a> {
 
         let mut batch_guard = None;
         let mut batch_roots = self.settle_guard_roots(f, stack, frame_roots, extra_roots);
+        let parent = (!frame_roots).then(|| self.caller_frame_addr(f)).flatten();
         for (tag, id, origin) in candidates {
             let Some(roots) = batch_roots.as_ref() else {
                 self.world.ref_counts.borrow_mut().queue(tag, id, origin);
@@ -3089,9 +3353,31 @@ impl<'a> Vm<'a> {
                 continue;
             }
             if root_hits.contains(&key(target)) || roots.contains(&key(target)) {
-                // A root still owns this value. Leave it alone; when that root
-                // releases it, release_frame_roots queues it again. Requeueing
-                // here would rescan every root-held value on each query.
+                // Values returned to a caller, held only on an operand stack,
+                // in a for-loop snapshot, or shielded by HostRoots will not be
+                // re-queued by release_frame_roots when consumed; park them on
+                // the owning frame so they reclaim when it exits (or on its next
+                // in-frame settle).
+                let transient_only = if frame_roots {
+                    stack.contains(&target)
+                        || f.iters.iter().any(|it| it.items.contains(&target))
+                        || self.exec.host_roots.try_borrow().is_ok_and(|h| h.contains(&target))
+                } else {
+                    extra_roots.contains(&target)
+                        || self.exec.host_roots.try_borrow().is_ok_and(|h| h.contains(&target))
+                };
+                if transient_only {
+                    let mut counts = self.world.ref_counts.borrow_mut();
+                    if counts.large.is_some() {
+                        counts.queue(tag, id, 0);
+                    } else if frame_roots {
+                        counts.defer_one((tag, id, f as *const Frame as usize));
+                    } else if let Some(caller_addr) = parent {
+                        counts.defer_one((tag, id, caller_addr));
+                    } else {
+                        counts.zero.push((tag, id, 0));
+                    }
+                }
                 if stats {
                     SETTLE_DEFERRED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -3331,8 +3617,11 @@ impl<'a> Vm<'a> {
     /// Drain zero-count candidates at an explicit `del` safe point. The current
     /// frame is still live, so its locals and operand stack stay roots.
     pub(crate) fn settle_zero_queue_in_frame(&self, f: &Frame, stack: &[Val]) {
-        if !self.world.ref_counts.borrow().has_zero() {
-            return;
+        {
+            let counts = self.world.ref_counts.borrow();
+            if !counts.has_zero() && !counts.has_deferred_for(f as *const Frame as usize) {
+                return;
+            }
         }
         let mut direct = 0;
         let mut outer = 0;
@@ -3381,6 +3670,18 @@ impl<'a> Vm<'a> {
         self.settle_refcounts(f, stack, Val::null(), &mut direct, &mut outer, true, &[], false, Some(batch));
     }
 
+    fn caller_frame_addr(&self, f: &Frame) -> Option<usize> {
+        let frame = f as *const Frame as usize;
+        self.exec
+            .active
+            .borrow()
+            .iter()
+            .rev()
+            .copied()
+            .map(|p| p as usize)
+            .find(|&p| p != frame)
+    }
+
     /// A parent still owns operands from its suspended frame. A returning proc
     /// also protects src and the value it passes back. If these account for
     /// every queued candidate, parking the parents needs no candidate sets.
@@ -3388,6 +3689,7 @@ impl<'a> Vm<'a> {
         if collector_mode() != CollectorMode::On || settle_guard_enabled() || settle_stats() { return false; }
         let active = self.exec.active.borrow();
         let frame = f as *const Frame as usize;
+        let parent = active.iter().rev().copied().map(|p| p as usize).find(|&p| p != frame);
         let caller = |origin: usize| origin != frame && active.iter().any(|&p| p as usize == origin);
         {
             let counts = self.world.ref_counts.borrow();
@@ -3400,8 +3702,22 @@ impl<'a> Vm<'a> {
         // retries, even for explicit roots. Preserve that edge case.
         if !self.native_roots_available() { return false; }
         let mut counts = self.world.ref_counts.borrow_mut();
+        let mut top_level = smallvec::SmallVec::<[(u8, u32, usize); 4]>::new();
         while let Some(entry @ (tag, data, origin)) = counts.zero.pop() {
-            if caller(origin) && counts.stored_zero(Val { tag, data }) { counts.defer_one(entry); }
+            if !counts.stored_zero(Val { tag, data }) { continue; }
+            if caller(origin) {
+                counts.defer_one(entry);
+            } else if let Some(caller_addr) = parent {
+                // Returned values and temporary receivers land on the caller's
+                // operand stack; defer them to that caller so direct stack
+                // consumption (e.g. `for (x in make_list())`) still reclaims them.
+                counts.defer_one((tag, data, caller_addr));
+            } else {
+                top_level.push((tag, data, 0));
+            }
+        }
+        for entry in top_level {
+            counts.zero.push(entry);
         }
         true
     }
@@ -3661,6 +3977,148 @@ mod tests {
         let values: HashSet<_> = std::iter::from_fn(|| pending.pop(false)).map(key).collect();
         assert_eq!(values.len(), 10_002);
         assert_eq!(pending.len, 0);
+    }
+
+    #[test]
+    fn returned_temporary_list_reclaims_when_consumed_on_caller_stack() {
+        crate::runtime::with_test_vm(|vm| {
+            let _bound = vm.exec.bind_world(&vm.world);
+            let item = Val::object(vm.heap().alloc(4, &[]));
+            let outer = vm.standalone_frame(Val::null(), 0);
+            let _outer_active = ActiveFrame::enter(&vm.exec, &outer);
+
+            // Simulate a callee creating a fresh list holding `item` and
+            // returning it to `outer`'s operand stack without `outer` ever
+            // storing the list in a local or heap field.
+            let list_id = {
+                let callee = vm.standalone_frame(Val::null(), 0);
+                let _cur = CurrentFrame::enter(&vm.exec, &callee);
+                let seq = vm.world.ref_counts.borrow().candidate_seq();
+                let list_id = callee.push_list(vec![item]);
+                let returned = Val { tag: 0x28, data: list_id };
+                vm.release_call_frame(&callee, Some(returned), seq);
+                list_id
+            };
+
+            // Still alive while `outer` could hold it on its operand stack.
+            assert!(!vm.lists().is_dead(list_id));
+            assert_eq!(vm.world.ref_counts.borrow().object(item.data), 1);
+
+            // Once `outer` consumes it from the operand stack (e.g. `for(x in f())`)
+            // and `outer` settles or exits, the list is reclaimed and `item` drops to 0.
+            drop(_outer_active);
+            let seq = vm.world.ref_counts.borrow().candidate_seq();
+            vm.release_call_frame(&outer, Some(Val::null()), seq.saturating_sub(1));
+            assert!(vm.lists().is_dead(list_id), "returned temporary list leaked after caller exit");
+            assert_eq!(vm.world.ref_counts.borrow().object(item.data), 0);
+        });
+    }
+
+    #[test]
+    fn returned_temporary_lists_reclaim_across_sleep_resumed_frames_and_large_world() {
+        crate::runtime::with_test_vm(|vm| {
+            let _bound = vm.exec.bind_world(&vm.world);
+            let item_sleep = Val::object(vm.heap().alloc(4, &[]));
+            let item_spawn = Val::object(vm.heap().alloc(4, &[]));
+            let item_large = Val::object(vm.heap().alloc(4, &[]));
+
+            // 1. Returned list parked on a suspended caller's operand stack:
+            // must survive a mid-sleep settle, stay usable, and reclaim once the
+            // resumed continuation completes (verified via dead_lists + object rc).
+            let list_sleep = vm.lists().create(vec![item_sleep], false);
+            let cont = Cont {
+                code: CodeRef::Owned(std::rc::Rc::from([0x00u32])), // End (`return .`)
+                pc: 0,
+                stack: vec![Val { tag: 0x28, data: list_sleep }],
+                f: vm.standalone_frame(Val::null(), 0),
+                proc: 0,
+                action: ResumeAction::None,
+                hook: None,
+                stat_cycle: None,
+            };
+            vm.pending.borrow_mut().push(TaskState {
+                frames: vec![cont],
+                wake: 0,
+                winget: None,
+                prompt: None,
+            });
+            {
+                let churn = vm.standalone_frame(Val::null(), 0);
+                let _cur = CurrentFrame::enter(&vm.exec, &churn);
+                let seq = vm.world.ref_counts.borrow().candidate_seq();
+                let _tmp = churn.push_list(vec![]);
+                vm.release_call_frame(&churn, Some(Val::null()), seq);
+            }
+            assert!(!vm.lists().is_dead(list_sleep), "list on suspended stack reclaimed prematurely");
+            assert_eq!(vm.lists().items(list_sleep), vec![item_sleep]);
+            let task = vm.pending.borrow_mut().pop_due(0).expect("parked task");
+            vm.resume_chain(task.frames);
+            assert!(vm.lists().is_dead(list_sleep), "returned list leaked after resumed frame exit");
+            assert!(vm.world.dead_lists.borrow().contains(list_sleep));
+            assert_eq!(vm.world.ref_counts.borrow().object(item_sleep.data), 0);
+
+            // 2. Detached resumed/spawn frame returning a fresh temporary list with no caller:
+            // opcode 0x00 returns `f.dot`, which holds the fresh list; must reclaim on exit.
+            let list_spawn = vm.lists().create(vec![item_spawn], false);
+            let mut spawn_frame = vm.standalone_frame(Val::null(), 0);
+            spawn_frame.dot = Val { tag: 0x28, data: list_spawn };
+            let spawn_cont = Cont {
+                code: CodeRef::Owned(std::rc::Rc::from([0x00u32])),
+                pc: 0,
+                stack: Vec::new(),
+                f: spawn_frame,
+                proc: 0,
+                action: ResumeAction::None,
+                hook: None,
+                stat_cycle: None,
+            };
+            vm.resume_chain(vec![spawn_cont]);
+            assert!(vm.lists().is_dead(list_spawn), "detached spawn returned list leaked");
+            assert_eq!(vm.world.ref_counts.borrow().object(item_spawn.data), 0);
+            let small_stats = crate::engine::memory::stores(vm, None, false);
+            assert_eq!(small_stats["zero_stored_counts"]["live_unpinned_lists"], 0);
+
+            // 3. Large-world tick collector + assoc-value query collection:
+            vm.world.ref_counts.borrow_mut().enter_large_world();
+            let caller = vm.standalone_frame(Val::null(), 0);
+            let _cur = CurrentFrame::enter(&vm.exec, &caller);
+            let list_assoc = vm.lists().create(Vec::new(), false);
+            vm.lists().set(list_assoc, Val { tag: 0x06, data: vm.alloc_string("k".into()) }, item_large);
+            assert!(!vm.lists().is_dead(list_assoc));
+            vm.collect_query_lists(&caller, &[], item_large);
+            assert!(vm.lists().is_dead(list_assoc), "large-world assoc-value list not collected on query");
+            assert_eq!(vm.world.ref_counts.borrow().object(item_large.data), 0);
+        });
+    }
+
+    #[test]
+    fn revived_slot_clears_dead_holders_bit_before_compaction() {
+        crate::runtime::with_test_vm(|vm| {
+            let _bound = vm.exec.bind_world(&vm.world);
+            let field = vm.alloc_name("ref");
+            let target = Val::object(vm.heap().alloc(4, &[]));
+            let revived = vm.heap().alloc(4, &[]);
+            vm.heap().tombstone(revived);
+            assert!(vm.world.ref_counts.borrow().dead_holders[1].contains(revived));
+
+            vm.heap().replace(revived, 4, &[]);
+            assert!(!vm.world.ref_counts.borrow().dead_holders[1].contains(revived));
+            vm.heap().set(revived, field, target);
+
+            // Push 130 other holders and tombstone them to trigger compaction at MAX_MULTI (128).
+            for _ in 0..130 {
+                let tmp = vm.heap().alloc(4, &[]);
+                vm.heap().set(tmp, field, target);
+                vm.heap().tombstone(tmp);
+            }
+            let extra = vm.heap().alloc(4, &[]);
+            vm.heap().set(extra, field, target);
+
+            vm.heap().tombstone(target.data);
+            vm.scrub_deleted_refs(&[target]);
+            assert_eq!(vm.heap().own(revived, field), Some(Val::null()), "revived slot lost from HolderTable during compaction");
+            assert_eq!(vm.heap().own(extra, field), Some(Val::null()));
+        });
     }
 
     #[test]

@@ -16,6 +16,7 @@ enum Slot {
     Decoded(Rc<Icon>),
     Packed(Rc<Packed>),
     Resource(u32),
+    Deleted,
 }
 
 struct Packed {
@@ -56,6 +57,16 @@ pub(crate) struct PixelSlots {
 impl PixelSlots {
     pub(crate) fn len(&self) -> usize { self.slots.len() }
     pub(super) fn push(&mut self, icon: Rc<Icon>) { self.slots.push(Slot::Decoded(icon)); }
+
+    pub(super) fn delete(&mut self, id: u32) -> bool {
+        let Some(slot) = self.slots.get_mut(id as usize) else { return false };
+        if matches!(slot, Slot::Deleted) {
+            return false;
+        }
+        *slot = Slot::Deleted;
+        self.retired.remove(&id);
+        true
+    }
 
     pub(super) fn resource(&self, id: u32) -> Option<u32> {
         match self.slots.get(id as usize)? {

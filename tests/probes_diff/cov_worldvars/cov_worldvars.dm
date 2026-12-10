@@ -169,3 +169,38 @@ var/global/cov_wv_export
 // @seq cov_wv_tick_step,cov_wv_tick_step,t12
 /proc/t12()
 	return "ticks=[cov_wv_tick_count > 0]"
+
+// @cov ref:/world/var/contents
+/proc/t13()
+	var/n0 = world.contents.len
+	var/l0 = length(world.contents)
+	var/datum/d = new()
+	var/nd = world.contents.len
+	var/obj/cov_wv_marker/o = new(locate(1, 1, 1))
+	var/mob/m = new(locate(1, 1, 1))
+	var/area/cov_wv_a/a = new()
+	var/nc = world.contents.len
+	var/lc = length(world.contents)
+	new /turf/cov_wv_floor(locate(1, 1, 1))
+	var/nt = world.contents.len
+	world.maxz++
+	var/nz1 = world.contents.len
+	var/lz1 = length(world.contents)
+	var/obj/cov_wv_marker/oz1 = new(locate(1, 1, world.maxz))
+	var/obj/cov_wv_marker/oz2 = new(locate(2, 1, world.maxz))
+	var/nzo = world.contents.len
+	del(oz1)
+	var/nzod = world.contents.len
+	world.maxz--
+	var/nz0 = world.contents.len
+	var/lz0 = length(world.contents)
+	world.maxx++
+	var/nx1 = world.contents.len
+	world.maxx--
+	var/nx0 = world.contents.len
+	del(o)
+	del(m)
+	del(d)
+	var/nend = world.contents.len
+	var/lend = length(world.contents)
+	return "0=[n0],[l0]|d=[nd-n0]|c=[nc-n0],[lc-l0]|t=[nt-nc]|z1=[nz1-nt],[lz1-nt]|zo=[nzo-nz1],[nzod-nz1]|z0=[nz0-nt],[lz0-nt]|x=[nx1-nz0],[nx0-nz0]|end=[nend-n0],[lend-l0]|a=[!isnull(a)]|oz2=[isnull(oz2)]"

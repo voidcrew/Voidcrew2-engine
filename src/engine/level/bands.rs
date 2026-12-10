@@ -553,6 +553,10 @@ impl Births {
             .then(|| first.checked_add((i - start) as u32))
             .flatten()
     }
+    pub(crate) fn range_at(&self, i: usize) -> Option<(usize, usize, u32)> {
+        let (&start, &(end, first)) = self.0.range(..=i).next_back()?;
+        (i < end).then_some((start, end, first))
+    }
 }
 
 pub(crate) struct Operation {
@@ -666,6 +670,9 @@ impl Operation {
         watch.checked.set(self.checked);
         watch.resized.set(false);
         self.watched = true;
+        if self.install.is_none() {
+            vm.world.light_suppress_region(self.rect);
+        }
         Ok(())
     }
     pub fn close(&mut self, vm: &Vm) {
@@ -675,6 +682,9 @@ impl Operation {
             w.dirty.borrow_mut().clear();
             vm.world.ref_counts.borrow_mut().band_lists = None;
             self.watched = false;
+            if self.install.is_none() && !self.skipped.is_empty() {
+                vm.world.light_requeue_region(self.rect);
+            }
         }
     }
     pub fn total(&self) -> usize {
@@ -745,7 +755,19 @@ impl Operation {
         if self.checked {
             let sub = self.span(self.cursor, last);
             let index = vm.engine.bands.cleanup.borrow();
-            for (id, flags) in bridge::cleanup::obligations(vm, sub, &index, false)? {
+            let native_release = self.install.is_none() && vm.world.lighting.get().is_some();
+            let whole_plane = {
+                let (w, h, _) = tiles.dims();
+                (self.rect.x, self.rect.y, self.rect.w, self.rect.h) == (1, 1, w, h)
+            };
+            for (id, flags) in bridge::cleanup::obligations(
+                vm,
+                sub,
+                &index,
+                false,
+                native_release,
+                whole_plane,
+            )? {
                 let newly_skipped = self.skipped.insert(self.rect.offset(id));
                 if let Some(trace) = &vm.engine.bridge.light_trace && trace.sample_obligation(id) {
                     bridge::cleanup::trace_obligation(vm, &index, id, flags, newly_skipped);
@@ -775,7 +797,7 @@ impl Operation {
                 }
                 let sub = self.span(i, end);
                 self.previous.extend(sub.previous_areas(tiles));
-                sub.scrub(vm, tiles, self.install.is_none());
+                sub.scrub(vm, tiles, self.install.is_none(), self.install.is_none().then_some(self.rect));
                 if let Some(install) = &mut self.install {
                     install.apply(
                         vm,
@@ -791,7 +813,7 @@ impl Operation {
                     if !self.watched && sub == self.rect {
                         self.before = tiles.level_bytes(sub.z);
                     }
-                    self.before += tiles.replace_band(sub, self.proto, None);
+                    self.before += tiles.replace_band_defer(sub, self.proto, None, &vm.engine.jobs);
                     if vm.heap().tagged_class(self.proto.class) {
                         for id in sub.ids() {
                             vm.heap().add_tile_tag(id);
@@ -825,10 +847,11 @@ impl Operation {
             if self.install.is_none() && self.skipped.is_empty() && self.modified.is_empty() {
                 vm.world.light_release_plane(self.rect);
                 if self.births.0.len() > 1 {
-                    tiles.compact_released_plane(
+                    tiles.compact_released_plane_defer(
                         self.rect,
                         self.proto,
                         self.births.serial(0).unwrap(),
+                        &vm.engine.jobs,
                     );
                 }
             }
@@ -926,8 +949,8 @@ impl Operation {
             let _mute = Mute::new(&tiles.band_watch, self.watched);
             count = 0;
             for sub in surviving {
-                sub.scrub(vm, tiles, true);
-                tiles.replace_band(sub, self.proto, None);
+                sub.scrub(vm, tiles, true, None);
+                tiles.replace_band_defer(sub, self.proto, None, &vm.engine.jobs);
                 if vm.heap().tagged_class(self.proto.class) {
                     for id in sub.ids() {
                         vm.heap().add_tile_tag(id);
@@ -936,6 +959,8 @@ impl Operation {
                 sub.notify(vm);
                 count += usize::from(sub.w) * usize::from(sub.h);
             }
+        } else {
+            vm.world.light_requeue_region(self.rect);
         }
         self.close(vm);
         Ok(count)
@@ -997,10 +1022,11 @@ impl Install {
             class: vm.world.default_turf,
             area: self.areas[0],
         };
-        tiles.replace_band(
+        tiles.replace_band_defer(
             sub,
             proto,
             Some((&cells, &self.data.classes, &self.areas, &self.data.looks)),
+            &vm.engine.jobs,
         );
         for (i, (&c, id)) in cells.iter().zip(sub.ids()).enumerate() {
             let i = i + start;

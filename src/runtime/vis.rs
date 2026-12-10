@@ -81,6 +81,46 @@ impl VisIndex {
         self.locs.get(&atom).copied()
     }
 
+    pub(crate) fn has_any_in(&self, rect: crate::engine::level::Rect) -> bool {
+        if self.contents.is_empty() && self.locs.is_empty() {
+            return false;
+        }
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        if self.contents.len() + self.locs.len() < area {
+            self.contents.keys().any(|&id| rect.contains(id))
+                || self.locs.keys().any(|&id| rect.contains(id))
+        } else {
+            rect.ids().any(|id| self.contents.contains_key(&id) || self.locs.contains_key(&id))
+        }
+    }
+
+    pub(crate) fn ids_in(&self, rect: crate::engine::level::Rect) -> Vec<u32> {
+        if self.contents.is_empty() && self.locs.is_empty() {
+            return Vec::new();
+        }
+        let area = usize::from(rect.w) * usize::from(rect.h);
+        let mut ids = Vec::new();
+        if self.contents.len() + self.locs.len() < area {
+            for &id in self.contents.keys() {
+                if rect.contains(id) {
+                    ids.push(id);
+                }
+            }
+            for &id in self.locs.keys() {
+                if rect.contains(id) && !self.contents.contains_key(&id) {
+                    ids.push(id);
+                }
+            }
+        } else {
+            for id in rect.ids() {
+                if self.contents.contains_key(&id) || self.locs.contains_key(&id) {
+                    ids.push(id);
+                }
+            }
+        }
+        ids
+    }
+
     /// Holders whose `vis_contents` changed since the last call, in id order.
     pub(crate) fn take_dirty(&mut self) -> Vec<u32> {
         let mut out: Vec<u32> = self.dirty.drain().collect();
@@ -224,7 +264,11 @@ impl Vm<'_> {
         }
         let list = self.vis_list(holder, VisSide::Contents);
         if self.lists().insert_vis_item(list, item, at) {
-            counted::track_add(&self.world.ref_counts, item);
+            counted::track_add_in(
+                &self.world.ref_counts,
+                super::refcount::Holder::List(list),
+                item,
+            );
         }
         self.vis_link_back(item.data, holder);
         self.vis_mark(holder);

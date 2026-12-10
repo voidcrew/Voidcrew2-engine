@@ -176,6 +176,7 @@ impl Receipt {
 #[derive(Default)]
 pub(crate) struct Sessions {
     pub(crate) cleanup: std::cell::RefCell<cleanup::Index>,
+    pub(crate) movables: std::cell::RefCell<movable_unload::Registry>,
     next: std::cell::Cell<u32>,
     current: std::cell::RefCell<Option<(u32, Session)>>,
 }
@@ -216,10 +217,26 @@ impl Session {
         }
         let start = Instant::now();
         let mut changes = Vec::new();
-        let step = if budget.is_some() { 1 } else { rows };
-        for _ in 0..rows.div_ceil(step) {
+        let mut remaining = rows;
+        while remaining > 0 && self.op.cursor < self.op.total() {
+            let step = if budget.is_some() {
+                if self.op.install.is_none() {
+                    // Align release steps to 16-row chunk boundaries while capping
+                    // each slice to ~2048 tiles so wide levels stay bounded.
+                    let max_step = (2048 / self.op.rect.w).max(1);
+                    let row = (self.op.cursor / usize::from(self.op.rect.w)) as u16;
+                    let y = self.op.rect.y + row;
+                    let align = 16 - ((y - 1) % 16);
+                    align.min(max_step).min(remaining)
+                } else {
+                    1
+                }
+            } else {
+                remaining
+            };
             let first = self.op.cursor;
             changes.extend(self.op.advance(cx.vm, step)?);
+            remaining -= step;
             if let Some(views) = &mut self.area_views {
                 if self.op.modified.is_empty() && self.op.skipped.is_empty() {
                     views.append(cx, &self.op, first)?;
@@ -426,8 +443,8 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     if session.op.checked && !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
         return Ok(cleanup::pending(cx));
     }
-    let rows = if session.op.checked {
-        rows.min(4096 / session.op.rect.w)
+    let rows = if session.op.checked && budget.is_none() {
+        rows.min((4096 / session.op.rect.w).max(1))
     } else {
         rows
     };
