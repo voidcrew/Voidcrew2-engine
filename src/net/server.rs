@@ -2033,12 +2033,21 @@ impl MapLink {
     fn visible_holders(&self, state: &VisState, root_world: Option<&WireWorld>) -> Vec<u32> {
         let mut ids = Vec::new();
         if let Some((ox, oy, z, w, h)) = self.cache
-            && !state.turfs.is_empty() && w > 0 && h > 0
+            && w > 0
+            && h > 0
         {
             let last_x = ox.saturating_add(w - 1);
-            for y in oy..=oy.saturating_add(h - 1) {
-                ids.extend(state.turfs.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
-                    .map(|&(_, _, _, id)| id));
+            if !state.turfs.is_empty() {
+                for y in oy..=oy.saturating_add(h - 1) {
+                    ids.extend(state.turfs.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
+                        .map(|&(_, _, _, id)| id));
+                }
+            }
+            if !state.native_borders.is_empty() {
+                for y in oy..=oy.saturating_add(h - 1) {
+                    ids.extend(state.native_borders.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
+                        .map(|&(_, _, _, id)| id));
+                }
             }
         }
         if state.by_movable.is_empty() { return ids; }
@@ -2065,6 +2074,9 @@ impl MapLink {
         let mut required = VisRequirements::default();
         while let Some(id) = pending.pop() {
             if !visited.insert(id) { continue; }
+            if state.native_border_ids.contains(&id) {
+                required.movables.insert(id);
+            }
             if let Some(holder) = state.holders.get(&id) {
                 for entry in &holder.items {
                     match *entry {
@@ -2079,6 +2091,9 @@ impl MapLink {
                             // A projected cell can itself be transparent. Its
                             // contents occupy their normal world coordinates.
                             pending.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                            if !state.native_borders.is_empty() {
+                                pending.extend(state.native_borders.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                            }
                             for object in world.objects.in_rect(x, y, 1, 1, z) {
                                 required.movables.insert(object.object_id);
                                 pending.push(object.object_id);
@@ -2112,6 +2127,9 @@ impl MapLink {
                 .chain(self.vis_sent.keys().copied()).collect();
             for &(x, y, z) in self.vis_remote.keys() {
                 ids.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                if !state.native_borders.is_empty() {
+                    ids.extend(state.native_borders.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                }
             }
             ids
         } else {
@@ -2629,6 +2647,10 @@ pub struct Server {
     image_child_looks: ImageChildLooks,
     /// Every vis_contents holder the VM has, as the wire sees it (`flush_vis_contents`).
     vis: super::snapshot::Shared<VisState>,
+    /// Exact VM-side `vis_contents` per holder, kept separate so native see-through
+    /// projections merge cleanly with DM `vis_contents` without losing either side.
+    dm_vis: HashMap<u32, VisHolder>,
+    native_see_through: NativeSeeThroughState,
     vis_scanned: bool,
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
@@ -2689,6 +2711,54 @@ struct VisRequirements {
     turfs: std::collections::BTreeSet<(u16, u16, u16)>,
 }
 
+/// Synthetic wire-only object IDs for native see-through border holders live in
+/// `0x6000_0000..0x7fff_ffff`, disjoint from both VM heap objects and `TILE_BASE`.
+const NATIVE_BORDER_BASE: u32 = 0x6000_0000;
+
+#[derive(Clone, Debug)]
+struct NativeBorder {
+    id: u32,
+    below: (u16, u16, u16),
+    below_cell: u32,
+    record: WireObject,
+}
+
+#[derive(Default)]
+struct NativeSeeThroughState {
+    active_turfs: std::collections::BTreeMap<(u16, u16, u16), (u32, (u16, u16, u16), u32)>,
+    active_borders: std::collections::BTreeMap<(u16, u16, u16), NativeBorder>,
+    borders_by_id: HashMap<u32, (u16, u16, u16)>,
+    free_border_ids: Vec<u32>,
+    next_border_id: u32,
+    border_appid: Option<u32>,
+    last_gen: u64,
+    last_dims: (u16, u16, u16),
+    last_views: Vec<(u16, u16, u16, u16, u16)>,
+    last_z_links: Vec<(u16, Option<u16>)>,
+    dm_vis_dirty: bool,
+}
+
+impl NativeSeeThroughState {
+    fn alloc_border_id(&mut self) -> u32 {
+        if let Some(id) = self.free_border_ids.pop() {
+            return id;
+        }
+        let id = NATIVE_BORDER_BASE + self.next_border_id;
+        self.next_border_id = self.next_border_id.wrapping_add(1) & 0x1fff_ffff;
+        id
+    }
+
+    fn record_for(&self, id: u32) -> Option<&WireObject> {
+        let pos = self.borders_by_id.get(&id)?;
+        self.active_borders.get(pos).map(|b| &b.record)
+    }
+
+    fn invalidate(&mut self) {
+        self.last_dims = (0, 0, 0);
+        self.dm_vis_dirty = true;
+    }
+}
+
 /// The wire's view of every non-empty vis_contents.
 #[derive(Clone, Default, Debug)]
 struct VisState {
@@ -2696,6 +2766,9 @@ struct VisState {
     holders: std::collections::BTreeMap<u32, VisHolder>,
     /// Ordered (z, y, x, holder) supports one bounded lookup per visible row.
     turfs: std::collections::BTreeSet<(u16, u16, u16, u32)>,
+    /// Ordered (z, y, x, synthetic_id) for wire-only native see-through border holders.
+    native_borders: std::collections::BTreeSet<(u16, u16, u16, u32)>,
+    native_border_ids: HashSet<u32>,
     by_movable: HashMap<u32, Vec<u32>>,
     /// Movable item -> the holders that name it.
     by_item: HashMap<u32, Vec<u32>>,
@@ -2704,6 +2777,26 @@ struct VisState {
 }
 
 impl VisState {
+    fn set_native_border(&mut self, id: u32, pos: (u16, u16, u16), below: VisEntry) {
+        let holder = VisHolder {
+            place: VisPlace::Movable(id),
+            items: vec![below],
+        };
+        if self.holders.get(&id) != Some(&holder) {
+            self.set(id, Some(holder));
+        }
+        self.native_borders.insert((pos.2, pos.1, pos.0, id));
+        self.native_border_ids.insert(id);
+    }
+
+    fn remove_native_border(&mut self, id: u32, pos: (u16, u16, u16)) {
+        self.native_borders.remove(&(pos.2, pos.1, pos.0, id));
+        self.native_border_ids.remove(&id);
+        if self.holders.contains_key(&id) {
+            self.set(id, None);
+        }
+    }
+
     /// Update flat turf cell IDs in place after pure XY growth without
     /// rescanning the VM heap.
     fn rebase_turf_cells(&mut self, width: u16, height: u16) {
@@ -2953,6 +3046,48 @@ fn image_retractions_for_removed(
     }
     out.sort_by_key(|r| r.object);
     out
+}
+
+fn native_border_holder_body(vm: &Vm<'_>) -> Vec<u8> {
+    let mut record = super::appearance::AppearanceRecord::template(super::world::APP_OBSTACLE)
+        .expect("built-in obj appearance template");
+    record.id = 0;
+    record.name = b"z holder".to_vec();
+    record.suffix.clear();
+    record.icon = 0xffff;
+    record.icon_state.clear();
+    record.text.clear();
+    record.maptext.clear();
+    record.verbs.clear();
+    record.overlays.clear();
+    record.underlays.clear();
+    record.layer = 3.0;
+    record.dir = 2;
+    let (plane, app_flags) = vm
+        .class_paths
+        .iter()
+        .position(|p| p == "/obj/effect/abstract/z_holder")
+        .map(|ci| {
+            let class = ci as u32;
+            let plane = crate::engine::level::bridge::class_field(vm, class, "plane")
+                .filter(|v| v.tag == 0x2a && v.as_f32().is_finite())
+                .map_or(0i16, |v| v.as_f32() as i16);
+            let flags = crate::engine::level::bridge::class_field(vm, class, "appearance_flags")
+                .filter(|v| v.tag == 0x2a && v.as_f32().is_finite())
+                .map_or(32u32, |v| v.as_f32().clamp(0.0, 65535.0) as u32);
+            (plane, flags)
+        })
+        .unwrap_or((0, 32));
+    record.word = (record.word & !(1 | 2 | 0x3000 | (0x7ff << 21)))
+        | 4
+        | (3 << 12)
+        | ((app_flags & 0x7ff) << 21);
+    record.vars = super::appearance::AppearanceVars::default();
+    record.vars.plane = plane;
+    if app_flags & (1 << 11) != 0 {
+        record.vars.flags2 |= 1;
+    }
+    record.encode([vm.world.tile_w, vm.world.tile_h])
 }
 
 fn vis_holder(vm: &Vm<'_>, world: &WireWorld, holder: u32) -> VisHolder {
@@ -3556,6 +3691,8 @@ impl Server {
             #[cfg(test)]
             injected_accept_errors: std::collections::VecDeque::new(),
             vis: Default::default(),
+            dm_vis: HashMap::new(),
+            native_see_through: NativeSeeThroughState::default(),
             vis_scanned: false,
             vis_objects: HashMap::new(),
             vis_dirty: HashSet::new(),
@@ -3673,8 +3810,337 @@ impl Server {
             holders.extend(vm.vis_holders());
         }
         for holder in holders {
-            self.vis.set(holder, Some(vis_holder(vm, world, holder)));
+            let entry = vis_holder(vm, world, holder);
+            if entry.items.is_empty() {
+                self.dm_vis.remove(&holder);
+            } else {
+                self.dm_vis.insert(holder, entry.clone());
+            }
+            self.native_see_through.dm_vis_dirty = true;
+            self.vis.set(holder, Some(entry));
         }
+    }
+
+    fn clear_native_see_through(&mut self, release_world_state: bool) {
+        let active_turfs = std::mem::take(&mut self.native_see_through.active_turfs);
+        for (_, (turf_id, _, _)) in active_turfs {
+            let dm = self.dm_vis.get(&turf_id).cloned();
+            if self.vis.holders.get(&turf_id) != dm.as_ref() {
+                self.vis.set(turf_id, dm);
+            }
+        }
+        let active_borders = std::mem::take(&mut self.native_see_through.active_borders);
+        self.native_see_through.borders_by_id.clear();
+        for (pos, border) in active_borders {
+            self.vis.remove_native_border(border.id, pos);
+            if release_world_state
+                && let Some(world) = self.world.as_mut()
+            {
+                world.refs.release(border.id);
+            }
+            self.native_see_through.free_border_ids.push(border.id);
+        }
+        if release_world_state
+            && let Some(appid) = self.native_see_through.border_appid.take()
+            && let Some(world) = self.world.as_mut()
+        {
+            world.release_appearance(appid);
+        } else if !release_world_state {
+            self.native_see_through.border_appid = None;
+        }
+        self.native_see_through.last_dims = (0, 0, 0);
+        self.native_see_through.last_views.clear();
+        self.native_see_through.last_z_links.clear();
+        self.native_see_through.dm_vis_dirty = false;
+    }
+
+    fn sync_native_see_through(&mut self, vm: &Vm<'_>, recycled: &mut Vec<u32>) {
+        let Some(tiles) = vm.world.tiles.as_deref() else {
+            if !self.native_see_through.active_turfs.is_empty()
+                || !self.native_see_through.active_borders.is_empty()
+            {
+                self.clear_native_see_through(true);
+            }
+            return;
+        };
+        if !tiles.see_through.active() {
+            if !self.native_see_through.active_turfs.is_empty()
+                || !self.native_see_through.active_borders.is_empty()
+            {
+                self.clear_native_see_through(true);
+            }
+            return;
+        }
+        let Some(world) = self.world.as_ref() else { return };
+        let dims = (world.width, world.height, world.depth);
+        let st_gen = tiles.see_through.generation();
+        let mut views: Vec<(u16, u16, u16, u16, u16)> = self
+            .clients
+            .iter()
+            .filter(|c| c.sent_refresh)
+            .filter_map(|c| c.cache)
+            .collect();
+        views.sort_unstable();
+        views.dedup();
+        if views.is_empty() {
+            if !self.native_see_through.active_turfs.is_empty()
+                || !self.native_see_through.active_borders.is_empty()
+            {
+                self.clear_native_see_through(true);
+            }
+            return;
+        }
+        // Snapshot the below_z mapping for every z reachable from active views so raw
+        // SSmapping edits are caught even if rd_light_stack was not called.
+        let mut z_links: Vec<(u16, Option<u16>)> = Vec::new();
+        {
+            let mut z_queue: Vec<u16> = views.iter().map(|v| v.2).collect();
+            let mut z_seen = HashSet::new();
+            while let Some(z0) = z_queue.pop() {
+                if !z_seen.insert(z0) {
+                    continue;
+                }
+                let below0 = crate::engine::level::see_through::below_z(vm, z0 + 1)
+                    .map(|b| b - 1)
+                    .filter(|&b| b < dims.2);
+                z_links.push((z0, below0));
+                if let Some(b0) = below0 {
+                    z_queue.push(b0);
+                }
+            }
+            z_links.sort_unstable();
+        }
+        if !self.native_see_through.dm_vis_dirty
+            && self.native_see_through.last_gen == st_gen
+            && self.native_see_through.last_dims == dims
+            && self.native_see_through.last_views == views
+            && self.native_see_through.last_z_links == z_links
+        {
+            return;
+        }
+        let below_of = |z0: u16| -> Option<u16> {
+            z_links
+                .binary_search_by_key(&z0, |&(z, _)| z)
+                .ok()
+                .and_then(|i| z_links[i].1)
+        };
+        let is_st = |x0: u16, y0: u16, z0: u16| -> bool {
+            x0 < dims.0
+                && y0 < dims.1
+                && z0 < dims.2
+                && tiles
+                    .see_through
+                    .is_tile(tiles, crate::engine::tiles::tile_id(x0 + 1, y0 + 1, z0 + 1))
+        };
+        let flat_cell = |x0: u16, y0: u16, z0: u16| -> u32 {
+            (u32::from(z0) * u32::from(dims.1) + u32::from(y0)) * u32::from(dims.0) + u32::from(x0)
+        };
+
+        let mut desired_turfs: std::collections::BTreeMap<(u16, u16, u16), (u32, (u16, u16, u16), u32)> =
+            std::collections::BTreeMap::new();
+        let mut desired_borders: std::collections::BTreeMap<(u16, u16, u16), ((u16, u16, u16), u32)> =
+            std::collections::BTreeMap::new();
+        let mut pending: Vec<(u16, u16, u16)> = Vec::new();
+        let mut visited: HashSet<(u16, u16, u16)> = HashSet::new();
+        for &(ox, oy, z0, w, h) in &views {
+            if z0 >= dims.2 || w == 0 || h == 0 {
+                continue;
+            }
+            let x_end = ox.saturating_add(w).min(dims.0);
+            let y_end = oy.saturating_add(h).min(dims.1);
+            for y0 in oy..y_end {
+                for x0 in ox..x_end {
+                    if visited.insert((x0, y0, z0)) {
+                        pending.push((x0, y0, z0));
+                    }
+                }
+            }
+        }
+
+        let contents = vm.world.contents.borrow();
+        let dm_projects = |x0: u16, y0: u16, z0: u16, target: (u16, u16, u16)| -> bool {
+            let tid = crate::engine::tiles::tile_id(x0 + 1, y0 + 1, z0 + 1);
+            let matches_target = |holder: &VisHolder| {
+                holder.items.iter().any(|it| {
+                    matches!(*it, VisEntry::Turf { x, y, z, .. } if (x, y, z) == target)
+                })
+            };
+            if self.dm_vis.get(&tid).is_some_and(matches_target) {
+                return true;
+            }
+            contents
+                .get(tid)
+                .iter()
+                .any(|&occ| self.dm_vis.get(&occ).is_some_and(matches_target))
+        };
+
+        while let Some((x0, y0, z0)) = pending.pop() {
+            // Also follow any existing DM vis_contents on this cell so a legacy transparent
+            // tile directly above a native see-through level stacks cleanly.
+            let tid = crate::engine::tiles::tile_id(x0 + 1, y0 + 1, z0 + 1);
+            for holder in self.dm_vis.get(&tid).into_iter().chain(
+                contents
+                    .get(tid)
+                    .iter()
+                    .filter_map(|occ| self.dm_vis.get(occ)),
+            ) {
+                for entry in &holder.items {
+                    if let VisEntry::Turf { x, y, z, .. } = *entry
+                        && x < dims.0
+                        && y < dims.1
+                        && z < dims.2
+                        && visited.insert((x, y, z))
+                    {
+                        pending.push((x, y, z));
+                    }
+                }
+            }
+            let Some(bz0) = below_of(z0) else {
+                continue;
+            };
+            let target = (x0, y0, bz0);
+            let target_cell = flat_cell(x0, y0, bz0);
+            if is_st(x0, y0, z0) {
+                desired_turfs.insert((x0, y0, z0), (tid, target, target_cell));
+                if visited.insert(target) {
+                    pending.push(target);
+                }
+                continue;
+            }
+            // Opaque cell: check if any of the 8 neighbors on z0 is a native see-through tile.
+            let x_lo = x0.saturating_sub(1);
+            let x_hi = (x0 + 1).min(dims.0.saturating_sub(1));
+            let y_lo = y0.saturating_sub(1);
+            let y_hi = (y0 + 1).min(dims.1.saturating_sub(1));
+            let mut touches_st = false;
+            'nbr: for ny in y_lo..=y_hi {
+                for nx in x_lo..=x_hi {
+                    if (nx != x0 || ny != y0) && is_st(nx, ny, z0) {
+                        touches_st = true;
+                        break 'nbr;
+                    }
+                }
+            }
+            if touches_st && !dm_projects(x0, y0, z0, target) {
+                desired_borders.insert((x0, y0, z0), (target, target_cell));
+                if visited.insert(target) {
+                    pending.push(target);
+                }
+            }
+        }
+        drop(contents);
+
+        // Reconcile direct turf projections.
+        let removed_turfs: Vec<((u16, u16, u16), u32)> = self
+            .native_see_through
+            .active_turfs
+            .iter()
+            .filter(|(pos, _)| !desired_turfs.contains_key(*pos))
+            .map(|(&pos, &(tid, _, _))| (pos, tid))
+            .collect();
+        for (pos, tid) in removed_turfs {
+            self.native_see_through.active_turfs.remove(&pos);
+            let dm = self.dm_vis.get(&tid).cloned();
+            if self.vis.holders.get(&tid) != dm.as_ref() {
+                self.vis.set(tid, dm);
+            }
+        }
+        for (&pos, &(tid, below, below_cell)) in &desired_turfs {
+            let mut merged = self.dm_vis.get(&tid).cloned().unwrap_or(VisHolder {
+                place: VisPlace::Turf(pos.0, pos.1, pos.2),
+                items: Vec::new(),
+            });
+            let entry = VisEntry::Turf {
+                cell: below_cell,
+                x: below.0,
+                y: below.1,
+                z: below.2,
+            };
+            if !merged.items.contains(&entry) {
+                merged.items.push(entry);
+            }
+            if self.vis.holders.get(&tid) != Some(&merged) {
+                self.vis.set(tid, Some(merged));
+            }
+        }
+        self.native_see_through.active_turfs = desired_turfs;
+
+        // Reconcile synthetic wire-only border holders. Allocate new borders before
+        // releasing removed ones so refs are never recycled within the same tick.
+        if !desired_borders.is_empty() && self.native_see_through.border_appid.is_none() {
+            let body = native_border_holder_body(vm);
+            let world = self.world.as_mut().unwrap();
+            let (appid, _, reused) = world.intern_appearance(body);
+            if reused {
+                recycled.push(appid);
+            }
+            self.native_see_through.border_appid = Some(appid);
+        }
+        let border_appid = self.native_see_through.border_appid;
+        for (&pos, &(below, below_cell)) in &desired_borders {
+            let entry = VisEntry::Turf {
+                cell: below_cell,
+                x: below.0,
+                y: below.1,
+                z: below.2,
+            };
+            if let Some(existing) = self.native_see_through.active_borders.get_mut(&pos) {
+                if existing.below != below || existing.below_cell != below_cell {
+                    existing.below = below;
+                    existing.below_cell = below_cell;
+                    self.vis.set_native_border(existing.id, pos, entry);
+                }
+            } else {
+                let id = self.native_see_through.alloc_border_id();
+                let world = self.world.as_mut().unwrap();
+                let (reference, key) = world.refs.ensure(Table::Obj, id);
+                let record = WireObject {
+                    object_id: id,
+                    appid: border_appid.expect("border appearance interned"),
+                    reference,
+                    key,
+                    kind: 0x09,
+                    x: pos.0,
+                    y: pos.1,
+                    z: pos.2,
+                    dir: 2,
+                    pixel: [0; 4],
+                };
+                self.native_see_through.borders_by_id.insert(id, pos);
+                self.native_see_through.active_borders.insert(
+                    pos,
+                    NativeBorder {
+                        id,
+                        below,
+                        below_cell,
+                        record,
+                    },
+                );
+                self.vis.set_native_border(id, pos, entry);
+            }
+        }
+        let removed_borders: Vec<(u16, u16, u16)> = self
+            .native_see_through
+            .active_borders
+            .keys()
+            .copied()
+            .filter(|pos| !desired_borders.contains_key(pos))
+            .collect();
+        for pos in removed_borders {
+            if let Some(border) = self.native_see_through.active_borders.remove(&pos) {
+                self.native_see_through.borders_by_id.remove(&border.id);
+                self.vis.remove_native_border(border.id, pos);
+                if let Some(world) = self.world.as_mut() {
+                    world.refs.release(border.id);
+                }
+                self.native_see_through.free_border_ids.push(border.id);
+            }
+        }
+        self.native_see_through.last_gen = st_gen;
+        self.native_see_through.last_dims = dims;
+        self.native_see_through.last_views = views;
+        self.native_see_through.last_z_links = z_links;
+        self.native_see_through.dm_vis_dirty = false;
     }
 
     /// Bring every connection's view of vis_contents in line with the VM: the holders
@@ -3686,6 +4152,8 @@ impl Server {
         if self.clients.is_empty() && self.capture_dir.is_none() {
             let _ = vm.take_vis_dirty();
             self.vis_dirty.clear();
+            self.dm_vis.clear();
+            self.clear_native_see_through(true);
             if !self.vis.holders.is_empty() {
                 self.vis = Default::default();
             }
@@ -3707,7 +4175,30 @@ impl Server {
         }
         self.vis.changed.clear();
         for &holder in &changed {
-            self.vis.set(holder, Some(vis_holder(vm, world, holder)));
+            let entry = vis_holder(vm, world, holder);
+            if entry.items.is_empty() {
+                self.dm_vis.remove(&holder);
+                self.native_see_through.dm_vis_dirty = true;
+                if !self
+                    .native_see_through
+                    .active_turfs
+                    .values()
+                    .any(|&(tid, _, _)| tid == holder)
+                {
+                    self.vis.set(holder, None);
+                }
+            } else {
+                self.dm_vis.insert(holder, entry.clone());
+                self.native_see_through.dm_vis_dirty = true;
+                if !self
+                    .native_see_through
+                    .active_turfs
+                    .values()
+                    .any(|&(tid, _, _)| tid == holder)
+                {
+                    self.vis.set(holder, Some(entry));
+                }
+            }
         }
         // Replacing a holder's vis_contents changes its draw index. Stock
         // keeps that membership across a visual-only write to a child.
@@ -3720,6 +4211,8 @@ impl Server {
             }
             self.flush_vm_object_deltas(vm);
         }
+        let mut recycled = Vec::new();
+        self.sync_native_see_through(vm, &mut recycled);
         self.resolve_pending_vis_zs(vm, None);
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
@@ -3761,8 +4254,11 @@ impl Server {
             }
         }
         let mut records = HashMap::new();
-        let mut recycled = Vec::new();
         for id in needed {
+            if let Some(record) = self.native_see_through.record_for(id) {
+                records.insert(id, record.clone());
+                continue;
+            }
             if let Some(record) = world.objects.get(id) {
                 records.insert(id, record.clone());
                 continue;
@@ -3866,6 +4362,7 @@ impl Server {
     /// Install the initial VM-derived wire scene. Live updates patch this scene
     /// in place; a full snapshot should only be installed once at boot.
     pub fn set_world(&mut self, mut world: WireWorld) {
+        self.clear_native_see_through(false);
         self.pending_tiles = Default::default();
         self.pending_objects.clear();
         self.pending_object_z.clear();
@@ -5976,8 +6473,75 @@ impl Server {
     }
 
     fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>, extra_view: Option<(u16, u16, u16, Viewport)>) {
-        if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
+        if self.pending_objects.is_empty() {
             return;
+        }
+        let native_st = vm
+            .world
+            .tiles
+            .as_deref()
+            .is_some_and(|t| t.see_through.active());
+        if self.vis.holders.is_empty() && !native_st {
+            return;
+        }
+        if native_st
+            && let Some(tiles) = vm.world.tiles.as_deref()
+            && let Some(w) = self.world.as_ref()
+        {
+            let mut rects: Vec<(u16, u16, u16, u16, u16)> = self
+                .clients
+                .iter()
+                .filter(|c| c.sent_refresh)
+                .filter_map(|c| c.cache)
+                .collect();
+            if let Some((x, y, z, view)) = extra_view {
+                let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+                rects.push((ox, oy, z, rw, rh));
+            }
+            let mut st_zs = Vec::new();
+            let mut visited_z = HashSet::new();
+            while let Some((ox, oy, z0, rw, rh)) = rects.pop() {
+                if z0 >= w.depth || rw == 0 || rh == 0 {
+                    continue;
+                }
+                let Some(bz0) = crate::engine::level::see_through::below_z(vm, z0 + 1)
+                    .map(|b| b - 1)
+                    .filter(|&b| b < w.depth)
+                else {
+                    continue;
+                };
+                let x0 = ox.saturating_sub(1);
+                let y0 = oy.saturating_sub(1);
+                let x1 = ox.saturating_add(rw).min(w.width);
+                let y1 = oy.saturating_add(rh).min(w.height);
+                let mut found = false;
+                'scan: for y in y0..y1 {
+                    for x in x0..x1 {
+                        if tiles.see_through.is_tile(
+                            tiles,
+                            crate::engine::tiles::tile_id(x + 1, y + 1, z0 + 1),
+                        ) {
+                            found = true;
+                            break 'scan;
+                        }
+                    }
+                }
+                if found {
+                    if self.pending_objects.contains_key(&bz0) && !st_zs.contains(&bz0) {
+                        st_zs.push(bz0);
+                    }
+                    if visited_z.insert(bz0) {
+                        rects.push((ox, oy, bz0, rw, rh));
+                    }
+                }
+            }
+            st_zs.sort_unstable();
+            for z in st_zs {
+                self.resolve_pending_objects_for_z(vm, z);
+            }
+            if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
+                return;
+            }
         }
         if self.capture_dir.is_some() {
             let mut needed_zs = Vec::new();
@@ -6476,10 +7040,12 @@ impl Server {
     }
 
     fn notify_world_resize(&mut self, old_xy: (u16, u16), old_depth: u16) {
-        let Some(world) = self.world.as_ref() else { return };
-        let new_xy = (world.width, world.height);
+        let Some((new_w, new_h, new_depth)) = self.world.as_ref().map(|w| (w.width, w.height, w.depth)) else {
+            return;
+        };
+        let new_xy = (new_w, new_h);
         let xy_changed = new_xy != old_xy;
-        let z_shrunk = world.depth < old_depth;
+        let z_shrunk = new_depth < old_depth;
         if xy_changed || z_shrunk {
             let pure_growth = new_xy.0 >= old_xy.0 && new_xy.1 >= old_xy.1 && !z_shrunk;
             let single_axis_growth = pure_growth && ((new_xy.0 > old_xy.0) ^ (new_xy.1 > old_xy.1));
@@ -6487,11 +7053,24 @@ impl Server {
                 // Keep vis holders without a full-heap VM rescan; only flat turf
                 // cell IDs inside VisEntry::Turf change when XY grows.
                 self.vis.rebase_turf_cells(new_xy.0, new_xy.1);
+                let w = u32::from(new_xy.0);
+                let h = u32::from(new_xy.1);
+                for holder in self.dm_vis.values_mut() {
+                    for entry in &mut holder.items {
+                        if let VisEntry::Turf { cell, x, y, z } = entry {
+                            *cell = (u32::from(*z) * h + u32::from(*y)) * w + u32::from(*x);
+                        }
+                    }
+                }
+                self.native_see_through.invalidate();
             } else {
                 // Drop holders and items on cropped tiles or levels.
+                self.dm_vis.clear();
+                self.clear_native_see_through(true);
                 self.vis = Default::default();
                 self.vis_scanned = false;
             }
+            let world = self.world.as_ref().unwrap();
             if xy_changed {
                 let mut any_active = false;
                 for client in &mut self.clients {

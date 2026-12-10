@@ -100,10 +100,11 @@ impl Plane {
         [self.above, self.below].into_iter().flatten().any(|z| {
             let other = tile_id(x, y, z);
             tiles.class_of(other).is_some_and(|class| {
-                tiles.vertical.get(class).map_or_else(
-                    || vm.class_paths[class as usize].starts_with("/turf/open/openspace"),
-                    vertical::Vertical::transparent,
-                )
+                !tiles.see_through.is_class(class)
+                    && tiles.vertical.get(class).map_or_else(
+                        || vm.class_paths[class as usize].starts_with("/turf/open/openspace"),
+                        vertical::Vertical::transparent,
+                    )
             }) || listener_fields.iter().find_map(|&field| vm.heap().allocated_get(other,field))
                 .is_some_and(|v| v.truthy())
         })
@@ -182,9 +183,14 @@ pub(super) fn resolve_rows(
                 let mut aliases = plane_aliases.clone();
                 let mut apps = Vec::new();
                 if let Some(list) = tiles.image_value(base.image, overlays) {
-                    let wall = plane.shifted(vm, Val::num(-5.))?;
                     for app in vm.lists().items(list.data) {
-                        apps.push(vm.appearance_on_plane(&frame, app, wall));
+                        let app_plane = vm.appearance_field(app, plane_field);
+                        if app_plane.tag != 0x2a || app_plane == Val::num(-32767.) {
+                            apps.push(app);
+                        } else {
+                            let shifted_app = plane.shifted(vm, app_plane)?;
+                            apps.push(vm.appearance_on_plane(&frame, app, shifted_app));
+                        }
                     }
                 }
                 let area = Val::object(area);

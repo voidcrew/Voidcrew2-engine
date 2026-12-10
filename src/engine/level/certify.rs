@@ -9,12 +9,13 @@ use std::collections::{BTreeMap, BTreeSet};
 mod smoothed;
 pub(crate) use smoothed::Smoothed;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 struct Declaration {
     states: BTreeSet<String>,
     emitting: BTreeSet<String>,
     evidence: Evidence,
     smoothed: Option<Smoothed>,
+    static_overlay: Option<Val>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,6 +34,10 @@ impl Registry {
 
     pub(super) fn smoothed(&self, path: &str) -> Option<Smoothed> {
         self.0.borrow().as_ref()?.get(path)?.smoothed.clone()
+    }
+
+    pub(super) fn static_overlay(&self, path: &str) -> Option<Val> {
+        self.0.borrow().as_ref()?.get(path)?.static_overlay
     }
 
     pub(super) fn is_legacy(&self) -> bool {
@@ -205,6 +210,7 @@ fn check_probe(
     probe: Val,
     states: &BTreeSet<String>,
     smoothed: Option<&Smoothed>,
+    static_overlay: Option<Val>,
 ) -> Result<(), String> {
     let vm = cx.vm;
     let path = &vm.class_paths[class as usize];
@@ -230,6 +236,14 @@ fn check_probe(
         if let Some(appearance) = smoothed
             && appearance.check_probe_field(cx, &key, v)?
         {
+            continue;
+        }
+        if key == "overlays"
+            && let Some(expected) = static_overlay
+        {
+            if v.tag != 0x28 || api::list_items(cx, v)? != [expected] {
+                return Err("probe self.overlays differs from declared static_overlay".into());
+            }
             continue;
         }
         image_var(&key)?;
@@ -359,11 +373,81 @@ fn check_probe(
     Ok(())
 }
 
+pub(super) fn parse_static_overlay(cx: &BridgeCx, value: Val) -> Result<Val, String> {
+    let vm = cx.vm;
+    let app = if value.tag == 0x29
+        && vm
+            .heap()
+            .class_of(value.data)
+            .and_then(|c| vm.class_paths.get(c as usize))
+            .map(String::as_str)
+            == Some("/mutable_appearance")
+    {
+        let (over, under) = vm.layered_appearances(value);
+        if !over.is_empty() || !under.is_empty() {
+            return Err("static_overlay cannot have nested overlays or underlays".into());
+        }
+        let _site = crate::runtime::reclaim::Site::enter(crate::runtime::reclaim::SITE_LEVEL_BRIDGE);
+        vm.read_appearance(cx.frame, value)
+    } else {
+        value
+    };
+    if app.tag != crate::runtime::APPEARANCE {
+        return Err("expected a static mutable_appearance for static_overlay".into());
+    }
+    let mut allowed = Vec::new();
+    for name in [
+        "icon",
+        "icon_state",
+        "alpha",
+        "color",
+        "layer",
+        "plane",
+        "dir",
+        "appearance_flags",
+        "pixel_x",
+        "pixel_y",
+        "pixel_w",
+        "pixel_z",
+        "blend_mode",
+        "mouse_opacity",
+        "name",
+        "invisibility",
+    ] {
+        allowed.extend(vm.string_ids(name));
+    }
+    let valid = vm
+        .appearances
+        .borrow()
+        .entries
+        .get(app.data as usize)
+        .is_some_and(|entry| {
+            entry.entries().all(|(id, val)| {
+                !matches!(val.tag, 0x28 | 0x29 | crate::runtime::FROZEN_TRANSFORM)
+                    && (id >= u32::MAX - 3 || allowed.contains(&id))
+            })
+        });
+    if !valid {
+        return Err("static_overlay must contain only static scalar/icon fields".into());
+    }
+    Ok(app)
+}
+
 fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
-    let fields: BTreeMap<_, _> =
-        api::spec_fields(cx, row, &["icon_states", "emitting", "evidence", "probe", "smoothed"])?
-            .into_iter()
-            .collect();
+    let fields: BTreeMap<_, _> = api::spec_fields(
+        cx,
+        row,
+        &[
+            "icon_states",
+            "emitting",
+            "evidence",
+            "probe",
+            "smoothed",
+            "static_overlay",
+        ],
+    )?
+    .into_iter()
+    .collect();
     let states = match fields.get("icon_states").filter(|v| v.tag != 0) {
         Some(list) => strings(cx, *list)?,
         None => BTreeSet::from([icon(
@@ -383,13 +467,30 @@ fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
     if !emitting.is_subset(&states) {
         return Err("emitting state outside icon_states".into());
     }
-    let smoothed = fields.get("smoothed").filter(|v| v.tag != 0)
-        .map(|&value| Smoothed::parse(cx, class, value)).transpose()?;
+    let smoothed = fields
+        .get("smoothed")
+        .filter(|v| v.tag != 0)
+        .map(|&value| Smoothed::parse(cx, class, value))
+        .transpose()?;
+    let static_overlay = fields
+        .get("static_overlay")
+        .filter(|v| v.tag != 0)
+        .map(|&value| {
+            if super::bridge::mineral(&cx.vm.class_paths[class as usize]) || smoothed.is_some() {
+                return Err("static_overlay is only supported on non-smoothed open turfs".into());
+            }
+            parse_static_overlay(cx, value)
+        })
+        .transpose()?;
     let evidence =
         match api::arg_text(cx, &[*fields.get("evidence").ok_or("missing evidence")?], 0)?.as_str()
         {
-            "reviewed" if smoothed.is_none() => Evidence::Reviewed,
-            "reviewed" => return Err("smoothed images require constructor probe evidence".into()),
+            "reviewed" if smoothed.is_none() && static_overlay.is_none() => Evidence::Reviewed,
+            "reviewed" => {
+                return Err(
+                    "smoothed and static_overlay images require constructor probe evidence".into(),
+                )
+            }
             "probe" => {
                 check_probe(
                     cx,
@@ -397,6 +498,7 @@ fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
                     *fields.get("probe").ok_or("missing probe evidence")?,
                     &states,
                     smoothed.as_ref(),
+                    static_overlay,
                 )?;
                 Evidence::Probe
             }
@@ -407,6 +509,7 @@ fn parse(cx: &BridgeCx, class: u32, row: Val) -> Result<Declaration, String> {
         emitting,
         evidence,
         smoothed,
+        static_overlay,
     })
 }
 
@@ -455,6 +558,7 @@ mod tests {
             emitting: ["b".to_owned()].into(),
             evidence: Evidence::Reviewed,
             smoothed: None,
+            static_overlay: None,
         };
         assert!(registry.reviewed(legacy));
         assert!(registry.record(legacy, Err("listener".into())).is_err());
@@ -767,6 +871,248 @@ mod tests {
                 .expect("rd_image_define without plane must succeed");
                 let ApiCall::Value(handle) = ok else { panic!() };
                 assert!(handle.as_f32() >= 1.0);
+            },
+        );
+    }
+
+    #[test]
+    fn static_overlay_certification_and_image_define_checks() {
+        use crate::engine::tiles::{Proto, TileMap};
+        use crate::runtime::{
+            TestClassDefault, WORLD, byondapi::ApiCall, with_custom_classes_and_procs_vm,
+        };
+        use std::rc::Rc;
+
+        let gas = "o2=21;n2=79;TEMP=293.15";
+        with_custom_classes_and_procs_vm(
+            &[
+                ("/turf/open", "/turf"),
+                ("/turf/open/openspace", "/turf/open"),
+                ("/turf/open/openspace/tidal_water", "/turf/open/openspace"),
+                ("/mutable_appearance", "/image"),
+                ("/datum/gas_mixture", "/datum"),
+                ("/datum/gas_mixture/immutable", "/datum/gas_mixture"),
+                (
+                    "/datum/gas_mixture/immutable/planetary",
+                    "/datum/gas_mixture/immutable",
+                ),
+                (
+                    "/datum/gas_mixture/immutable/planetary/shared_turf",
+                    "/datum/gas_mixture/immutable/planetary",
+                ),
+            ],
+            &[
+                ("/turf/open/openspace/tidal_water", "plane", TestClassDefault::Num(-6.0)),
+                ("/turf/open/openspace/tidal_water", "layer", TestClassDefault::Num(2.0)),
+                ("/turf/open/openspace/tidal_water", "icon_state", TestClassDefault::Text("pure_open")),
+                ("/turf/open/openspace/tidal_water", "initial_gas_mix", TestClassDefault::Text(gas)),
+                ("/turf/open/openspace/tidal_water", "planetary_atmos", TestClassDefault::Num(1.0)),
+                ("/turf/open/openspace/tidal_water", "flags_1", TestClassDefault::Num(0.0)),
+                (
+                    "/turf/open/openspace/tidal_water",
+                    "baseturfs",
+                    TestClassDefault::ClassPath(0x0a, "/turf/open/openspace/tidal_water"),
+                ),
+            ],
+            &[("/turf", "Initialize")],
+            |vm| {
+                let water_path = vm.text_to_path("/turf/open/openspace/tidal_water");
+                let water = water_path.data;
+                let ma_class = vm.text_to_path("/mutable_appearance").data;
+                let area = vm.heap().alloc(vm.world.default_area, &[]);
+                let glob = vm.heap().alloc(0, &[]);
+                let ssair = vm.heap().alloc(0, &[]);
+                let shared_air = vm
+                    .heap()
+                    .alloc(vm.text_to_path("/datum/gas_mixture/immutable/planetary/shared_turf").data, &[]);
+                let planet_air = vm
+                    .heap()
+                    .alloc(vm.text_to_path("/datum/gas_mixture/immutable/planetary").data, &[]);
+                let gas_val = Val {
+                    tag: 6,
+                    data: vm.alloc_string(gas.into()),
+                };
+                let shared_map = vm.lists().create(vec![], false);
+                vm.lists().set(shared_map, gas_val, Val::object(shared_air));
+                let planetary_map = vm.lists().create(vec![], false);
+                vm.lists().set(planetary_map, gas_val, Val::object(planet_air));
+                vm.heap().set(
+                    glob,
+                    vm.alloc_name("planetary_shared_turf_air"),
+                    Val { tag: 0x28, data: shared_map },
+                );
+                vm.heap().set(
+                    ssair,
+                    vm.alloc_name("planetary"),
+                    Val { tag: 0x28, data: planetary_map },
+                );
+                {
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let tiles = Rc::new(TileMap::new(
+                        vm.type_field,
+                        vm.density_id,
+                        vm.opacity_id,
+                        vec![],
+                        world.ref_counts.clone(),
+                        world.next_object_creation.clone(),
+                    ));
+                    tiles.resize_xy(2, 2);
+                    tiles.grow_z(2, Proto { class: water, area });
+                    world.tiles = Some(tiles.clone());
+                    world.bindings = tiles.bindings.clone();
+                    let grid = world.grid.get_mut();
+                    grid.dimensions = (2, 2, 2);
+                    grid.positions.tiles = Some(tiles.clone());
+                    grid.turfs.clear();
+                    world.contents.get_mut().tiles = Some(tiles);
+                }
+                for (name, id) in [("GLOB", glob), ("SSair", ssair)] {
+                    let name_id = vm.alloc_name(name);
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let slot = {
+                        let mut globals = world.globals.borrow_mut();
+                        let slot = globals.len();
+                        globals.push(Val::object(id));
+                        slot
+                    };
+                    world.global_vars.entries.push((name_id, slot, 0));
+                    world.global_vars.entries.sort_by_key(|e| e.0);
+                }
+
+                let _binding = vm.exec.bind_world(&vm.world);
+                let frame = vm.standalone_frame(WORLD, 0);
+                let cx = BridgeCx { vm, frame: &frame, depth: 0, func: "rd_class_certify" };
+                let mk_ma = |state: &str, plane: f32, alpha: f32| {
+                    let id = vm.heap().alloc(
+                        ma_class,
+                        &[
+                            (vm.alloc_name("icon_state"), api::make_text(&cx, state)),
+                            (vm.alloc_name("plane"), Val::num(plane)),
+                            (vm.alloc_name("alpha"), Val::num(alpha)),
+                        ],
+                    );
+                    Val::object(id)
+                };
+                let good_ma = mk_ma("water", -32767., 100.);
+                let other_ma = mk_ma("lava", -32767., 100.);
+                let good_app = vm.read_appearance(&frame, good_ma);
+                let other_app = vm.read_appearance(&frame, other_ma);
+
+                let run_certify = |evidence: &str, declared: Val, probe_overlays: Val| -> Result<(), String> {
+                    let row = api::make_assoc(
+                        &cx,
+                        &[
+                            ("flags_1", Val::num(32.)),
+                            ("baseturfs", water_path),
+                            ("air", Val::object(shared_air)),
+                            ("planetary_atmos", Val::num(1.)),
+                            ("overlays", probe_overlays),
+                        ],
+                    );
+                    let probe = api::make_assoc(
+                        &cx,
+                        &[
+                            ("type", api::make_text(&cx, "/turf/open/openspace/tidal_water")),
+                            ("requested", Val::num(2.)),
+                            ("completed", Val::num(2.)),
+                            ("row", row),
+                            ("observed", api::make_list(&cx, &[])),
+                            ("reasons", api::make_list(&cx, &[])),
+                            ("other", api::make_list(&cx, &[])),
+                            ("verdict", api::make_text(&cx, "image")),
+                        ],
+                    );
+                    let claim = api::make_assoc(
+                        &cx,
+                        &[
+                            ("evidence", api::make_text(&cx, evidence)),
+                            ("static_overlay", declared),
+                            ("probe", probe),
+                        ],
+                    );
+                    let BridgeOut::Value(out) = certify(&cx, &[water_path, claim]).unwrap() else {
+                        panic!("expected immediate certify result");
+                    };
+                    if out == Val::num(1.) {
+                        Ok(())
+                    } else {
+                        Err(vm.string_of(out.data))
+                    }
+                };
+
+                // Reviewed evidence is rejected when static_overlay is set.
+                assert!(
+                    run_certify("reviewed", good_ma, api::make_list(&cx, &[good_app]))
+                        .unwrap_err()
+                        .contains("probe evidence")
+                );
+                // Mismatched probe overlays are rejected.
+                assert!(
+                    run_certify("probe", good_ma, api::make_list(&cx, &[other_app]))
+                        .unwrap_err()
+                        .contains("differs from declared static_overlay")
+                );
+                // Matching static_overlay certifies cleanly.
+                assert_eq!(
+                    run_certify("probe", good_ma, api::make_list(&cx, &[good_app])),
+                    Ok(())
+                );
+
+                // rd_image_define rejects missing or mismatched static_overlay.
+                let call_define = |extra: Option<(&str, Val)>| {
+                    let mut fields = vec![
+                        ("flags_1", Val::num(32.)),
+                        ("baseturfs", water_path),
+                        ("name", api::make_text(&cx, "tidal water")),
+                        ("initial_gas_mix", gas_val),
+                        ("air", Val::object(shared_air)),
+                        ("icon_state", api::make_text(&cx, "pure_open")),
+                        ("version", Val::num(3.)),
+                    ];
+                    if let Some(pair) = extra {
+                        fields.push(pair);
+                    }
+                    let spec = api::make_assoc(&cx, &fields);
+                    api::try_call(
+                        vm,
+                        &frame,
+                        0,
+                        api::make_text(&cx, "rustdream"),
+                        api::make_text(&cx, "byond:rd_image_define"),
+                        &[water_path, spec],
+                    )
+                    .unwrap()
+                };
+                assert!(
+                    call_define(None)
+                        .err()
+                        .expect("missing static_overlay must fail")
+                        .contains("missing static_overlay")
+                );
+                assert!(
+                    call_define(Some(("static_overlay", other_ma)))
+                        .err()
+                        .expect("mismatched static_overlay must fail")
+                        .contains("differs from certified declaration")
+                );
+                let ApiCall::Value(handle) =
+                    call_define(Some(("static_overlay", good_ma))).expect("matching static_overlay")
+                else {
+                    panic!()
+                };
+                assert!(handle.as_f32() >= 1.0);
+
+                // Resolving rows on a stacked plane (offset 1) preserves FLOAT_PLANE (-32767)
+                // on the static overlay instead of shifting it to the wall plane.
+                let tiles = vm.world.tiles.as_deref().unwrap();
+                let overlays_field = vm.special_list_ids()[0];
+                let list_val = tiles.image_value(handle.as_f32() as u16, overlays_field).unwrap();
+                let items = vm.lists().items(list_val.data);
+                assert_eq!(items, vec![good_app]);
+                assert_eq!(
+                    vm.appearance_field(items[0], vm.alloc_name("plane")),
+                    Val::num(-32767.)
+                );
             },
         );
     }

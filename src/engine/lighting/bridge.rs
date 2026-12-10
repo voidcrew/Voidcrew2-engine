@@ -214,6 +214,11 @@ fn stack(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             }
         }
         lights.topology.levels.insert(z, links);
+        if let Some(tiles) = cx.vm.world.tiles.as_deref()
+            && tiles.see_through.active()
+        {
+            tiles.see_through.bump();
+        }
         if let Some(tiles) = cx.vm.world.tiles.as_deref().filter(|t| t.level_may_have(z as u16, |c|
             t.vertical.get(c).is_some_and(crate::engine::level::vertical::Vertical::transparent))) {
             drop(lights);

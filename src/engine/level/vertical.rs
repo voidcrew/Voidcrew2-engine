@@ -27,7 +27,7 @@ impl Registry {
         !self.0.borrow().is_empty()
     }
 
-    fn register(&self, class: u32, value: Vertical) -> Result<(), String> {
+    pub(crate) fn register(&self, class: u32, value: Vertical) -> Result<(), String> {
         let mut rows = self.0.borrow_mut();
         let i = class as usize;
         if i >= rows.len() {

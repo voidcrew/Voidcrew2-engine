@@ -257,7 +257,7 @@ fn decode_request(cx: &BridgeCx, arg: Val) -> Result<(TableRequest, Option<u64>,
                     || path.starts_with("/turf/open/openspace"),
                     |v| v != Vertical::Solid,
                 );
-            if non_solid {
+            if non_solid && !tiles_ref.is_some_and(|tiles| tiles.see_through.is_class(id)) {
                 vertical_eager.insert(id);
             }
         }

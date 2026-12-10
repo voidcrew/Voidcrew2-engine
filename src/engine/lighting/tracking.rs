@@ -184,6 +184,16 @@ impl WorldState {
                 })
         })
     }
+    pub(crate) fn light_below_z(&self, z: i32) -> Option<Option<u16>> {
+        let reg = self.lighting.get()?;
+        let lights = reg.borrow();
+        lights
+            .topology
+            .levels
+            .get(&z)
+            .map(|&(_, below, _)| u16::try_from(below).ok().filter(|&b| b >= 1))
+    }
+
     pub(crate) fn light_cleanup_cells(
         &self,
         rect: Rect,
@@ -200,10 +210,59 @@ impl WorldState {
                 visit(id, true, false);
             }
         }
+        let tiles = self.tiles.as_deref();
+        let depth = tiles.map_or(0, |t| t.dims().2);
+        let native_st = |id: u32| tiles.is_some_and(|t| t.see_through.is_tile(t, id));
+        let mut linked_zs = Vec::new();
+        let rz = i32::from(rect.z);
+        for (&level, &(_, below, above)) in &lights.topology.levels {
+            let candidates = if level == rz {
+                [below, above]
+            } else if below == rz || above == rz {
+                [level, 0]
+            } else {
+                [0, 0]
+            };
+            for nz in candidates {
+                if let Ok(nz16) = u16::try_from(nz)
+                    && nz16 >= 1
+                    && nz16 <= depth
+                    && nz16 != rect.z
+                    && !linked_zs.contains(&nz16)
+                {
+                    linked_zs.push(nz16);
+                }
+            }
+        }
         for id in rect.ids() {
             let (x, y, z) = crate::engine::tiles::tile_xyz(id);
             let p = (i32::from(x), i32::from(y), i32::from(z));
-            if lights.topology.tiles.contains_key(&p) || lights.topology.incoming.contains_key(&p) {
+            let tile_oblig = lights.topology.tiles.get(&p).is_some_and(|row| {
+                receivers || !(row.declared && native_st(id))
+            });
+            let incoming_oblig = lights.topology.incoming.get(&p).is_some_and(|&count| {
+                if receivers {
+                    return count != 0;
+                }
+                let mut native_count = 0usize;
+                for &nz in &linked_zs {
+                    let other_id = crate::engine::tiles::tile_id(x, y, nz);
+                    let other_p = (p.0, p.1, i32::from(nz));
+                    if native_st(other_id)
+                        && let Some(row) = lights.topology.tiles.get(&other_p)
+                        && row.declared
+                    {
+                        if row.below == Some(p) {
+                            native_count += 1;
+                        }
+                        if row.above == Some(p) {
+                            native_count += 1;
+                        }
+                    }
+                }
+                count > native_count
+            });
+            if tile_oblig || incoming_oblig {
                 visit(id, false, false);
             }
             if receivers && lights.receivers.has(p) {
@@ -233,6 +292,11 @@ impl WorldState {
                     if *above == z {
                         *above = 0;
                     }
+                }
+                if let Some(tiles) = self.tiles.as_deref()
+                    && tiles.see_through.active()
+                {
+                    tiles.see_through.bump();
                 }
             }
         }
@@ -481,6 +545,45 @@ mod tests {
             assert_eq!(lights.topology.levels.get(&2), Some(&(true, 0, 0)));
             assert_eq!(lights.topology.tiles[&above].below, None);
             assert!(lights.topology.incoming.is_empty());
+        });
+    }
+
+    #[test]
+    fn native_see_through_declared_links_skip_soft_cleanup_but_stay_strict_for_receivers() {
+        with_lighting_fixture(0, |vm, proto| {
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            let upper = vm.turf_at(3, 3, 2).unwrap();
+            let lower = vm.turf_at(3, 3, 1).unwrap();
+            let st_class = proto.class;
+            tiles.vertical.register(st_class, crate::engine::level::vertical::Vertical::Open).unwrap();
+            tiles.see_through.register(st_class, true);
+            test_light_call(vm, "rd_light_stack", &[2., 1., 1., 0.].map(Val::num)).unwrap();
+
+            let upper_rect = Rect { z: 2, x: 3, y: 3, w: 1, h: 1 };
+            let lower_rect = Rect { z: 1, x: 3, y: 3, w: 1, h: 1 };
+            let mut soft_upper = Vec::new();
+            vm.world.light_cleanup_cells(upper_rect, false, |id, _, _| soft_upper.push(id));
+            let mut soft_lower = Vec::new();
+            vm.world.light_cleanup_cells(lower_rect, false, |id, _, _| soft_lower.push(id));
+            assert!(soft_upper.is_empty(), "declared native see-through upper should have 0 soft obligations: {soft_upper:?}");
+            assert!(soft_lower.is_empty(), "floor below declared native see-through should have 0 soft obligations: {soft_lower:?}");
+
+            // Strict mode (receivers=true) still reports both upper and lower links.
+            let mut strict_upper = Vec::new();
+            vm.world.light_cleanup_cells(upper_rect, true, |id, _, _| strict_upper.push(id));
+            let mut strict_lower = Vec::new();
+            vm.world.light_cleanup_cells(lower_rect, true, |id, _, _| strict_lower.push(id));
+            assert_eq!(strict_upper, vec![upper]);
+            assert_eq!(strict_lower, vec![lower]);
+
+            // Removing see_through restores soft cleanup obligations.
+            tiles.see_through.register(st_class, false);
+            let mut legacy_upper = Vec::new();
+            vm.world.light_cleanup_cells(upper_rect, false, |id, _, _| legacy_upper.push(id));
+            let mut legacy_lower = Vec::new();
+            vm.world.light_cleanup_cells(lower_rect, false, |id, _, _| legacy_lower.push(id));
+            assert_eq!(legacy_upper, vec![upper]);
+            assert_eq!(legacy_lower, vec![lower]);
         });
     }
 }

@@ -4,6 +4,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 
 mod level_lighting;
+mod see_through;
 
 struct Capture(Vec<Value>);
 impl Capture {
