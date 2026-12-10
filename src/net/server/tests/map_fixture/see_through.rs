@@ -370,3 +370,852 @@ fn native_see_through_projects_borders_stacks_tracks_edits_and_coexists() {
         },
     );
 }
+
+struct StackedSeaFixture {
+    sea: u32,
+    water: u32,
+    beacon_class: u32,
+}
+
+fn with_stacked_sea_vm<R>(
+    width: u16,
+    height: u16,
+    depth: u16,
+    stack_links: &[(u16, u16)],
+    f: impl FnOnce(&mut Vm<'_>, &StackedSeaFixture, &mut Server) -> R,
+) -> R {
+    let mut out = None;
+    with_custom_classes_and_procs_vm(
+        &[
+            ("/turf/open", "/turf"),
+            ("/turf/open/reef", "/turf/open"),
+            ("/turf/open/sea", "/turf/open"),
+            ("/turf/open/openspace", "/turf/open"),
+            ("/turf/open/openspace/water", "/turf/open/openspace"),
+            ("/obj/effect", "/obj"),
+            ("/obj/effect/abstract", "/obj/effect"),
+            ("/obj/effect/abstract/z_holder", "/obj/effect/abstract"),
+            ("/obj/item", "/obj"),
+            ("/obj/item/beacon", "/obj/item"),
+        ],
+        &[
+            ("/obj/effect/abstract/z_holder", "plane", TestClassDefault::Num(35.0)),
+            (
+                "/obj/effect/abstract/z_holder",
+                "appearance_flags",
+                TestClassDefault::Num(32.0),
+            ),
+        ],
+        &[],
+        |vm| {
+            vm.engine.jobs = crate::engine::jobs::JobSystem::new(4);
+            let reef_path = vm.text_to_path("/turf/open/reef");
+            let sea_path = vm.text_to_path("/turf/open/sea");
+            let water_path = vm.text_to_path("/turf/open/openspace/water");
+            let beacon_class = vm.text_to_path("/obj/item/beacon").data;
+            let reef = reef_path.data;
+            let sea = sea_path.data;
+            let water = water_path.data;
+            let area = vm.heap().alloc(vm.world.default_area, &[]);
+            let proto = Proto { class: reef, area };
+
+            {
+                let world = Rc::get_mut(&mut vm.world).unwrap();
+                let tiles = Rc::new(TileMap::new(
+                    vm.type_field,
+                    vm.density_id,
+                    vm.opacity_id,
+                    vec![],
+                    world.ref_counts.clone(),
+                    world.next_object_creation.clone(),
+                ));
+                tiles.resize_xy(width, height);
+                tiles.grow_z(depth, proto);
+                world.tiles = Some(tiles.clone());
+                world.bindings = tiles.bindings.clone();
+                let grid = world.grid.get_mut();
+                grid.dimensions = (i32::from(width), i32::from(height), i32::from(depth));
+                grid.positions.tiles = Some(tiles.clone());
+                grid.turfs.clear();
+                world.contents.get_mut().tiles = Some(tiles);
+            }
+            let _binding = vm.exec.bind_world(&vm.world);
+
+            // Configure level stack links (1-based `(z, below_z)` pairs).
+            for z1 in 1..=depth {
+                let below1 = stack_links
+                    .iter()
+                    .find_map(|&(z, b)| (z == z1).then_some(b))
+                    .unwrap_or(0);
+                let above1 = stack_links
+                    .iter()
+                    .find_map(|&(z, b)| (b == z1).then_some(z))
+                    .unwrap_or(0);
+                test_light_call(
+                    vm,
+                    "rd_light_stack",
+                    &[f32::from(z1), 1., f32::from(below1), f32::from(above1)].map(Val::num),
+                )
+                .unwrap();
+            }
+            assert_eq!(
+                call_bridge(vm, "rd_class_see_through", &[sea_path, Val::num(1.)]),
+                Val::num(1.)
+            );
+            assert_eq!(
+                call_bridge(vm, "rd_class_see_through", &[water_path, Val::num(1.)]),
+                Val::num(1.)
+            );
+
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            scene.player.object_id = u32::MAX;
+            scene.objects = crate::net::ids::ObjectIndex::default();
+            scene.resize_grid(width, height, depth);
+            scene.appids.reserve_boot(0..32);
+            for id in 0u32..32 {
+                scene.set_appearance_body(id, [id.to_le_bytes().as_slice(), &[id as u8]].concat());
+            }
+            server.set_world(scene);
+            let fixture = StackedSeaFixture {
+                sea,
+                water,
+                beacon_class,
+            };
+            out = Some(f(vm, &fixture, &mut server));
+        },
+    );
+    out.unwrap()
+}
+
+fn spawn_beacon_at(vm: &Vm<'_>, class: u32, x0: u16, y0: u16, z0: u16) -> u32 {
+    let obj = vm.heap().alloc(
+        class,
+        &[(vm.type_field, Val { tag: 0x3f, data: class })],
+    );
+    set_loc(
+        &vm.standalone_frame(WORLD, 0),
+        obj,
+        Val::object(tile_id(x0 + 1, y0 + 1, z0 + 1)),
+    );
+    obj
+}
+
+fn place_beacon(server: &mut Server, vm: &Vm<'_>, obj: u32, eager: bool) {
+    if eager {
+        server.place_movable_now(vm, obj);
+    } else {
+        server.place_movable(vm, obj);
+    }
+}
+
+fn add_active_viewer(
+    server: &mut Server,
+    conn_id: u64,
+    mob_id: u32,
+    pos: (u16, u16, u16),
+    view_xy: (u16, u16),
+) {
+    let (mut c, _peer) = loopback_client();
+    c.conn_id = conn_id;
+    c.key = Some(0x3050_0000 + conn_id as u32);
+    c.phase = Phase::Active;
+    c.sent_refresh = true;
+    c.skin_sent = true;
+    c.res_listed = true;
+    c.self_mob = Some(mob_id);
+    c.player_x = pos.0;
+    c.player_y = pos.1;
+    c.player_z = pos.2;
+    let view = Viewport::from_view(view_xy.0, view_xy.1);
+    c.assume_bounds(server.world.as_ref().unwrap(), view);
+    let (ox, oy, w, h) = server.world.as_ref().unwrap().cache_rect(pos.0, pos.1, view);
+    c.cache = Some((ox, oy, pos.2, w, h));
+    c.cache_centre = Some(pos);
+    c.set_hud(Arc::new(WireHud::default()));
+    server.push_client(c);
+}
+
+fn tick_vis(server: &mut Server, vm: &Vm<'_>, serial: bool) {
+    if !serial {
+        server.begin_map_tick(vm);
+    }
+    server.flush_vis_contents(vm);
+    if !serial {
+        server.finish_map_tick(vm);
+    }
+}
+
+/// Move a viewer via `resync_view` in the real server tick order
+/// (`flush_vis_contents` -> `resync_view` on tick N, where `resolve_tiles`
+/// materializes deferred objects below, then `flush_vis_contents` on tick N+1
+/// to publish `0x00d8` for the newly installed cache).
+fn resync_viewers_real_ticks(
+    server: &mut Server,
+    vm: &Vm<'_>,
+    moves: &[(u64, u32, (u16, u16, u16), (u16, u16))],
+    serial: bool,
+) {
+    if !serial {
+        server.begin_map_tick(vm);
+    }
+    server.flush_vm_object_deltas(vm);
+    server.flush_vis_contents(vm);
+    for &(conn_id, mob_id, pos, view_xy) in moves {
+        server.resync_view(
+            vm,
+            conn_id,
+            ViewTarget {
+                mob: mob_id,
+                eye: mob_id,
+                mob_mapped: true,
+                eye_perspective: false,
+                dir: 2,
+                pos: Some(pos),
+                view: view_xy,
+            },
+        );
+    }
+    if !serial {
+        server.finish_map_tick(vm);
+    }
+    tick_vis(server, vm, serial);
+}
+
+fn move_viewer_and_tick(
+    server: &mut Server,
+    vm: &Vm<'_>,
+    conn_id: u64,
+    mob_id: u32,
+    pos: (u16, u16, u16),
+    view_xy: (u16, u16),
+    serial: bool,
+) {
+    resync_viewers_real_ticks(server, vm, &[(conn_id, mob_id, pos, view_xy)], serial);
+}
+
+/// Walk a viewer in a single tick via `apply_moved_mob` -> `flush_vis_contents`
+/// (`resolve_tiles` + `project_follow` + same-tick vis publish).
+fn walk_viewer_same_tick(
+    server: &mut Server,
+    vm: &Vm<'_>,
+    conn_id: u64,
+    mob_id: u32,
+    pos: (u16, u16, u16),
+    serial: bool,
+) {
+    if !serial {
+        server.begin_map_tick(vm);
+    }
+    server.apply_moved_mob(vm, conn_id, mob_id, tile_id(pos.0 + 1, pos.1 + 1, pos.2 + 1), 2);
+    server.flush_vm_object_deltas(vm);
+    server.flush_vis_contents(vm);
+    if !serial {
+        server.finish_map_tick(vm);
+    }
+}
+
+/// Part 1: deferred objects below see-through tiles are sent on the exact same
+/// step a see-through tile enters view (`resolve_tiles` path) and on the tick
+/// path (`flush_vis_contents`), matching eager placement byte-for-byte in both
+/// serial and parallel runs.
+#[test]
+fn deferred_below_see_through_matches_eager_on_resolve_tiles_and_tick() {
+    fn run_case(eager: bool, serial: bool) -> Vec<Vec<u8>> {
+        with_stacked_sea_vm(64, 64, 2, &[(2, 1)], |vm, fx, server| {
+            server.capture_serial = serial;
+            let tiles = vm.world.tiles.as_deref().unwrap();
+            // Sea patch on top level z0=1 (1-based z=2) around (30..34, 30..34).
+            for y0 in 30..34 {
+                for x0 in 30..34 {
+                    tiles.reset_class(tile_id(x0 + 1, y0 + 1, 2), fx.sea);
+                }
+            }
+
+            // Deferred objects below sea and below an opaque 8-neighbor border tile.
+            let under_sea = spawn_beacon_at(vm, fx.beacon_class, 31, 31, 0);
+            let under_border = spawn_beacon_at(vm, fx.beacon_class, 29, 31, 0);
+            place_beacon(server, vm, under_sea, eager);
+            place_beacon(server, vm, under_border, eager);
+            if !eager {
+                assert!(server.pending_objects.contains(under_sea));
+                assert!(server.pending_objects.contains(under_border));
+            }
+
+            // Client 1 starts inland at (8, 8, 1), far from sea.
+            add_active_viewer(server, 1, 5001, (8, 8, 1), (11, 11));
+            // Client 2 starts inland at (8, 20, 1) and will arrive after Client 1.
+            add_active_viewer(server, 2, 5002, (8, 20, 1), (11, 11));
+            tick_vis(server, vm, serial);
+            for c in &mut server.clients {
+                c.out.clear();
+            }
+            if !eager {
+                assert!(server.pending_objects.contains(under_sea));
+                assert!(server.pending_objects.contains(under_border));
+            }
+
+            // Step A (`resolve_tiles` same-tick walking path via `apply_moved_mob`):
+            // Client 1 steps from inland into view of the sea and receives deferred objects
+            // below both sea and border on the exact same tick.
+            walk_viewer_same_tick(server, vm, 1, 5001, (28, 31, 1), serial);
+            assert!(server.clients[0].known_vis_ref(under_sea).is_some(), "under_sea visible on walk");
+            assert!(server.clients[0].known_vis_ref(under_border).is_some(), "under_border visible on walk");
+            assert!(!server.pending_objects.contains(under_sea));
+            assert!(!server.pending_objects.contains(under_border));
+
+            // Step B (`flush_vis_contents` tick path): spawn a new deferred object under
+            // already-viewed sea without moving the client.
+            let spawned_live = spawn_beacon_at(vm, fx.beacon_class, 32, 32, 0);
+            place_beacon(server, vm, spawned_live, eager);
+            if !eager {
+                assert!(server.pending_objects.contains(spawned_live));
+            }
+            tick_vis(server, vm, serial);
+            assert!(
+                server.clients[0].known_vis_ref(spawned_live).is_some(),
+                "newly deferred object below sea must appear on the tick path"
+            );
+            assert!(!server.pending_objects.contains(spawned_live));
+
+            // Step C (`flush_vis_contents` tick path): tile flips opaque -> sea while
+            // a deferred object already sits below it.
+            let flip_obj = spawn_beacon_at(vm, fx.beacon_class, 25, 31, 0);
+            place_beacon(server, vm, flip_obj, eager);
+            if !eager {
+                assert!(server.pending_objects.contains(flip_obj));
+            }
+            tiles.reset_class(tile_id(26, 32, 2), fx.sea);
+            tick_vis(server, vm, serial);
+            assert!(
+                server.clients[0].known_vis_ref(flip_obj).is_some(),
+                "deferred object under newly see-through tile must appear on tick path"
+            );
+
+            // Step D: second client arrives at the same shore after Client 1.
+            move_viewer_and_tick(server, vm, 2, 5002, (28, 31, 1), (11, 11), serial);
+            assert!(server.clients[1].known_vis_ref(under_sea).is_some());
+            assert!(server.clients[1].known_vis_ref(under_border).is_some());
+            assert!(server.clients[1].known_vis_ref(spawned_live).is_some());
+            assert!(server.clients[1].known_vis_ref(flip_obj).is_some());
+
+            server.clients.iter().map(|c| c.out.to_vec()).collect()
+        })
+    }
+
+    let eager_serial = run_case(true, true);
+    let deferred_serial = run_case(false, true);
+    let eager_parallel = run_case(true, false);
+    let deferred_parallel = run_case(false, false);
+
+    assert_eq!(deferred_serial, eager_serial, "deferred serial must match eager serial byte-for-byte");
+    assert_eq!(deferred_parallel, eager_parallel, "deferred parallel must match eager parallel byte-for-byte");
+    assert_eq!(deferred_serial, deferred_parallel, "serial and parallel wire streams must match byte-for-byte");
+}
+
+/// Part 1 + Part 2: three stacked levels (`z=3 -> z=2 -> z=1`), level-2 native
+/// borders, multi-client recursion where Client A sees opaque `z=2` and Client B
+/// sees see-through `z=2`, and right/top `+1` border edges outside `cache_rect`.
+#[test]
+fn deferred_three_stacked_levels_multi_client_and_top_right_borders_match_eager() {
+    fn run_case(eager: bool, serial: bool) -> Vec<Vec<u8>> {
+        with_stacked_sea_vm(96, 96, 3, &[(3, 2), (2, 1)], |vm, fx, server| {
+            server.capture_serial = serial;
+            let tiles = vm.world.tiles.as_deref().unwrap();
+
+            // Region A (around 16, 16): sea on z=3, OPAQUE reef on z=2.
+            tiles.reset_class(tile_id(17, 17, 3), fx.sea);
+
+            // Region B (around 48, 48): sea on z=3, water on z=2 at (48, 48),
+            // opaque reef on z=2 at (47, 48) (a level-2 native border!).
+            tiles.reset_class(tile_id(49, 49, 3), fx.sea);
+            tiles.reset_class(tile_id(48, 49, 3), fx.sea);
+            tiles.reset_class(tile_id(49, 49, 2), fx.water);
+
+            // Region C (around 48, 16) for right/top `+1` border edge test:
+            // Place sea tiles at x=ox+rw (right edge + 1) and y=oy+rh (top edge + 1)
+            // so opaque cells inside cache_rect get native borders!
+            let (ox_c, oy_c, rw_c, rh_c) = server
+                .world
+                .as_ref()
+                .unwrap()
+                .cache_rect(48, 16, Viewport::from_view(11, 11));
+            let right_outside_x = ox_c + rw_c;
+            let top_outside_y = oy_c + rh_c;
+            tiles.reset_class(tile_id(right_outside_x + 1, 17, 3), fx.sea);
+            tiles.reset_class(tile_id(49, top_outside_y + 1, 3), fx.sea);
+
+            // Place objects on z0=1 (1-based z=2) and z0=0 (1-based z=1).
+            let obj_a_l2 = spawn_beacon_at(vm, fx.beacon_class, 16, 16, 1);
+            let obj_b_l2 = spawn_beacon_at(vm, fx.beacon_class, 48, 48, 1);
+            let obj_b_l3_direct = spawn_beacon_at(vm, fx.beacon_class, 48, 48, 0);
+            let obj_b_l3_border = spawn_beacon_at(vm, fx.beacon_class, 47, 48, 0);
+            let obj_c_right = spawn_beacon_at(vm, fx.beacon_class, right_outside_x - 1, 16, 1);
+            let obj_c_top = spawn_beacon_at(vm, fx.beacon_class, 48, top_outside_y - 1, 1);
+            for obj in [
+                obj_a_l2,
+                obj_b_l2,
+                obj_b_l3_direct,
+                obj_b_l3_border,
+                obj_c_right,
+                obj_c_top,
+            ] {
+                place_beacon(server, vm, obj, eager);
+            }
+
+            // Start all 3 clients far (>35 tiles) from Regions A, B, C.
+            add_active_viewer(server, 1, 5001, (4, 88, 2), (11, 11));
+            add_active_viewer(server, 2, 5002, (88, 88, 2), (11, 11));
+            add_active_viewer(server, 3, 5003, (88, 4, 2), (11, 11));
+            tick_vis(server, vm, serial);
+            for c in &mut server.clients {
+                c.out.clear();
+            }
+
+            // Move A, B, C via `resync_view` in real tick order so all three caches are active together.
+            resync_viewers_real_ticks(
+                server,
+                vm,
+                &[
+                    (1u64, 5001u32, (16u16, 16u16, 2u16), (11, 11)),
+                    (2u64, 5002u32, (48u16, 48u16, 2u16), (11, 11)),
+                    (3u64, 5003u32, (48u16, 16u16, 2u16), (11, 11)),
+                ],
+                serial,
+            );
+
+            assert!(server.clients[0].known_vis_ref(obj_a_l2).is_some(), "Client A sees L2 under sea");
+            assert!(server.clients[1].known_vis_ref(obj_b_l2).is_some(), "Client B sees L2 under sea");
+            assert!(
+                server.clients[1].known_vis_ref(obj_b_l3_direct).is_some(),
+                "Client B sees L3 through 2 layers of see-through"
+            );
+            assert!(
+                server.clients[1].known_vis_ref(obj_b_l3_border).is_some(),
+                "Client B sees L3 through level-2 native border"
+            );
+            assert!(
+                server.clients[2].known_vis_ref(obj_c_right).is_some(),
+                "Client C sees L2 under right +1 border edge"
+            );
+            assert!(
+                server.clients[2].known_vis_ref(obj_c_top).is_some(),
+                "Client C sees L2 under top +1 border edge"
+            );
+
+            // Also verify the tick path when a new L3 deferred object spawns under Client B
+            // while Client A is also present on z=2 (guards against broken visited_z).
+            let live_l3 = spawn_beacon_at(vm, fx.beacon_class, 48, 48, 0);
+            place_beacon(server, vm, live_l3, eager);
+            if !eager {
+                assert!(server.pending_objects.contains(live_l3));
+            }
+            tick_vis(server, vm, serial);
+            assert!(
+                server.clients[1].known_vis_ref(live_l3).is_some(),
+                "Client B must receive newly deferred L3 object on tick path even with Client A on z=2"
+            );
+
+            server.clients.iter().map(|c| c.out.to_vec()).collect()
+        })
+    }
+
+    let eager_serial = run_case(true, true);
+    let deferred_serial = run_case(false, true);
+    let eager_parallel = run_case(true, false);
+    let deferred_parallel = run_case(false, false);
+
+    assert_eq!(deferred_serial, eager_serial, "3-level deferred serial must match eager serial");
+    assert_eq!(deferred_parallel, eager_parallel, "3-level deferred parallel must match eager parallel");
+    assert_eq!(deferred_serial, deferred_parallel, "3-level serial must match parallel");
+}
+
+/// Part 2 audit: DM `vis_contents` stacked both above and below native
+/// see-through materializes deferred objects on both `resolve_tiles` and tick paths.
+#[test]
+fn deferred_dm_vis_and_native_see_through_stack_both_ways() {
+    fn run_case(eager: bool) -> Vec<u8> {
+        with_stacked_sea_vm(64, 64, 3, &[(3, 2), (2, 1)], |vm, fx, server| {
+            let tiles = vm.world.tiles.as_deref().unwrap();
+            let vis_field = vm.special_list_ids()[4];
+            let set_vis = |owner: u32, items: Vec<Val>| {
+                let frame = vm.standalone_frame(WORLD, 0);
+                frame.set_cache(Val::object(owner));
+                let list_id = vm.lists().create(items, false);
+                vm.vis_assign(&frame, &Var::Field(vis_field), Val { tag: 0x28, data: list_id })
+                    .unwrap();
+            };
+
+            // Path 1: DM vis_contents on opaque turf (20, 20, z0=2) -> native sea at (20, 20, z0=1) -> obj on z0=0.
+            tiles.reset_class(tile_id(21, 21, 2), fx.water);
+            set_vis(tile_id(21, 21, 3), vec![Val::object(tile_id(21, 21, 2))]);
+            let obj_dm_over_st = spawn_beacon_at(vm, fx.beacon_class, 20, 20, 0);
+
+            // Path 2: native sea at (42, 42, z0=2) -> opaque turf (42, 42, z0=1) with DM vis -> (42, 42, z0=0).
+            tiles.reset_class(tile_id(43, 43, 3), fx.sea);
+            set_vis(tile_id(43, 43, 2), vec![Val::object(tile_id(43, 43, 1))]);
+            let obj_st_over_dm = spawn_beacon_at(vm, fx.beacon_class, 42, 42, 0);
+
+            place_beacon(server, vm, obj_dm_over_st, eager);
+            place_beacon(server, vm, obj_st_over_dm, eager);
+
+            add_active_viewer(server, 1, 5001, (5, 5, 2), (11, 11));
+            tick_vis(server, vm, true);
+            server.clients[0].out.clear();
+
+            move_viewer_and_tick(server, vm, 1, 5001, (20, 20, 2), (11, 11), true);
+            assert!(
+                server.clients[0].known_vis_ref(obj_dm_over_st).is_some(),
+                "DM vis -> native see-through must materialize L3 object"
+            );
+            assert!(!server.pending_objects.contains(obj_dm_over_st));
+            if !eager {
+                assert!(server.pending_objects.contains(obj_st_over_dm));
+            }
+
+            move_viewer_and_tick(server, vm, 1, 5001, (42, 42, 2), (11, 11), true);
+            assert!(
+                server.clients[0].known_vis_ref(obj_st_over_dm).is_some(),
+                "native see-through -> DM vis must materialize L3 object"
+            );
+            assert!(!server.pending_objects.contains(obj_st_over_dm));
+
+            server.clients[0].out.to_vec()
+        })
+    }
+
+    assert_eq!(run_case(false), run_case(true), "mixed DM vis + native see-through must match eager");
+}
+
+/// Part 2: view-scoped chunk materialization keeps far objects deferred,
+/// matches eager wire output for everything visible, and enforces the exact
+/// per-level `native_border_zs` gate without polluting `by_movable`.
+#[test]
+fn view_scoped_see_through_materializes_only_local_chunks_and_gates_borders() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct ViewSnapshot {
+        wire_bytes: Vec<u8>,
+        frame_types: Vec<u16>,
+        vis_remote_cells: Vec<(u16, u16, u16)>,
+        held_coords_at_shore1: Vec<(u16, u16, u16, u8)>,
+        held_coords_at_shore2: Vec<(u16, u16, u16, u8)>,
+        shore1_materialized: usize,
+        remaining_after_shore1: usize,
+    }
+
+    fn run_case(eager: bool, include_far: bool, serial: bool) -> ViewSnapshot {
+        with_stacked_sea_vm(128, 128, 3, &[(3, 2), (2, 1)], |vm, fx, server| {
+            server.capture_serial = serial;
+            let tiles = vm.world.tiles.as_deref().unwrap();
+
+            // Two distant sea pockets on z=3 and z=2:
+            // Shore 1 around (20..26, 20..26); Shore 2 around (100..106, 100..106).
+            // Inland rock around (64, 64) has NO see-through tiles.
+            for &(bx, by) in &[(20u16, 20u16), (100u16, 100u16)] {
+                for dy in 0..6 {
+                    for dx in 0..6 {
+                        tiles.reset_class(tile_id(bx + dx + 1, by + dy + 1, 3), fx.sea);
+                        tiles.reset_class(tile_id(bx + dx + 1, by + dy + 1, 2), fx.water);
+                    }
+                }
+            }
+
+            let near_l2 = spawn_beacon_at(vm, fx.beacon_class, 22, 22, 1);
+            let near_l3 = spawn_beacon_at(vm, fx.beacon_class, 22, 22, 0);
+            let far_l2 = spawn_beacon_at(vm, fx.beacon_class, 102, 102, 1);
+            let far_l3 = spawn_beacon_at(vm, fx.beacon_class, 102, 102, 0);
+            let inland_l2 = spawn_beacon_at(vm, fx.beacon_class, 64, 64, 1);
+            let inland_l3 = spawn_beacon_at(vm, fx.beacon_class, 64, 64, 0);
+            let mut extra_far = Vec::new();
+            for cy in 0..8u16 {
+                for cx in 0..8u16 {
+                    let x0 = cx * 16 + 8;
+                    let y0 = cy * 16 + 8;
+                    if (x0 < 40 && y0 < 40) || (x0 >= 88 && y0 >= 88) {
+                        continue;
+                    }
+                    extra_far.push(spawn_beacon_at(vm, fx.beacon_class, x0, y0, 1));
+                    extra_far.push(spawn_beacon_at(vm, fx.beacon_class, x0, y0, 0));
+                }
+            }
+            place_beacon(server, vm, near_l2, eager);
+            place_beacon(server, vm, near_l3, eager);
+            if include_far {
+                for &obj in &[far_l2, far_l3, inland_l2, inland_l3] {
+                    place_beacon(server, vm, obj, eager);
+                }
+                for &obj in &extra_far {
+                    place_beacon(server, vm, obj, eager);
+                }
+            }
+
+            // Land inland at (64, 64, z0=2): uniform non-sea chunks -> 0 materializations.
+            add_active_viewer(server, 1, 5001, (64, 64, 2), (11, 11));
+            // Also keep an idle viewer on z0=0 at (5, 5, 0) to verify per-level border gating.
+            add_active_viewer(server, 2, 5002, (5, 5, 0), (11, 11));
+            server.test_native_st_materialized = 0;
+            tick_vis(server, vm, serial);
+            if !eager && include_far {
+                assert_eq!(server.test_native_st_materialized, 0, "inland rock must materialize nothing");
+                assert!(server.pending_objects.contains(inland_l2));
+                assert!(server.pending_objects.contains(inland_l3));
+            }
+            server.clients[0].out.clear();
+
+            // Move Client 1 to Shore 1 (22, 22, z0=2).
+            server.test_native_st_materialized = 0;
+            move_viewer_and_tick(server, vm, 1, 5001, (22, 22, 2), (11, 11), serial);
+            let shore1_materialized = server.test_native_st_materialized;
+            assert!(server.clients[0].known_vis_ref(near_l2).is_some());
+            assert!(server.clients[0].known_vis_ref(near_l3).is_some());
+            if !eager && include_far {
+                assert!(server.pending_objects.contains(far_l2), "far Shore 2 L2 stays deferred");
+                assert!(server.pending_objects.contains(far_l3), "far Shore 2 L3 stays deferred");
+                assert!(server.pending_objects.contains(inland_l2), "inland L2 stays deferred");
+                assert!(server.pending_objects.contains(inland_l3), "inland L3 stays deferred");
+            }
+            // Verify exact per-level border gate & zero by_movable pollution.
+            assert!(server.vis.native_border_zs.contains_key(&2), "z=2 has active native borders");
+            assert!(!server.vis.native_border_zs.contains_key(&0), "z=0 has no native borders");
+            assert!(server.vis.by_movable.is_empty(), "synthetic borders must not populate by_movable");
+            assert!(
+                server.clients[1]
+                    .visible_holders(&server.vis, server.world.as_ref())
+                    .is_empty(),
+                "viewer on z=0 must skip borders on z=2"
+            );
+            let snapshot_held = |server: &Server| -> Vec<(u16, u16, u16, u8)> {
+                let w = server.world.as_ref().unwrap();
+                let mut v: Vec<_> = server.clients[0]
+                    .held_by_object
+                    .keys()
+                    .filter(|&&id| id < NATIVE_BORDER_BASE)
+                    .filter_map(|&id| w.objects.get(id).map(|o| (o.x, o.y, o.z, o.kind)))
+                    .collect();
+                v.sort_unstable();
+                v
+            };
+            let wire_bytes = server.clients[0].out.to_vec();
+            let frame_types = sent_frames(&server.clients[0]).into_iter().map(|(t, _)| t).collect();
+            let vis_remote_cells: Vec<_> = server.clients[0].vis_remote.keys().copied().collect();
+            let held_coords_at_shore1 = snapshot_held(server);
+            let remaining_after_shore1 = server.pending_objects.len();
+
+            // Move Client 1 to Shore 2 (102, 102, z0=2): far objects materialize on the same step.
+            move_viewer_and_tick(server, vm, 1, 5001, (102, 102, 2), (11, 11), serial);
+            if include_far {
+                assert!(server.clients[0].known_vis_ref(far_l2).is_some());
+                assert!(server.clients[0].known_vis_ref(far_l3).is_some());
+                if !eager {
+                    assert!(!server.pending_objects.contains(far_l2));
+                    assert!(!server.pending_objects.contains(far_l3));
+                    assert!(server.pending_objects.contains(inland_l2), "inland L2 still stays deferred");
+                }
+            }
+            let held_coords_at_shore2 = snapshot_held(server);
+
+            ViewSnapshot {
+                wire_bytes,
+                frame_types,
+                vis_remote_cells,
+                held_coords_at_shore1,
+                held_coords_at_shore2,
+                shore1_materialized,
+                remaining_after_shore1,
+            }
+        })
+    }
+
+    // Eager with all far objects placed (tests visible equivalence across both shores),
+    // and eager with only Shore 1 objects placed (tests exact byte-for-byte equality on Shore 1).
+    let eager_all_s = run_case(true, true, true);
+    let eager_shore1_s = run_case(true, false, true);
+    let def_s = run_case(false, true, true);
+    let def_p = run_case(false, true, false);
+
+    assert_eq!(def_s.wire_bytes, eager_shore1_s.wire_bytes, "Shore 1 deferred wire must match eager byte-for-byte");
+    assert_eq!(def_s.wire_bytes, def_p.wire_bytes, "serial and parallel Shore 1 wire must match byte-for-byte");
+    assert_eq!(def_s.frame_types, eager_all_s.frame_types, "frame sequence must match full-eager");
+    assert_eq!(def_s.vis_remote_cells, eager_all_s.vis_remote_cells, "projected remote cells must match full-eager");
+    assert_eq!(def_s.held_coords_at_shore1, eager_all_s.held_coords_at_shore1, "visible objects at Shore 1 must match full-eager");
+    assert_eq!(def_s.held_coords_at_shore2, eager_all_s.held_coords_at_shore2, "visible objects at Shore 2 must match full-eager");
+    assert_eq!(def_s.shore1_materialized, 2, "only the 2 local Shore 1 objects should materialize");
+    assert_eq!(def_p.shore1_materialized, 2, "parallel run should materialize only the 2 local objects");
+    assert!(def_s.remaining_after_shore1 >= 100 && def_p.remaining_after_shore1 >= 100, "far objects must stay deferred");
+}
+
+/// Part 1 + Part 2 work-counting test:
+/// 1) 60 clients, none near a see-through tile, pending objects present ->
+///    zero tile scans and zero materializations from `resolve_pending_native_see_through`.
+/// 2) 60 walking clients on a sea level with far pending objects below ->
+///    zero tile scans, zero materializations, and zero spurious DM vis client scans.
+#[test]
+fn sixty_clients_work_counting_off_sea_and_walking_on_sea() {
+    with_stacked_sea_vm(128, 128, 4, &[(3, 2), (2, 1)], |vm, fx, server| {
+        let tiles = vm.world.tiles.as_deref().unwrap();
+        // Level z1=4 (z0=3) is an unrelated non-sea level (e.g., ship/ice planet).
+        // Levels z1=3 -> z1=2 -> z1=1 (z0=2 -> z0=1 -> z0=0) form a tidal sea planet.
+        // Put sea on z0=2 and water on z0=1 in two pockets: near (20..44, 20..44) and far (100..112, 100..112).
+        for y0 in 20..44 {
+            for x0 in 20..44 {
+                tiles.reset_class(tile_id(x0 + 1, y0 + 1, 3), fx.sea);
+                tiles.reset_class(tile_id(x0 + 1, y0 + 1, 2), fx.water);
+            }
+        }
+        for y0 in 100..112 {
+            for x0 in 100..112 {
+                tiles.reset_class(tile_id(x0 + 1, y0 + 1, 3), fx.sea);
+                tiles.reset_class(tile_id(x0 + 1, y0 + 1, 2), fx.water);
+            }
+        }
+
+        // Seed pending objects on z0=1 and z0=0: some near the shore, many far away.
+        let mut far_objs = Vec::new();
+        for i in 0..40u16 {
+            let x0 = 96 + (i % 10) * 2;
+            let y0 = 96 + (i / 10) * 2;
+            let o1 = spawn_beacon_at(vm, fx.beacon_class, x0, y0, 1);
+            let o0 = spawn_beacon_at(vm, fx.beacon_class, x0, y0, 0);
+            server.place_movable(vm, o1);
+            server.place_movable(vm, o0);
+            far_objs.push(o1);
+            far_objs.push(o0);
+        }
+        let near_o1 = spawn_beacon_at(vm, fx.beacon_class, 28, 28, 1);
+        let near_o0 = spawn_beacon_at(vm, fx.beacon_class, 28, 28, 0);
+        server.place_movable(vm, near_o1);
+        server.place_movable(vm, near_o0);
+
+        // Phase 1: 60 clients — 30 on non-sea z0=3, 30 on inland uniform rock on z0=2
+        // far from any sea tile (around x=64..84, y=64..84).
+        let mut clients = Vec::with_capacity(60);
+        for i in 0..60u16 {
+            let conn = 100 + u64::from(i);
+            let mob = 6000 + u32::from(i);
+            let pos = if i < 30 {
+                (16 + (i % 6) * 4, 16 + (i / 6) * 4, 3)
+            } else {
+                let k = i - 30;
+                (64 + (k % 6) * 3, 64 + (k / 6) * 3, 2)
+            };
+            add_active_viewer(server, conn, mob, pos, (15, 15));
+            clients.push((conn, mob, pos));
+        }
+
+        // Reset counters and run 4 ticks with resync_view + flush_vis_contents.
+        server.test_native_st_tile_scans = 0;
+        server.test_native_st_materialized = 0;
+        server.test_vis_pending_client_scans = 0;
+        server.test_vis_pending_view_scans = 0;
+        for _ in 0..4 {
+            server.begin_map_tick(vm);
+            server.flush_vis_contents(vm);
+            for &(conn, mob, pos) in &clients {
+                server.resync_view(
+                    vm,
+                    conn,
+                    ViewTarget {
+                        mob,
+                        eye: mob,
+                        mob_mapped: true,
+                        eye_perspective: false,
+                        dir: 2,
+                        pos: Some(pos),
+                        view: (15, 15),
+                    },
+                );
+            }
+            server.finish_map_tick(vm);
+        }
+        assert_eq!(
+            server.test_native_st_tile_scans, 0,
+            "60 off-sea clients must perform zero see-through tile scans"
+        );
+        assert_eq!(
+            server.test_native_st_materialized, 0,
+            "60 off-sea clients must materialize zero objects via see-through"
+        );
+        assert!(server.pending_objects.contains(near_o1));
+        assert!(server.pending_objects.contains(near_o0));
+        assert!(far_objs.iter().all(|&id| server.pending_objects.contains(id)));
+
+        // Phase 2: move all 60 clients onto the sea shore (24..38, 24..38, z0=2).
+        // Tick 0 materializes the local shore objects while far objects stay pending.
+        server.begin_map_tick(vm);
+        for (i, &(conn, mob, _)) in clients.iter().enumerate() {
+            let pos = (24 + (i as u16 % 10), 24 + (i as u16 / 10) * 2, 2);
+            server.resync_view(
+                vm,
+                conn,
+                ViewTarget {
+                    mob,
+                    eye: mob,
+                    mob_mapped: true,
+                    eye_perspective: false,
+                    dir: 2,
+                    pos: Some(pos),
+                    view: (15, 15),
+                },
+            );
+        }
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(!server.pending_objects.contains(near_o1));
+        assert!(!server.pending_objects.contains(near_o0));
+        assert!(
+            far_objs.iter().all(|&id| server.pending_objects.contains(id)),
+            "far objects must stay deferred while 60 clients are on the near shore"
+        );
+
+        // Now walk all 60 clients back and forth inside the already-materialized shore area
+        // for 5 ticks while far objects remain pending below.
+        server.test_native_st_tile_scans = 0;
+        server.test_native_st_materialized = 0;
+        server.test_vis_pending_client_scans = 0;
+        server.test_vis_pending_view_scans = 0;
+        for step in 0..5u16 {
+            server.begin_map_tick(vm);
+            for (i, &(conn, mob, _)) in clients.iter().enumerate() {
+                let dx = step % 2;
+                let dy = (step / 2) % 2;
+                let pos = (24 + (i as u16 % 10) + dx, 24 + (i as u16 / 10) * 2 + dy, 2);
+                server.resync_view(
+                    vm,
+                    conn,
+                    ViewTarget {
+                        mob,
+                        eye: mob,
+                        mob_mapped: true,
+                        eye_perspective: false,
+                        dir: 2,
+                        pos: Some(pos),
+                        view: (15, 15),
+                    },
+                );
+            }
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+        }
+        assert_eq!(
+            server.test_native_st_tile_scans, 0,
+            "60 walking clients over materialized sea chunks must do zero tile scans"
+        );
+        assert_eq!(
+            server.test_native_st_materialized, 0,
+            "60 walking clients over materialized sea chunks must materialize zero objects"
+        );
+        assert_eq!(
+            server.test_vis_pending_client_scans, 0,
+            "pure native see-through updates must not trigger DM vis client scans"
+        );
+        assert_eq!(
+            server.test_vis_pending_view_scans, 0,
+            "pure native see-through updates must not trigger DM vis view scans"
+        );
+        assert!(far_objs.iter().all(|&id| server.pending_objects.contains(id)));
+    });
+}
