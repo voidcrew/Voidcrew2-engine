@@ -2757,6 +2757,7 @@ fn main() {
             loop {
                 restart.requested = false;
                 let outcome = run(door.clone(), &mut restart);
+                engine::handover::pool::request_stop();
                 if !restart.requested { break outcome; }
                 runtime::byondapi::end_world();
             }
@@ -2804,6 +2805,7 @@ pub(crate) fn start_builder_world(ticks: u64) -> Result<(), String> {
     if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
         return Err("a builder world was already started".into());
     }
+    engine::handover::pool::note_builder_spawned();
     let mut args = Vec::new();
     let mut process = env::args();
     while let Some(arg) = process.next() {
@@ -2817,10 +2819,20 @@ pub(crate) fn start_builder_world(ticks: u64) -> Result<(), String> {
     }
     args.extend(["--jobs", "1", "--boot", "--until-mc", "400000", "--serve"].map(String::from));
     args.push(ticks.to_string());
-    std::thread::Builder::new()
+    let spawned = std::thread::Builder::new()
         .name("rustyond-builder".to_string())
         .stack_size(128 * 1024 * 1024)
         .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentThread() -> *mut std::ffi::c_void;
+                    fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+                }
+                const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
             crash_record::thread_role("builder");
             engine::handover::set_builder();
             WORLD_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
@@ -2828,9 +2840,13 @@ pub(crate) fn start_builder_world(ticks: u64) -> Result<(), String> {
             let mut restart = RoundRestart::default();
             let (code, reason) = run(None, &mut restart);
             eprintln!("[builder] world ended after {:.1} s: {reason} ({code})", started.elapsed().as_secs_f64());
-        })
-        .map(|_| ())
-        .map_err(|e| e.to_string())
+            STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    if let Err(e) = spawned {
+        STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    Ok(())
 }
 
 fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &'static str) {

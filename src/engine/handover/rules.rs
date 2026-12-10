@@ -9,10 +9,17 @@ use crate::engine::bridge::{self as api, BridgeCx};
 use crate::runtime::Val;
 use serde_json::{Value, json};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::SystemTime;
+
+/// Pre-parsed rule table and field sets cached once per world via `rd_ho_set_rules`.
+pub(crate) struct CompiledRules {
+    pub(crate) rules: RuleSet,
+    pub(crate) time_fields: HashSet<u32>,
+    pub(crate) skip_fields: HashSet<u32>,
+}
 
 /// A parsed capture cached on `Handover` so `rd_ho_prepare` followed by `rd_ho_install`
 /// does not read and parse the JSON capture twice.
@@ -282,6 +289,62 @@ impl ValidationSummary {
                 "auto_cache_entries": self.auto_cache_entries,
             }
         })
+    }
+
+    pub(super) fn missing_singletons_dm(&self, cx: &BridgeCx) -> Val {
+        let areas: Vec<Val> = self.missing_areas.iter().map(|s| api::make_text(cx, s)).collect();
+        let shared_particles: Vec<Val> = self
+            .missing_shared_particles
+            .values()
+            .map(|v| json_to_dm_val(cx, v))
+            .collect();
+        let materials: Vec<Val> = self.missing_materials.iter().map(|s| api::make_text(cx, s)).collect();
+        let material_combos: Vec<Val> = self
+            .missing_material_combos
+            .values()
+            .map(|v| json_to_dm_val(cx, v))
+            .collect();
+        let human_npc_singletons: Vec<Val> = self
+            .missing_human_npc_singletons
+            .iter()
+            .map(|s| api::make_text(cx, s))
+            .collect();
+        let elements: Vec<Val> = self.missing_elements.iter().map(|v| json_to_dm_val(cx, v)).collect();
+        api::make_assoc(
+            cx,
+            &[
+                ("areas", api::make_list(cx, &areas)),
+                ("shared_particles", api::make_list(cx, &shared_particles)),
+                ("materials", api::make_list(cx, &materials)),
+                ("material_combos", api::make_list(cx, &material_combos)),
+                ("fantasy_affixes", api::make_num(if self.missing_fantasy_affixes { 1.0 } else { 0.0 })),
+                ("human_npc_singletons", api::make_list(cx, &human_npc_singletons)),
+                ("elements", api::make_list(cx, &elements)),
+                ("auto_static_globals", api::make_num(self.auto_static_globals as f64)),
+                ("auto_cache_entries", api::make_num(self.auto_cache_entries as f64)),
+            ],
+        )
+    }
+}
+
+pub(super) fn json_to_dm_val(cx: &BridgeCx, v: &Value) -> Val {
+    match v {
+        Value::Null => Val::null(),
+        Value::Bool(b) => api::make_num(if *b { 1.0 } else { 0.0 }),
+        Value::Number(n) => api::make_num(n.as_f64().unwrap_or(0.0)),
+        Value::String(s) => api::make_text(cx, s),
+        Value::Array(arr) => {
+            let items: Vec<Val> = arr.iter().map(|e| json_to_dm_val(cx, e)).collect();
+            api::make_list(cx, &items)
+        }
+        Value::Object(map) => {
+            let lists = cx.frame.lists();
+            let id = lists.create(Vec::new(), false);
+            for (k, val) in map {
+                lists.set(id, api::make_text(cx, k), json_to_dm_val(cx, val));
+            }
+            Val { tag: 0x28, data: id }
+        }
     }
 }
 

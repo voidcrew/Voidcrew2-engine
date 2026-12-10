@@ -9,12 +9,26 @@ use serde_json::{Map, Value, json};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+pub(crate) mod pool;
 mod rules;
 mod transfer;
 
 pub(super) const OBJ: u8 = 0x29;
 pub(super) const LIST: u8 = 0x28;
 pub(super) const NONE: u32 = u32::MAX;
+
+pub(super) const SEM_TIMEDEVENT: u16 = 1 << 0;
+pub(super) const SEM_MOVE_LOOP: u16 = 1 << 1;
+pub(super) const SEM_ALARM_LISTENER: u16 = 1 << 2;
+pub(super) const SEM_AI_CONTROLLER: u16 = 1 << 3;
+pub(super) const SEM_CAMERA: u16 = 1 << 4;
+pub(super) const SEM_TELECOMMS: u16 = 1 << 5;
+pub(super) const SEM_AREA: u16 = 1 << 6;
+pub(super) const SEM_MATERIAL: u16 = 1 << 7;
+pub(super) const SEM_MATERIAL_CONTAINER: u16 = 1 << 8;
+pub(super) const SEM_AIR_SENSOR: u16 = 1 << 9;
+pub(super) const SEM_OVERLAY_LIGHT: u16 = 1 << 10;
+pub(super) const SEM_LIGHTING_OBJECT: u16 = 1 << 11;
 
 thread_local! {
     /// Set on the thread of a builder world. A world never leaves its thread.
@@ -59,8 +73,93 @@ pub(crate) struct Handover {
     pub(super) null_globals_at_mark: RefCell<HashSet<usize>>,
     pub(super) pre_turf_state: RefCell<HashMap<u32, PreTurfState>>,
     pub(super) cached_capture: RefCell<Option<rules::CachedCapture>>,
+    pub(super) compiled_rules: RefCell<Option<std::sync::Arc<rules::CompiledRules>>>,
+    pub(super) globals_by_name: RefCell<Option<std::sync::Arc<HashMap<String, usize>>>>,
+    pub(super) semantic_masks: RefCell<Option<Vec<u16>>>,
+    pub(super) next_session: Cell<u32>,
+    pub(super) sessions: RefCell<HashMap<u32, transfer::InstallSession>>,
     pub(super) global_snapshots: RefCell<Vec<Vec<(usize, u32, f32)>>>,
     pub(super) stale_ref_seq: Cell<u32>,
+}
+
+impl Handover {
+    /// Visit every live heap/list reference held inside active sliced install sessions so
+    /// tick-boundary garbage collection never reclaims detached objects across yields.
+    pub(crate) fn try_visit_roots(&self, visit: &mut impl FnMut(Val)) -> Option<()> {
+        let sessions = self.sessions.try_borrow().ok()?;
+        for session in sessions.values() {
+            session.visit_roots(visit);
+        }
+        Some(())
+    }
+
+    pub(super) fn globals_map(&self, cx: &BridgeCx) -> std::sync::Arc<HashMap<String, usize>> {
+        if let Some(existing) = self.globals_by_name.borrow().as_ref() {
+            return std::sync::Arc::clone(existing);
+        }
+        let map: HashMap<String, usize> = cx
+            .frame
+            .world
+            .global_vars
+            .entries
+            .iter()
+            .map(|&(name, slot, _)| (cx.vm.string_of(name), slot))
+            .collect();
+        let arc = std::sync::Arc::new(map);
+        *self.globals_by_name.borrow_mut() = Some(std::sync::Arc::clone(&arc));
+        arc
+    }
+
+    pub(super) fn semantic_mask_for(&self, cx: &BridgeCx, class: u32) -> u16 {
+        let mut slot = self.semantic_masks.borrow_mut();
+        let masks = slot.get_or_insert_with(|| {
+            cx.vm
+                .class_paths
+                .iter()
+                .map(|cpath| {
+                    let mut m = 0u16;
+                    if rules::class_matches(cpath, "/datum/timedevent") {
+                        m |= SEM_TIMEDEVENT;
+                    }
+                    if rules::class_matches(cpath, "/datum/move_loop") {
+                        m |= SEM_MOVE_LOOP;
+                    }
+                    if rules::class_matches(cpath, "/datum/alarm_listener") {
+                        m |= SEM_ALARM_LISTENER;
+                    }
+                    if rules::class_matches(cpath, "/datum/ai_controller") {
+                        m |= SEM_AI_CONTROLLER;
+                    }
+                    if rules::class_matches(cpath, "/obj/machinery/camera") {
+                        m |= SEM_CAMERA;
+                    }
+                    if rules::class_matches(cpath, "/obj/machinery/telecomms") {
+                        m |= SEM_TELECOMMS;
+                    }
+                    if rules::class_matches(cpath, "/area") {
+                        m |= SEM_AREA;
+                    }
+                    if rules::class_matches(cpath, "/datum/material") {
+                        m |= SEM_MATERIAL;
+                    }
+                    if rules::class_matches(cpath, "/datum/component/material_container") {
+                        m |= SEM_MATERIAL_CONTAINER;
+                    }
+                    if rules::class_matches(cpath, "/obj/machinery/air_sensor") {
+                        m |= SEM_AIR_SENSOR;
+                    }
+                    if rules::class_matches(cpath, "/datum/component/overlay_lighting") {
+                        m |= SEM_OVERLAY_LIGHT;
+                    }
+                    if rules::class_matches(cpath, "/datum/lighting_object") {
+                        m |= SEM_LIGHTING_OBJECT;
+                    }
+                    m
+                })
+                .collect()
+        });
+        masks.get(class as usize).copied().unwrap_or(0)
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -137,6 +236,8 @@ pub(crate) fn area_of(cx: &BridgeCx, spec: Val) -> Result<(Area, Vec<(String, Va
             "no_follow",
             "detail",
             "file",
+            "pool_key",
+            "build_ms",
             "time",
             "time_fields",
             "anchors",
@@ -1118,15 +1219,55 @@ fn offset_counters(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(api::make_text(cx, &text)))
 }
 
+/// `rd_ho_set_rules(spec)`: parse and cache the handover rule set, positional allowlist,
+/// time fields, and skip fields once per world so repeated prepares/installs skip reparsing.
+fn set_rules(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let spec = api::spec_fields(
+        cx,
+        args[0],
+        &["rules", "allow_positional", "strict", "time_fields", "skip_fields"],
+    )?;
+    let rules = rules::RuleSet::parse(cx, &spec)?;
+    let time_fields: HashSet<u32> = text_list(cx, &spec, "time_fields")
+        .iter()
+        .flat_map(|n| cx.vm.string_ids(n))
+        .collect();
+    let skip_fields: HashSet<u32> = text_list(cx, &spec, "skip_fields")
+        .iter()
+        .flat_map(|n| cx.vm.string_ids(n))
+        .collect();
+    let count = rules.rules.len();
+    *cx.vm.engine.handover.compiled_rules.borrow_mut() = Some(std::sync::Arc::new(
+        rules::CompiledRules { rules, time_fields, skip_fields },
+    ));
+    let _ = cx.vm.engine.handover.globals_map(cx);
+    let _ = cx.vm.engine.handover.semantic_mask_for(cx, 0);
+    Ok(BridgeOut::Value(api::make_num(count as f64)))
+}
+
 pub(super) fn entries() -> &'static [BridgeEntry] {
     &[
         BridgeEntry { name: "rd_ho_role", system: "handover", min_args: 0, max_args: 0, call: role },
         BridgeEntry { name: "rd_ho_builder_start", system: "handover", min_args: 1, max_args: 1, call: builder_start },
+        BridgeEntry { name: "rd_ho_builder_stop", system: "handover", min_args: 0, max_args: 0, call: pool::bridge_stop },
+        BridgeEntry { name: "rd_ho_set_rules", system: "handover", min_args: 1, max_args: 1, call: set_rules },
         BridgeEntry { name: "rd_ho_mark", system: "handover", min_args: 0, max_args: 1, call: mark },
         BridgeEntry { name: "rd_ho_census", system: "handover", min_args: 1, max_args: 1, call: census },
         BridgeEntry { name: "rd_ho_capture", system: "handover", min_args: 1, max_args: 1, call: transfer::capture },
         BridgeEntry { name: "rd_ho_prepare", system: "handover", min_args: 1, max_args: 1, call: transfer::prepare },
         BridgeEntry { name: "rd_ho_install", system: "handover", min_args: 1, max_args: 1, call: transfer::install },
+        BridgeEntry { name: "rd_ho_pool_configure", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_configure },
+        BridgeEntry { name: "rd_ho_pool_set_targets", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_set_targets },
+        BridgeEntry { name: "rd_ho_pool_request", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_request },
+        BridgeEntry { name: "rd_ho_pool_next", system: "handover", min_args: 0, max_args: 1, call: pool::bridge_next },
+        BridgeEntry { name: "rd_ho_pool_cancel_inflight", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_cancel_inflight },
+        BridgeEntry { name: "rd_ho_pool_has", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_has },
+        BridgeEntry { name: "rd_ho_pool_stats", system: "handover", min_args: 0, max_args: 0, call: pool::bridge_stats },
+        BridgeEntry { name: "rd_ho_session_begin", system: "handover", min_args: 1, max_args: 1, call: transfer::session_begin },
+        BridgeEntry { name: "rd_ho_session_coa_done", system: "handover", min_args: 2, max_args: 2, call: transfer::session_coa_done },
+        BridgeEntry { name: "rd_ho_session_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_step },
+        BridgeEntry { name: "rd_ho_session_commit", system: "handover", min_args: 1, max_args: 1, call: transfer::session_commit },
+        BridgeEntry { name: "rd_ho_session_abort", system: "handover", min_args: 1, max_args: 1, call: transfer::session_abort },
         BridgeEntry { name: "rd_ho_globals_snapshot", system: "handover", min_args: 0, max_args: 0, call: globals_snapshot },
         BridgeEntry { name: "rd_ho_globals_diff", system: "handover", min_args: 1, max_args: 1, call: globals_diff },
         BridgeEntry { name: "rd_ho_offset_counters", system: "handover", min_args: 1, max_args: 1, call: offset_counters },
@@ -1954,6 +2095,268 @@ mod tests {
 
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(tmp.with_extension("capture.json"));
+        });
+    }
+
+    static TEST_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn pool_single_use_demand_eviction_and_stop() {
+        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        pool::reset_for_test();
+        pool::configure(Some(10 * 1024 * 1024));
+        pool::set_targets(vec![
+            pool::BgTarget {
+                key: "/bg_a|2".into(),
+                type_path: "/bg_a".into(),
+                theme: "beach".into(),
+                band: 2,
+                target: 2,
+            },
+            pool::BgTarget {
+                key: "/bg_b|2".into(),
+                type_path: "/bg_b".into(),
+                theme: "beach".into(),
+                band: 2,
+                target: 1,
+            },
+        ]);
+        // Demand takes priority over background targets.
+        let pushed = pool::request_demand(vec![("/dem|2".into(), "/dem".into(), "ice".into(), 2, 1)]);
+        assert_eq!(pushed, 1);
+        match pool::next_work(0) {
+            pool::NextWork::Build { item, is_demand } => {
+                assert!(is_demand);
+                assert_eq!(item.key, "/dem|2");
+            }
+            _ => panic!("expected demand item first"),
+        }
+        assert!(pool::push_entry(pool::PoolEntry {
+            key: "/dem|2".into(),
+            doc: std::sync::Arc::new(json!({"v": 3})),
+            noop_offsets: vec![(0, 0)],
+            bytes: 4 * 1024 * 1024,
+            build_ms: 12.0,
+            capture_ms: 2.0,
+        }));
+        assert_eq!(pool::count_for("/dem|2"), 1);
+        // Single-use: first take succeeds, second misses.
+        let taken = pool::take_entry("/dem|2");
+        assert!(taken.is_some());
+        assert!(pool::take_entry("/dem|2").is_none());
+        // Background fill + eviction under memory cap (10 MiB): pushing 3 x 5 MiB evicts oldest.
+        for key in ["/bg_a|2", "/bg_b|2", "/bg_c|2"] {
+            assert!(pool::push_entry(pool::PoolEntry {
+                key: key.into(),
+                doc: std::sync::Arc::new(json!({"v": 3})),
+                noop_offsets: vec![],
+                bytes: 5 * 1024 * 1024,
+                build_ms: 5.0,
+                capture_ms: 1.0,
+            }));
+        }
+        let st = pool::stats();
+        assert!(st.total_bytes <= st.max_bytes, "total {} > max {}", st.total_bytes, st.max_bytes);
+        assert!(st.evictions >= 1);
+        assert_eq!(st.misses, 1);
+        // Stop wakes immediately and clears cached entries.
+        pool::request_stop();
+        assert!(matches!(pool::next_work(0), pool::NextWork::Stop));
+        assert_eq!(pool::stats().total_entries, 0);
+        pool::reset_for_test();
+    }
+
+    #[test]
+    fn sliced_session_gc_safety_abort_and_commit_with_unload() {
+        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        pool::reset_for_test();
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 12, 12, 2);
+            let default_turf = vm.world.default_turf;
+            let default_area = vm.world.default_area;
+            let reg_list = vm.lists().create(Vec::new(), false);
+            add_global(vm, "sliced_reg", Val { tag: LIST, data: reg_list });
+            let tag_field = vm.alloc_name("sliced_tag");
+            let list_field = vm.alloc_name("sliced_list");
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+
+            // Cache rules once via rd_ho_set_rules.
+            let rules_spec = api::make_assoc(
+                &cx,
+                &[
+                    (
+                        "rules",
+                        api::make_list(
+                            &cx,
+                            &[api::make_assoc(
+                                &cx,
+                                &[
+                                    ("kind", api::make_text(&cx, "list")),
+                                    ("global", api::make_text(&cx, "sliced_reg")),
+                                    ("action", api::make_text(&cx, "append_unique")),
+                                ],
+                            )],
+                        ),
+                    ),
+                    ("allow_positional", api::make_list(&cx, &[])),
+                    ("time_fields", api::make_list(&cx, &[])),
+                ],
+            );
+            set_rules(&cx, &[rules_spec]).unwrap();
+
+            let rect_b = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+
+            let t0 = tile_id(2, 2, 1);
+            let t1 = tile_id(3, 2, 1);
+            let ruin_area = vm.heap().alloc(default_area, &[]);
+            set_loc(&f, t0, Val::object(ruin_area));
+            set_loc(&f, t1, Val::object(ruin_area));
+
+            let obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, obj, Val::object(t0));
+            let inner_datum = vm.heap().alloc(0, &[]);
+            let inner_list = vm.lists().create(vec![Val::object(inner_datum)], false);
+            vm.heap().set(obj, list_field, Val { tag: LIST, data: inner_list });
+            vm.heap().set(obj, tag_field, api::make_text(&cx, "hello_sliced"));
+            vm.lists().append(reg_list, &[Val::object(obj)], &[]);
+
+            let tiles = vm.world.tiles.as_ref().unwrap().clone();
+            let base_tiles = tiles.live_tile_count();
+            let base_atoms = vm.heap().live_atom_count();
+
+            // Capture #1 straight into in-memory pool (no file).
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_b),
+                    ("pool_key", api::make_text(&cx, "test_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let cap_val = match transfer::capture(&cx, &[cap_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                BridgeOut::Wait(_) => panic!("unexpected wait"),
+            };
+            assert_eq!(vm.lists().get(cap_val.data, api::make_text(&cx, "stored")), Some(Val::num(1.0)));
+            assert_eq!(pool::count_for("test_ruin|2"), 1);
+
+            let rect_i = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(5.0), api::make_num(5.0), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            let begin_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("pool_key", api::make_text(&cx, "test_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+
+            // 1. Begin -> step -> run tick GC mid-session -> abort -> verify zero leaks & untouched z=2.
+            let bres = match transfer::session_begin(&cx, &[begin_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(vm.lists().get(bres.data, api::make_text(&cx, "ok")), Some(Val::num(1.0)));
+            let h1 = vm.lists().get(bres.data, api::make_text(&cx, "handle")).unwrap();
+            let _ = transfer::session_step(&cx, &[h1, api::make_num(10.0)]).unwrap();
+
+            // Tick GC while session is active must NOT reclaim detached objects/lists!
+            vm.now.set(1);
+            vm.collect_tick();
+            assert!(vm.heap().live_atom_count() > base_atoms);
+            assert!(vm.world.contents.borrow().get(tile_id(5, 5, 2)).is_empty(), "detached step mutated live turf!");
+
+            // Abort must reclaim every detached atom/datum/list cleanly.
+            let _ = transfer::session_abort(&cx, &[h1]).unwrap();
+            vm.now.set(2);
+            vm.collect_tick();
+            vm.now.set(3);
+            vm.collect_tick();
+            assert_eq!(vm.heap().live_atom_count(), base_atoms, "abort leaked atoms!");
+            assert_eq!(tiles.live_tile_count(), base_tiles);
+            assert!(vm.world.contents.borrow().get(tile_id(5, 5, 2)).is_empty());
+
+            // 2. Capture #2 -> begin -> step (with GC between slices) -> commit -> verify -> unload!
+            let rect_c2 = api::make_list(&cx, &[api::make_list(&cx, &[Val::num(2.0), Val::num(2.0), Val::num(1.0), Val::num(2.0), Val::num(1.0)])]);
+            let cap_spec2 = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_c2),
+                    ("pool_key", api::make_text(&cx, "test_ruin|2")),
+                    ("build_ms", api::make_num(4.2)),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let _ = transfer::capture(&cx, &[cap_spec2]).unwrap();
+            let rect_i2 = api::make_list(&cx, &[api::make_list(&cx, &[Val::num(5.0), Val::num(5.0), Val::num(2.0), Val::num(2.0), Val::num(1.0)])]);
+            let begin_spec2 = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i2),
+                    ("pool_key", api::make_text(&cx, "test_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let bres2 = match transfer::session_begin(&cx, &[begin_spec2]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            let h2 = vm.lists().get(bres2.data, api::make_text(&cx, "handle")).unwrap();
+            let mut tick_n = 4u64;
+            loop {
+                let sres = match transfer::session_step(&cx, &[h2, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                let done = vm.lists().get(sres.data, api::make_text(&cx, "done")) == Some(Val::num(1.0));
+                vm.now.set(tick_n);
+                tick_n += 1;
+                vm.collect_tick();
+                if done {
+                    break;
+                }
+            }
+            let cres = match transfer::session_commit(&cx, &[h2]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(vm.lists().get(cres.data, api::make_text(&cx, "ok")), Some(Val::num(1.0)));
+            assert_eq!(vm.heap().live_atom_count(), base_atoms + 2); // ruin_area + obj
+
+            let it0 = tile_id(5, 5, 2);
+            let inst_obj = vm.world.contents.borrow().get(it0)[0];
+            let inst_area = vm.heap().own(it0, vm.world.loc_id_spatial).unwrap().data;
+            let inst_tag = vm.heap().own(inst_obj, tag_field).unwrap();
+            assert_eq!(vm.string_of(inst_tag.data), "hello_sliced");
+            assert!(vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
+
+            // Unload installed ruin and confirm exact baseline restored.
+            vm.delete_object(&f, Val::object(inst_obj), 0).unwrap();
+            vm.delete_object(&f, Val::object(inst_area), 0).unwrap();
+            let unload_rect = crate::engine::level::Rect { z: 2, x: 5, y: 5, w: 2, h: 1 };
+            tiles.replace_rect(unload_rect, Proto { class: default_turf, area: ground_area }, None);
+            vm.now.set(tick_n);
+            vm.collect_tick();
+            vm.now.set(tick_n + 1);
+            vm.collect_tick();
+            assert_eq!(vm.heap().live_atom_count(), base_atoms);
+            assert_eq!(tiles.live_tile_count(), base_tiles);
+            assert!(!vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
+            pool::reset_for_test();
         });
     }
 }

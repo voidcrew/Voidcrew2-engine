@@ -129,7 +129,7 @@ const SYSTEMS: &[System] = &[System {
     entries: liquids::bridge::entries,
 }, System {
     name: "handover",
-    version: 3,
+    version: 4,
     entries: handover::entries,
 }];
 
