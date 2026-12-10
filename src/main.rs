@@ -864,10 +864,19 @@ fn sync_player_identity(
     // the appearance tree uses.
     let moved = server.client_identity_for(connection, mob.data)
         .is_some_and(|(_, old_dir, flagged)| old_dir != dir || flagged);
+    let digest = net::wire::atom_appearance_digest(vm, mob.data);
+    if server.identity_matches_digest(connection, mob.data, dir, moved, digest) {
+        return;
+    }
+    let missed = vm.icon_store.missed_ordinals();
     let Some(body) = server.own_mob_body(vm, resources, mob.data, 0, dir, moved) else {
         return;
     };
-    server.set_live_player_identity(connection, mob.data, body);
+    if let Some(appid) = server.set_live_player_identity(connection, mob.data, body) {
+        if vm.icon_store.missed_ordinals() == missed {
+            server.record_identity_cache(connection, mob.data, appid, dir, moved, digest);
+        }
+    }
 }
 
 /// The outermost turf holding `atom`, in wire coordinates. BYOND's eye sees

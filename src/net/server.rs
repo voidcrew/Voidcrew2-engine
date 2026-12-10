@@ -768,6 +768,24 @@ struct Client {
     /// preload (`C2S_PRODUCED`), so `/client/New` runs after the world header
     /// and skin are already installed (matching stock DreamDaemon).
     admitted_login: Option<ClientLogin>,
+    /// Last `Server::vis_pending_epoch` at which this client's vis roots were
+    /// scanned by `resolve_pending_vis_zs`, paired with lightweight root state
+    /// snapshots so direct test mutations invalidate it automatically.
+    pending_vis_checked_epoch: u64,
+    pending_vis_cache_seen: Option<(u16, u16, u16, u16, u16)>,
+    pending_vis_self_seen: Option<u32>,
+    pending_vis_held_len: usize,
+    pending_vis_hud_len: usize,
+    pending_vis_refresh_seen: bool,
+    /// Per-screen-object digests matching the stored `hud` snapshot (cleared
+    /// when `hud` is replaced directly or after a build with missed ordinals).
+    hud_object_digests: HashMap<u32, u64>,
+    /// Cached `(appid, dir, moved_flag)` of `identity_body` to avoid decoding
+    /// `AppearanceRecord` on every tick and every movement step.
+    identity_meta: Option<(u32, u8, bool)>,
+    /// Cached `(mob, dir, moved, atom_digest)` of the last published live
+    /// own-mob identity.
+    identity_digest: Option<(u32, u8, bool, u64)>,
     map: MapLink,
 }
 
@@ -874,7 +892,7 @@ struct MapLink {
     /// emission ahead of each `0x0026` appearance that references the verb.
     verb_definitions: Arc<HashMap<u32, Vec<u8>>>,
     /// Verb proc ids already sent to this connection via `0x0011`.
-    sent_verb_defs: HashSet<u32>,
+    sent_verb_defs: super::snapshot::Shared<HashSet<u32>>,
     /// Rate limiter for `C2S_APPEARANCE_REQUEST` / `C2S_APPEARANCE_REQUEST_ONE`.
     appearance_resend_bucket: TokenBucket,
     /// Rate limiter for per-link limit log lines (at most 1 per minute).
@@ -928,8 +946,8 @@ struct MapLink {
     /// Atom records published because an image named them. DD's image rescan
     /// retracts these when no image names them any more, including after an
     /// image's `vis_contents` is modified rather than the image removed.
-    image_children: HashMap<u32, (Table, u32)>,
-    vis_required: HashSet<u32>,
+    image_children: super::snapshot::Shared<HashMap<u32, (Table, u32)>>,
+    vis_required: super::snapshot::Shared<HashSet<u32>>,
     // Off-cache cells currently referenced by visible vis_contents, and the
     // turf appearance / area binding last published for each one.
     vis_remote: std::collections::BTreeMap<(u16, u16, u16), (u32, u32)>,
@@ -1027,6 +1045,10 @@ struct MapLink {
     /// The particles this connection was last sent, per movable (`publish_particles`).
     /// Ordered, so serial and staged publication write the same bytes.
     particles_sent: std::collections::BTreeMap<u32, SentParticles>,
+    /// Server `particles_version` last published to this link, and whether the
+    /// link's held/HUD/self records changed since that publish.
+    particles_version_seen: u64,
+    particles_records_dirty: bool,
 }
 
 /// Movable object id to the `/particles` definition it shows.
@@ -1116,7 +1138,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, pending_vis_checked_epoch: 0, pending_vis_cache_seen: None, pending_vis_self_seen: None, pending_vis_held_len: 0, pending_vis_hud_len: 0, pending_vis_refresh_seen: false, hud_object_digests: HashMap::new(), identity_meta: None, identity_digest: None, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig, hub: &str) {
@@ -1187,7 +1209,7 @@ impl MapLink {
             selfref_sent: false,
             identity_bound_sent: false,
             verb_definitions: Arc::new(HashMap::new()),
-            sent_verb_defs: HashSet::new(),
+            sent_verb_defs: Default::default(),
             appearance_resend_bucket: TokenBucket::new(
                 defaults.appearance_resends_per_sec,
                 defaults.appearance_resend_burst,
@@ -1215,8 +1237,8 @@ impl MapLink {
             view: None,
             held: Default::default(),
             held_by_object: Default::default(),
-            image_children: HashMap::new(),
-            vis_required: HashSet::new(),
+            image_children: Default::default(),
+            vis_required: Default::default(),
             vis_remote: Default::default(),
             remote_anchors: Default::default(),
             cache: None,
@@ -1257,6 +1279,8 @@ impl MapLink {
             pending_resize_ready: false,
             needs_empty_worldstate: false,
             particles_sent: Default::default(),
+            particles_version_seen: 0,
+            particles_records_dirty: true,
         }
     }
 
@@ -1333,6 +1357,12 @@ impl MapLink {
     }
 
     pub(super) fn set_hud(&mut self, hud: Arc<WireHud>) {
+        let records_changed = self.hud.as_deref().is_none_or(|prev| {
+            prev.placements.len() != hud.placements.len()
+                || prev.placements.iter().zip(&hud.placements).any(|(a, b)| {
+                    a.object_id != b.object_id || a.kind != b.kind || a.ref_id != b.ref_id || a.key != b.key
+                })
+        });
         let mut by_ref = HashMap::with_capacity(hud.placements.len());
         let mut by_object = HashMap::with_capacity(hud.placements.len());
         for &p in &hud.placements {
@@ -1342,6 +1372,9 @@ impl MapLink {
         self.hud = Some(hud);
         self.hud_by_ref = Arc::new(by_ref);
         self.hud_by_object = Arc::new(by_object);
+        if records_changed {
+            self.particles_records_dirty = true;
+        }
     }
 
     /// Queue DD's `0x0000` quit message: `[reason u16]`, plus the version word
@@ -1783,6 +1816,7 @@ impl MapLink {
             self.vis_sent.remove(&o.object_id);
             // The client's new atom starts without particles.
             self.particles_sent.remove(&o.object_id);
+            self.particles_records_dirty = true;
         }
     }
 
@@ -1799,6 +1833,7 @@ impl MapLink {
         self.pending_resize_ready = false;
         self.vis_full = true;
         self.particles_sent.clear();
+        self.particles_records_dirty = true;
     }
 
     fn unhold(&mut self, object: u32) -> Option<(Table, u32, u16)> {
@@ -1808,6 +1843,7 @@ impl MapLink {
         self.vis_touched.insert(object);
         self.vis_sent.remove(&object);
         self.particles_sent.remove(&object);
+        self.particles_records_dirty = true;
         let held = self.held.remove(&(table, reference))?;
         Some((table, reference, held.key))
     }
@@ -2033,6 +2069,7 @@ impl MapLink {
     fn visible_holders(&self, state: &VisState, root_world: Option<&WireWorld>) -> Vec<u32> {
         let mut ids = Vec::new();
         if let Some((ox, oy, z, w, h)) = self.cache
+            && (state.turf_holder_zs.contains_key(&z) || !state.native_borders.is_empty())
             && w > 0
             && h > 0
         {
@@ -2051,18 +2088,39 @@ impl MapLink {
             }
         }
         if state.by_movable.is_empty() { return ids; }
-        let mut movable = |object: u32| {
-            if let Some(holders) = state.by_movable.get(&object) {
-                ids.extend_from_slice(holders);
+        if let Some(object) = self.self_mob
+            && let Some(holders) = state.by_movable.get(&object)
+        {
+            ids.extend_from_slice(holders);
+        }
+        if state.by_movable.len() < self.hud_by_object.len() {
+            for (object, holders) in &state.by_movable {
+                if self.hud_by_object.contains_key(object) {
+                    ids.extend_from_slice(holders);
+                }
             }
-        };
-        if let Some(object) = self.self_mob { movable(object); }
-        for &object in self.hud_by_object.keys() { movable(object); }
-        for &object in self.held_by_object.keys() {
-            if let Some(holders) = state.by_movable.get(&object)
-                && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.map_root_visible(w, o)))
-            {
-                ids.extend_from_slice(holders);
+        } else {
+            for &object in self.hud_by_object.keys() {
+                if let Some(holders) = state.by_movable.get(&object) {
+                    ids.extend_from_slice(holders);
+                }
+            }
+        }
+        if state.by_movable.len() < self.held_by_object.len() {
+            for (&object, holders) in &state.by_movable {
+                if self.held_by_object.contains_key(&object)
+                    && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.map_root_visible(w, o)))
+                {
+                    ids.extend_from_slice(holders);
+                }
+            }
+        } else {
+            for &object in self.held_by_object.keys() {
+                if let Some(holders) = state.by_movable.get(&object)
+                    && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.map_root_visible(w, o)))
+                {
+                    ids.extend_from_slice(holders);
+                }
             }
         }
         ids
@@ -2563,6 +2621,12 @@ pub struct Server {
     profile_running: bool,
     verb_definitions: Arc<HashMap<u32, Vec<u8>>>,
     clients: Vec<Client>,
+    /// O(1) lookup caches over `clients`; always validated against `clients[idx]`
+    /// so tests that push directly into `clients` fall back seamlessly.
+    conn_index: HashMap<u64, usize>,
+    vm_client_index: HashMap<u32, usize>,
+    self_mob_index: HashMap<u32, u32>,
+    indexed_clients: usize,
     /// One long-lived mutable wire scene. VM journal entries patch it in place
     /// instead of replacing it with a fresh full snapshot after every tick.
     world: Option<WireWorld>,
@@ -2654,17 +2718,37 @@ pub struct Server {
     vis_scanned: bool,
     vis_objects: HashMap<u32, WireObject>,
     vis_dirty: HashSet<u32>,
+    /// Monotonic epoch incremented whenever `vis`, `pending_objects`, or a vis
+    /// movable changes; gates per-client and per-view pending-vis resolution.
+    vis_pending_epoch: u64,
+    vis_revision_seen: u64,
+    /// Cached answer to whether any `vis` holder references a pending z-level or
+    /// pending movable (`None` = recompute lazily).
+    vis_has_pending_edge: Option<bool>,
+    resolved_vis_views: HashSet<(u16, u16, u16, u16, u16)>,
+    resolved_vis_views_epoch: u64,
+    #[cfg(test)]
+    pub(crate) test_vis_pending_client_scans: usize,
+    #[cfg(test)]
+    pub(crate) test_vis_pending_view_scans: usize,
+    #[cfg(test)]
+    pub(crate) test_hud_objects_rebuilt: usize,
+    #[cfg(test)]
+    pub(crate) test_identity_rebuilds: usize,
+    #[cfg(test)]
+    pub(crate) test_pending_objects_resolved: usize,
     /// What each movable's `particles` currently is on the wire (`flush_particles`).
     particles: Arc<ParticleDefs>,
     /// The VM's particle write count `particles` was built at.
     particles_seen: Option<u64>,
     /// A link may still hold a definition: publish once more after the last one goes.
     particles_live: bool,
+    particles_version: u64,
     pending_tiles: super::wire::PendingTiles,
-    /// Movables on z-levels with no active viewer; materialized into `world.objects`
-    /// when a client views that z-level (or reaches it through `vis_contents`).
-    pending_objects: HashMap<u16, HashSet<u32>>,
-    pending_object_z: HashMap<u32, u16>,
+    /// Movables on unviewed tiles/levels, spatially bucketed into 16x16 chunks
+    /// (plus per-z `whole_z` for potentially wide objects); materialized into
+    /// `world.objects` only for chunks around an entering viewport or `vis_contents`.
+    pending_objects: PendingObjects,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<PendingLatency>>,
     last_log_flush: Option<Instant>,
@@ -2675,6 +2759,220 @@ pub struct Server {
     /// Test hook: force a panic after `handle_frame` for `(conn_id, c2s_type)`.
     #[cfg(test)]
     panic_on_c2s: Option<(u64, u16)>,
+}
+
+const PENDING_CHUNK_SHIFT: u16 = 4;
+const PENDING_VIEW_PAD_TILES: u16 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingBucket {
+    Chunk(u16, u16, u16),
+    WholeZ(u16),
+}
+
+impl PendingBucket {
+    fn z(self) -> u16 {
+        match self {
+            Self::Chunk(z, _, _) | Self::WholeZ(z) => z,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingObjects {
+    chunks: HashMap<(u16, u16, u16), HashSet<u32>>,
+    whole_z: HashMap<u16, HashSet<u32>>,
+    z_counts: HashMap<u16, usize>,
+    by_object: HashMap<u32, PendingBucket>,
+}
+
+impl PendingObjects {
+    fn is_empty(&self) -> bool {
+        self.by_object.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_object.len()
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.whole_z.clear();
+        self.z_counts.clear();
+        self.by_object.clear();
+    }
+
+    fn has_z(&self, z: u16) -> bool {
+        self.z_counts.contains_key(&z)
+    }
+
+    fn zs(&self) -> impl Iterator<Item = u16> + '_ {
+        self.z_counts.keys().copied()
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.by_object.contains_key(&id)
+    }
+
+    fn bucket_of(&self, id: u32) -> Option<PendingBucket> {
+        self.by_object.get(&id).copied()
+    }
+
+    fn dec_z(&mut self, z: u16, n: usize) {
+        if let Some(count) = self.z_counts.get_mut(&z) {
+            if *count <= n {
+                self.z_counts.remove(&z);
+            } else {
+                *count -= n;
+            }
+        }
+    }
+
+    fn insert(&mut self, id: u32, bucket: PendingBucket) -> bool {
+        let prev = self.by_object.insert(id, bucket);
+        if prev == Some(bucket) {
+            return false;
+        }
+        if let Some(old) = prev {
+            match old {
+                PendingBucket::Chunk(oz, cx, cy) => {
+                    if let Some(set) = self.chunks.get_mut(&(oz, cx, cy)) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            self.chunks.remove(&(oz, cx, cy));
+                        }
+                    }
+                }
+                PendingBucket::WholeZ(oz) => {
+                    if let Some(set) = self.whole_z.get_mut(&oz) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            self.whole_z.remove(&oz);
+                        }
+                    }
+                }
+            }
+            self.dec_z(old.z(), 1);
+        }
+        match bucket {
+            PendingBucket::Chunk(z, cx, cy) => {
+                self.chunks.entry((z, cx, cy)).or_default().insert(id);
+            }
+            PendingBucket::WholeZ(z) => {
+                self.whole_z.entry(z).or_default().insert(id);
+            }
+        }
+        *self.z_counts.entry(bucket.z()).or_insert(0) += 1;
+        true
+    }
+
+    fn remove(&mut self, id: u32) -> bool {
+        let Some(old) = self.by_object.remove(&id) else {
+            return false;
+        };
+        match old {
+            PendingBucket::Chunk(oz, cx, cy) => {
+                if let Some(set) = self.chunks.get_mut(&(oz, cx, cy)) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        self.chunks.remove(&(oz, cx, cy));
+                    }
+                }
+            }
+            PendingBucket::WholeZ(oz) => {
+                if let Some(set) = self.whole_z.get_mut(&oz) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        self.whole_z.remove(&oz);
+                    }
+                }
+            }
+        }
+        self.dec_z(old.z(), 1);
+        true
+    }
+
+    fn take_z(&mut self, z: u16) -> Vec<u32> {
+        if !self.has_z(z) {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        if let Some(set) = self.whole_z.remove(&z) {
+            ids.extend(set);
+        }
+        let chunk_keys: Vec<_> = self.chunks.keys().copied().filter(|&(cz, _, _)| cz == z).collect();
+        for key in chunk_keys {
+            if let Some(set) = self.chunks.remove(&key) {
+                ids.extend(set);
+            }
+        }
+        for &id in &ids {
+            self.by_object.remove(&id);
+        }
+        self.z_counts.remove(&z);
+        ids
+    }
+
+    fn take_rect(&mut self, z: u16, x0: u16, y0: u16, x1_excl: u16, y1_excl: u16) -> Vec<u32> {
+        if !self.has_z(z) || x0 >= x1_excl || y0 >= y1_excl {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        if let Some(set) = self.whole_z.remove(&z) {
+            ids.extend(set);
+        }
+        let cx0 = x0 >> PENDING_CHUNK_SHIFT;
+        let cy0 = y0 >> PENDING_CHUNK_SHIFT;
+        let cx1 = (x1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        let cy1 = (y1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if let Some(set) = self.chunks.remove(&(z, cx, cy)) {
+                    ids.extend(set);
+                }
+            }
+        }
+        if !ids.is_empty() {
+            for &id in &ids {
+                self.by_object.remove(&id);
+            }
+            self.dec_z(z, ids.len());
+        }
+        ids
+    }
+
+    fn has_in_rect(&self, z: u16, x0: u16, y0: u16, x1_excl: u16, y1_excl: u16) -> bool {
+        if !self.has_z(z) || x0 >= x1_excl || y0 >= y1_excl {
+            return false;
+        }
+        if self.whole_z.contains_key(&z) {
+            return true;
+        }
+        let cx0 = x0 >> PENDING_CHUNK_SHIFT;
+        let cy0 = y0 >> PENDING_CHUNK_SHIFT;
+        let cx1 = (x1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        let cy1 = (y1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if self.chunks.contains_key(&(z, cx, cy)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_overlap_with_ids(&self, ids: &HashMap<u32, Vec<u32>>) -> bool {
+        if ids.is_empty() || self.by_object.is_empty() {
+            return false;
+        }
+        if ids.len() <= self.by_object.len() {
+            ids.keys().any(|id| self.by_object.contains_key(id))
+        } else {
+            self.by_object.keys().any(|id| ids.contains_key(id))
+        }
+    }
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -2769,11 +3067,17 @@ struct VisState {
     /// Ordered (z, y, x, synthetic_id) for wire-only native see-through border holders.
     native_borders: std::collections::BTreeSet<(u16, u16, u16, u32)>,
     native_border_ids: HashSet<u32>,
+    /// Reference counts of `VisPlace::Turf(_, _, z)` per z-level.
+    turf_holder_zs: HashMap<u16, u32>,
+    /// Reference counts of `VisEntry::Turf { z, .. }` per target z-level.
+    turf_entry_zs: HashMap<u16, u32>,
     by_movable: HashMap<u32, Vec<u32>>,
     /// Movable item -> the holders that name it.
     by_item: HashMap<u32, Vec<u32>>,
     /// Holders that changed (emptied and deleted ones included) in this flush.
     changed: Vec<u32>,
+    /// Monotonic counter bumped whenever `holders` actually changes.
+    revision: u64,
 }
 
 impl VisState {
@@ -2797,6 +3101,16 @@ impl VisState {
         }
     }
 
+    fn dec_z(map: &mut HashMap<u16, u32>, z: u16) {
+        if let Some(count) = map.get_mut(&z) {
+            if *count <= 1 {
+                map.remove(&z);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
     /// Update flat turf cell IDs in place after pure XY growth without
     /// rescanning the VM heap.
     fn rebase_turf_cells(&mut self, width: u16, height: u16) {
@@ -2813,12 +3127,19 @@ impl VisState {
 
     /// Record `holder`'s new contents; `None` (or an empty list) drops it.
     fn set(&mut self, id: u32, holder: Option<VisHolder>) {
+        self.set_changed(id, holder);
+    }
+
+    fn set_changed(&mut self, id: u32, holder: Option<VisHolder>) -> bool {
         let holder = holder.filter(|h| !h.items.is_empty());
         self.changed.push(id);
-        if self.holders.get(&id) == holder.as_ref() { return; }
+        if self.holders.get(&id) == holder.as_ref() { return false; }
         if let Some(old) = self.holders.remove(&id) {
             match old.place {
-                VisPlace::Turf(x, y, z) => { self.turfs.remove(&(z, y, x, id)); }
+                VisPlace::Turf(x, y, z) => {
+                    self.turfs.remove(&(z, y, x, id));
+                    Self::dec_z(&mut self.turf_holder_zs, z);
+                }
                 VisPlace::Movable(object) => {
                     if let Some(holders) = self.by_movable.get_mut(&object) {
                         holders.retain(|&h| h != id);
@@ -2828,32 +3149,45 @@ impl VisState {
                 VisPlace::Other => {}
             }
             for entry in old.items {
-                if let VisEntry::Movable(item) = entry
-                    && let Some(list) = self.by_item.get_mut(&item)
-                {
-                    list.retain(|&h| h != id);
-                    if list.is_empty() {
-                        self.by_item.remove(&item);
+                match entry {
+                    VisEntry::Turf { z, .. } => Self::dec_z(&mut self.turf_entry_zs, z),
+                    VisEntry::Movable(item) => {
+                        if let Some(list) = self.by_item.get_mut(&item) {
+                            list.retain(|&h| h != id);
+                            if list.is_empty() {
+                                self.by_item.remove(&item);
+                            }
+                        }
                     }
+                    VisEntry::Other => {}
                 }
             }
         }
         if let Some(holder) = holder {
             match holder.place {
-                VisPlace::Turf(x, y, z) => { self.turfs.insert((z, y, x, id)); }
+                VisPlace::Turf(x, y, z) => {
+                    self.turfs.insert((z, y, x, id));
+                    *self.turf_holder_zs.entry(z).or_insert(0) += 1;
+                }
                 VisPlace::Movable(object) => self.by_movable.entry(object).or_default().push(id),
                 VisPlace::Other => {}
             }
             for entry in &holder.items {
-                if let VisEntry::Movable(item) = *entry {
-                    let list = self.by_item.entry(item).or_default();
-                    if !list.contains(&id) {
-                        list.push(id);
+                match *entry {
+                    VisEntry::Turf { z, .. } => *self.turf_entry_zs.entry(z).or_insert(0) += 1,
+                    VisEntry::Movable(item) => {
+                        let list = self.by_item.entry(item).or_default();
+                        if !list.contains(&id) {
+                            list.push(id);
+                        }
                     }
+                    VisEntry::Other => {}
                 }
             }
             self.holders.insert(id, holder);
         }
+        self.revision = self.revision.wrapping_add(1);
+        true
     }
 }
 
@@ -3025,7 +3359,7 @@ fn image_retractions_for_removed(
     // published instead, and retract every image child the final state no
     // longer names, exactly as the later state-based pass would.
     let mut out = Vec::new();
-    for (&object, &(table, reference)) in &client.image_children {
+    for (&object, &(table, reference)) in client.image_children.iter() {
         if desired.is_some_and(|w| w.get(&object) == Some(&(table, reference))) {
             continue;
         }
@@ -3661,11 +3995,21 @@ impl Server {
         for c in &mut clients {
             c.map.verb_definitions = Arc::clone(&verb_definitions);
         }
+        let mut conn_index = HashMap::with_capacity(clients.len());
+        let mut vm_client_index = HashMap::new();
+        let mut self_mob_index = HashMap::new();
+        for (i, c) in clients.iter().enumerate() {
+            conn_index.insert(c.conn_id, i);
+            if let Some(id) = c.vm_client { vm_client_index.insert(id, i); }
+            if let Some(mob) = c.self_mob { *self_mob_index.entry(mob).or_insert(0) += 1; }
+        }
+        let indexed_clients = clients.len();
         Ok(Self {
             resource_ordinals,
             map_journal: MapJournal::default(),
             door_passes, capture_dir, link_trace_dir, capture_serial, link_workers: Default::default(),
-            listener, config: Arc::new(config), hub, profile_running, verb_definitions, clients, world: None,
+            listener, config: Arc::new(config), hub, profile_running, verb_definitions, clients,
+            conn_index, vm_client_index, self_mob_index, indexed_clients, world: None,
             commands: Vec::new(), verb_expands: Vec::new(), verb_resolves: Vec::new(),
             world_args: Vec::new(),
             mouse: Vec::new(), mouse_ext: Vec::new(), topics: Vec::new(), logins: Vec::new(), ready_logins: Vec::new(), next_conn_id,
@@ -3696,12 +4040,27 @@ impl Server {
             vis_scanned: false,
             vis_objects: HashMap::new(),
             vis_dirty: HashSet::new(),
+            vis_pending_epoch: 1,
+            vis_revision_seen: 0,
+            vis_has_pending_edge: Some(false),
+            resolved_vis_views: HashSet::new(),
+            resolved_vis_views_epoch: 0,
+            #[cfg(test)]
+            test_vis_pending_client_scans: 0,
+            #[cfg(test)]
+            test_vis_pending_view_scans: 0,
+            #[cfg(test)]
+            test_hud_objects_rebuilt: 0,
+            #[cfg(test)]
+            test_identity_rebuilds: 0,
+            #[cfg(test)]
+            test_pending_objects_resolved: 0,
             particles: Default::default(),
             particles_seen: None,
             particles_live: false,
+            particles_version: 0,
             pending_tiles: Default::default(),
-            pending_objects: HashMap::new(),
-            pending_object_z: HashMap::new(),
+            pending_objects: PendingObjects::default(),
             animations: Default::default(),
             terrain_animations: Default::default(),
             pending_latency: HashMap::new(),
@@ -4200,6 +4559,20 @@ impl Server {
                 }
             }
         }
+        self.sync_vis_revision();
+        if !changed.is_empty() && !self.pending_objects.is_empty() {
+            for &holder in &changed {
+                if let Some(PendingBucket::Chunk(z, _, _)) = self.pending_objects.bucket_of(holder)
+                    && self.vis.holders.contains_key(&holder)
+                {
+                    if self.z_has_viewer(z) {
+                        self.resolve_pending_object(vm, holder);
+                    } else {
+                        self.defer_pending_object(holder, PendingBucket::WholeZ(z));
+                    }
+                }
+            }
+        }
         // Replacing a holder's vis_contents changes its draw index. Stock
         // keeps that membership across a visual-only write to a child.
         if !changed.is_empty() {
@@ -4347,15 +4720,24 @@ impl Server {
                 self.particles_seen = None;
             }
             self.particles = Arc::new(defs);
+            self.particles_version = self.particles_version.wrapping_add(1);
         }
         if self.particles.is_empty() && !self.particles_live {
             return;
         }
+        let was_live = self.particles_live;
         self.particles_live = !self.particles.is_empty();
+        if was_live != self.particles_live {
+            self.particles_version = self.particles_version.wrapping_add(1);
+        }
+        let version = self.particles_version;
         for c in &mut self.clients {
             if !c.sent_refresh { continue; }
+            if c.plan.is_none() && c.particles_version_seen == version && !c.particles_records_dirty {
+                continue;
+            }
             let defs = self.particles.clone();
-            c.publish(move |link| link.publish_particles(&defs));
+            c.publish(move |link| link.publish_particles_versioned(version, &defs));
         }
     }
 
@@ -4365,7 +4747,8 @@ impl Server {
         self.clear_native_see_through(false);
         self.pending_tiles = Default::default();
         self.pending_objects.clear();
-        self.pending_object_z.clear();
+        self.bump_vis_pending_epoch();
+        self.vis_has_pending_edge = Some(false);
         self.image_child_looks = Default::default();
         // Cached animation ids belong to the old scene's allocator.
         self.animations = Default::default();
@@ -4376,6 +4759,10 @@ impl Server {
             self.world.as_ref().zip(c.hud.as_deref())
                 .is_none_or(|(old,hud)| world.can_keep_hud(old,hud))).collect();
         for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
+            client.pending_vis_checked_epoch = 0;
+            client.hud_object_digests.clear();
+            client.identity_meta = None;
+            client.identity_digest = None;
             // These acquisitions were made in the previous allocator.
             client.hud_members.clear();
             client.desktop_appid = None;
@@ -4673,8 +5060,9 @@ impl Server {
     /// Send the `0x006a` frame of a finished stat cycle to that client. False
     /// when no connection can take it, so the VM sends its contents again.
     pub fn send_stat_frame(&mut self, client: u32, frame: &crate::runtime::statpanel::StatFrame) -> bool {
+        let Some(idx) = self.client_index_by_vm(client) else { return false };
         let world = self.world.as_ref();
-        let Some(c) = self.clients.iter_mut().find(|c| c.vm_client == Some(client)) else { return false };
+        let c = &mut self.clients[idx];
         if !c.sent_refresh {
             return false;
         }
@@ -4696,7 +5084,7 @@ impl Server {
     /// client's stat cycle whenever carried objs/mobs were added, removed, or
     /// changed appearance.
     pub fn sync_client_contents(&mut self, vm: &Vm<'_>, client: u32) {
-        let Some(idx) = self.clients.iter().position(|c| c.vm_client == Some(client) && c.sent_refresh) else {
+        let Some(idx) = self.client_index_by_vm(client).filter(|&i| self.clients[i].sent_refresh) else {
             return;
         };
         let config = Arc::clone(&self.config);
@@ -4943,13 +5331,18 @@ impl Server {
 
     /// Bind a freshly created VM `/client` to one live connection.
     pub fn bind_vm_client(&mut self, connection: u64, object: u32) -> bool {
-        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
+        let client = &mut self.clients[idx];
         if client.require_hub_cert && !matches!(client.phase, Phase::Active | Phase::StartingClient) {
             return false;
         }
+        if let Some(old) = client.vm_client && old != object {
+            self.vm_client_index.remove(&old);
+        }
         client.vm_client = Some(object);
+        self.vm_client_index.insert(object, idx);
         true
     }
 
@@ -4965,6 +5358,10 @@ impl Server {
         dir: u8,
         moved: bool,
     ) -> Option<Vec<u8>> {
+        #[cfg(test)]
+        {
+            self.test_identity_rebuilds += 1;
+        }
         let world = self.world.as_mut()?;
         let mut sink = LiveOverlays::new(world);
         let body = super::wire::live_mob_appearance(vm, resources, mob, appid, dir, moved, &mut sink);
@@ -4974,16 +5371,60 @@ impl Server {
         body
     }
 
+    /// Whether this connection already holds a live own-mob identity built for
+    /// the exact `(mob, dir, moved, atom_digest)` without needing a rebuild.
+    pub fn identity_matches_digest(
+        &self,
+        connection: u64,
+        mob: u32,
+        dir: u8,
+        moved: bool,
+        digest: u64,
+    ) -> bool {
+        let Some(idx) = self.client_index_by_conn(connection) else {
+            return false;
+        };
+        let c = &self.clients[idx];
+        c.identity_mob == Some(mob)
+            && c.identity_appid.is_some()
+            && c.identity_digest == Some((mob, dir, moved, digest))
+    }
+
+    /// Cache metadata and atom digest for the identity just installed on `connection`.
+    pub fn record_identity_cache(
+        &mut self,
+        connection: u64,
+        mob: u32,
+        appid: u32,
+        dir: u8,
+        moved: bool,
+        digest: u64,
+    ) {
+        if let Some(idx) = self.client_index_by_conn(connection) {
+            let c = &mut self.clients[idx];
+            if c.identity_mob == Some(mob) && c.identity_appid == Some(appid) {
+                c.identity_meta = Some((appid, dir, moved));
+                c.identity_digest = Some((mob, dir, moved, digest));
+            }
+        }
+    }
+
     /// The live identity this connection already holds for `mob`: its appid,
     /// the dir recorded in that body, and whether it carries `Atom_SetDir`'s
     /// `0x200` flag. The sync path must build on top of this instead of falling
     /// back to the boot appid on every tick, which would undo a movement frame.
     pub fn client_identity_for(&self, connection: u64, mob: u32) -> Option<(u32, u8, bool)> {
-        let c = self.clients.iter().find(|c| c.conn_id == connection)?;
+        let idx = self.client_index_by_conn(connection)?;
+        let c = &self.clients[idx];
         if c.identity_mob != Some(mob) {
             return None;
         }
         let appid = c.identity_appid?;
+        if let Some((meta_appid, dir, moved)) = c.identity_meta
+            && meta_appid == appid
+        {
+            return Some((appid, dir, moved));
+        }
         let (dir, moved) = c.identity_body.as_deref()
             .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
             .map_or((0, false), |record| (record.dir, record.word & 0x200 != 0));
@@ -5003,7 +5444,7 @@ impl Server {
         appid: u32,
         body: &[u8],
     ) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
         self.bind_self_mob(idx, mob);
@@ -5014,6 +5455,8 @@ impl Server {
         {
             return false;
         }
+        c.identity_meta = None;
+        c.identity_digest = None;
         if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, body); }
         let c = &mut c.map;
         if c.plan.is_some() {
@@ -5084,7 +5527,7 @@ impl Server {
         mob: u32,
         body: Vec<u8>,
     ) -> Option<u32> {
-        let idx = self.clients.iter().position(|c| c.conn_id == connection)?;
+        let idx = self.client_index_by_conn(connection)?;
         let (appid, body) = self.intern_identity_body(idx, body)?;
         self.set_player_identity(connection, mob, appid, &body);
         Some(appid)
@@ -5111,6 +5554,17 @@ impl Server {
         if c.self_mob == Some(mob) {
             return;
         }
+        if let Some(old_mob) = c.self_mob
+            && let Some(count) = self.self_mob_index.get_mut(&old_mob)
+        {
+            if *count <= 1 {
+                self.self_mob_index.remove(&old_mob);
+            } else {
+                *count -= 1;
+            }
+        }
+        *self.self_mob_index.entry(mob).or_insert(0) += 1;
+        c.pending_vis_checked_epoch = 0;
         let me = Self::self_rec_for(world, mob);
         if c.plan.is_some() { c.self_mob = Some(mob); c.self_rec = me; c.unhold(mob); }
         c.publish(move |link| link.bind_self(mob, me));
@@ -5140,26 +5594,56 @@ impl Server {
         self.refresh_hud_with_fingerprint(vm, resources, connection, client_id, None, &HashMap::new())
     }
 
+    fn hud_unchanged_objects(client: &Client, obj_digests: &[(u32, u64)]) -> HashSet<u32> {
+        let mut unchanged = HashSet::new();
+        let Some(prev) = client.hud.as_deref() else { return unchanged };
+        if client.hud_object_digests.is_empty() || client.hud_fingerprint.is_none() {
+            return unchanged;
+        }
+        for &(id, digest) in obj_digests {
+            if client.hud_object_digests.get(&id) == Some(&digest)
+                && let Some(old_p) = client.hud_by_object.get(&id)
+                && (prev.appearances.binary_search_by_key(&old_p.appid, |(a, _)| *a).is_ok()
+                    || prev.appearances.iter().any(|(a, _)| *a == old_p.appid))
+            {
+                unchanged.insert(id);
+            }
+        }
+        unchanged
+    }
+
     pub(crate) fn refresh_client_huds(&mut self, vm: &Vm<'_>, resources: &[ResourceFile]) {
         self.declare_vm_resources(vm);
-        let clients = self.active_vm_clients();
+        let clients: Vec<(u64, u32, Option<u64>)> = self.clients.iter()
+            .filter(|c| c.phase == Phase::Active)
+            .filter_map(|c| c.vm_client.map(|id| (c.conn_id, id, c.hud.is_some().then_some(c.hud_fingerprint).flatten())))
+            .collect();
         // Each digest reads only the frozen VM, including for a between-tick
         // input flush. Wire plans are needed for publication, not for reading.
         // HUD traces time each individual digest and retain that measurement.
         let parallel = clients.len() > 1 && !self.capture_serial && self.world.is_some()
             && !crate::net::trace("hud");
-        let fingerprints = parallel.then(|| super::wire::hud_fingerprints(vm, &clients, &self.link_workers))
+        let fingerprints = parallel.then(|| super::wire::hud_fingerprints_with_objects(vm, &clients, &self.link_workers))
             .unwrap_or_default();
-        // active_vm_clients walks links in this same order. A missing frozen
-        // fingerprint retains the ordinary live lookup and publication path.
-        let active = self.clients.iter().filter(|c| c.phase == Phase::Active && c.vm_client.is_some());
-        let dirty = active.zip(&fingerprints).filter_map(|(c, &fp)| {
-            let fp = fp?;
-            (c.hud.is_none() || c.hud_fingerprint != Some(fp)).then_some(c.vm_client?)
-        });
-        let fields = super::wire::prepare_hud_fields(vm, dirty, &self.link_workers);
+        // Collect only the individual screen objects whose digest changed (or are
+        // new) across dirty clients, instead of preparing all ~100 objects per client.
+        let mut dirty_objects = HashSet::new();
+        if parallel {
+            let active = self.clients.iter().filter(|c| c.phase == Phase::Active && c.vm_client.is_some());
+            for (c, fp) in active.zip(&fingerprints) {
+                if let Some(super::wire::HudFingerprintResult::Changed(_, obj_digests)) = fp {
+                    let unchanged = Self::hud_unchanged_objects(c, obj_digests);
+                    for &(id, _) in obj_digests {
+                        if !unchanged.contains(&id) {
+                            dirty_objects.insert(id);
+                        }
+                    }
+                }
+            }
+        }
+        let fields = super::wire::prepare_hud_fields_for_objects(vm, dirty_objects, &self.link_workers);
         let mut fingerprints = fingerprints.into_iter();
-        for (conn, client) in clients {
+        for (conn, client, _) in clients {
             self.refresh_hud_with_fingerprint(vm, resources, conn, client, fingerprints.next().flatten(), &fields);
         }
     }
@@ -5170,18 +5654,20 @@ impl Server {
         resources: &[ResourceFile],
         connection: u64,
         client_id: u32,
-        prepared: Option<u64>,
+        prepared: Option<super::wire::HudFingerprintResult>,
         fields: &HashMap<u32, super::wire::PreparedAppearanceFields>,
     ) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
         let Some(world) = self.world.as_mut() else { return false };
         // Rebuilding walks every screen atom and its overlays; skip it while
         // nothing the snapshot is built from changed.
         let timing = crate::net::trace("hud").then(Instant::now);
-        let fingerprint = prepared.or_else(|| super::wire::hud_fingerprint(vm, client_id));
+        let prev_fp = self.clients[idx].hud.is_some().then_some(self.clients[idx].hud_fingerprint).flatten();
+        let fp_result = prepared.or_else(|| super::wire::hud_fingerprint_with_objects(vm, client_id, prev_fp));
         let fingerprinted = timing.map(|t| t.elapsed());
+        let fingerprint = fp_result.as_ref().map(super::wire::HudFingerprintResult::screen);
         if self.clients[idx].hud.is_some() && fingerprint.is_some()
             && self.clients[idx].hud_fingerprint == fingerprint
         {
@@ -5190,27 +5676,62 @@ impl Server {
             }
             return true;
         }
+        let obj_digests = match fp_result {
+            Some(super::wire::HudFingerprintResult::Changed(_, objs)) => Some(objs),
+            _ => None,
+        };
+        let unchanged = obj_digests.as_deref()
+            .map(|objs| Self::hud_unchanged_objects(&self.clients[idx], objs))
+            .unwrap_or_default();
         let previous = self.clients[idx].hud.as_deref();
         let missed = vm.icon_store.missed_ordinals();
         let built = Instant::now();
-        let (hud, recycled) = world.hud_from_vm(vm, resources, client_id, previous, fields);
-        self.clients[idx].publish(|link| link.vis_full = true);
+        let mut rebuilt = 0usize;
+        let (hud, recycled) = world.hud_from_vm_incremental(
+            vm, resources, client_id, previous, fields, &unchanged, &mut rebuilt,
+        );
+        #[cfg(test)]
+        {
+            self.test_hud_objects_rebuilt += rebuilt;
+        }
+        let membership_changed = previous.is_none_or(|prev| {
+            prev.placements.len() != hud.placements.len()
+                || prev.placements.iter().zip(&hud.placements).any(|(a, b)| {
+                    a.object_id != b.object_id || a.kind != b.kind || a.ref_id != b.ref_id
+                })
+        });
+        if membership_changed {
+            self.clients[idx].publish(|link| link.vis_full = true);
+        }
         if let Some(spent) = fingerprinted {
             hud_timing(spent, Some(built.elapsed()));
         }
         hud_detail_trace(vm, connection, client_id, &hud);
-        self.clients[idx].hud_fingerprint = fingerprint
-            .filter(|_| vm.icon_store.missed_ordinals() == missed);
+        let complete = vm.icon_store.missed_ordinals() == missed;
+        self.clients[idx].hud_fingerprint = fingerprint.filter(|_| complete);
         let fingerprint = self.clients[idx].hud_fingerprint;
         if self.clients[idx].plan.is_some() { self.clients[idx].publish(move |link| link.hud_fingerprint = fingerprint); }
         for id in recycled {
             self.invalidate_appid(id);
         }
-        if self.clients[idx].hud.is_none() {
+        let ok = if self.clients[idx].hud.is_none() {
             self.set_client_hud(connection, hud)
         } else {
             self.update_client_hud(connection, hud)
+        };
+        if let Some(idx) = self.client_index_by_conn(connection) {
+            if complete && let Some(objs) = obj_digests {
+                let map = &mut self.clients[idx].hud_object_digests;
+                map.clear();
+                map.reserve(objs.len());
+                for (id, digest) in objs {
+                    map.insert(id, digest);
+                }
+            } else {
+                self.clients[idx].hud_object_digests.clear();
+            }
         }
+        ok
     }
 
     /// Replay the VM's `client.images` changes since the last call as
@@ -5464,8 +5985,9 @@ impl Server {
     }
 
     fn send_image_frame(&mut self, pending: PendingImageFrame, send_time: f64) {
+        let Some(idx) = self.client_index_by_conn(pending.conn) else { return };
         let Some(world) = self.world.as_ref() else { return };
-        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == pending.conn) else { return };
+        let client = &mut self.clients[idx];
         let send_time = pending.added_at.unwrap_or(send_time);
         let replay = if let super::images::Out::Create { image, .. } = &pending.frame {
             let steps = self.animations.before_create(image.object, pending.order);
@@ -5514,13 +6036,20 @@ impl Server {
                 |object| vm.released_wire_image(object),
             );
         }
-        let desired = self.world.as_ref()
-            .map(|world| desired_image_children(vm, world, &self.images.held))
-            .unwrap_or_default();
-        self.reconcile_image_children(&desired);
-        self.flush_image_child_deltas();
-        if let Some(world) = &mut self.world {
-            self.image_child_looks.finish(world, &desired);
+        if self.images.held.values().any(|h| h.has_children())
+            || !self.image_child_looks.current.is_empty()
+            || self.clients.iter().any(|c| !c.image_children.is_empty())
+        {
+            let desired = self.world.as_ref()
+                .map(|world| desired_image_children(vm, world, &self.images.held))
+                .unwrap_or_default();
+            self.reconcile_image_children(&desired);
+            self.flush_image_child_deltas();
+            if let Some(world) = &mut self.world {
+                self.image_child_looks.finish(world, &desired);
+            }
+        } else {
+            self.flush_image_child_deltas();
         }
         self.send_map_table_refresh(dirty);
     }
@@ -5560,14 +6089,21 @@ impl Server {
         if let Some(world) = self.world.as_mut() {
             self.images.finish_publication(world, vm.take_deleted_wire_images(), |object| vm.released_wire_image(object));
         }
-        let desired = self.world.as_ref()
-            .map(|world| desired_image_children(vm, world, &self.images.held))
-            .unwrap_or_default();
-        self.reconcile_image_children(&desired);
-        // Image frames have now named their children, so a stale overlay that
-        // was republished earlier in this pass can finally carry its new look.
-        self.flush_image_child_deltas();
-        if let Some(world) = &mut self.world { self.image_child_looks.finish(world, &desired); }
+        if self.images.held.values().any(|h| h.has_children())
+            || !self.image_child_looks.current.is_empty()
+            || self.clients.iter().any(|c| !c.image_children.is_empty())
+        {
+            let desired = self.world.as_ref()
+                .map(|world| desired_image_children(vm, world, &self.images.held))
+                .unwrap_or_default();
+            self.reconcile_image_children(&desired);
+            // Image frames have now named their children, so a stale overlay that
+            // was republished earlier in this pass can finally carry its new look.
+            self.flush_image_child_deltas();
+            if let Some(world) = &mut self.world { self.image_child_looks.finish(world, &desired); }
+        } else {
+            self.flush_image_child_deltas();
+        }
         drop(children_span);
         self.send_map_table_refresh(dirty);
     }
@@ -5617,7 +6153,7 @@ impl Server {
     /// exactly as DD's end-of-tick map pass follows its immediate animate send.
     fn send_map_table_refresh(&mut self, conns: HashSet<u64>) {
         for conn in conns {
-            let Some(idx) = self.clients.iter().position(|c| c.conn_id == conn) else { continue };
+            let Some(idx) = self.client_index_by_conn(conn) else { continue };
             let client = &mut self.clients[idx];
             if client.phase != Phase::Active || !client.sent_refresh {
                 continue;
@@ -5698,9 +6234,12 @@ impl Server {
     /// Call this before releasing the world burst.
     pub fn set_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
         self.reserve_hud_appids(&hud);
-        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
+        let client = &mut self.clients[idx];
+        client.pending_vis_checked_epoch = 0;
+        client.hud_object_digests.clear();
         if let Some(world) = &mut self.world { client.retain_hud_members(world, &hud, true); }
         if client.plan.is_some() { client.set_hud(Arc::new(hud.clone())); }
         client.publish(move |link| {
@@ -5746,11 +6285,21 @@ impl Server {
     /// Send only what changed between the stored and new `client.screen`
     /// snapshot: updated appearances, then `0x0076` removals and adds.
     pub fn update_client_hud(&mut self, connection: u64, hud: WireHud) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
         self.reserve_hud_appids(&hud);
         let c = &mut self.clients[idx];
+        let membership_changed = c.hud.as_deref().is_none_or(|prev| {
+            prev.placements.len() != hud.placements.len()
+                || prev.placements.iter().zip(&hud.placements).any(|(a, b)| {
+                    a.object_id != b.object_id || a.kind != b.kind || a.ref_id != b.ref_id
+                })
+        });
+        if membership_changed {
+            c.pending_vis_checked_epoch = 0;
+        }
+        c.hud_object_digests.clear();
         if let Some(world) = &mut self.world { c.retain_hud_members(world, &hud, false); }
         if c.plan.is_some() { c.set_hud(Arc::new(hud.clone())); }
         match self.world.as_ref() {
@@ -5818,7 +6367,7 @@ impl Server {
     /// updates the view, so this only sends a refresh when the mob, position,
     /// z or `client.view` changed underneath the client.
     pub fn resync_view(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
         self.sync_perspective(idx, target.eye_perspective);
@@ -5827,12 +6376,15 @@ impl Server {
         // An eye in nullspace keeps the last view; there is no turf to centre on.
         let Some((x, y, z)) = target.pos else { return false };
         let viewport = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
-        self.resolve_tiles(vm, (x, y, z), viewport);
+        let client_pixel = self.clients[idx]
+            .vm_client
+            .map_or([0; 4], |client| super::wire::pixel_offsets(vm, client));
+        self.resolve_tiles(vm, (x, y, z), viewport, client_pixel);
         self.resolve_pending_object(vm, target.eye);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx].map;
         let eye = eye_state_for_vm(vm, target.mob, world.view_mode).map(|mut eye| {
-            if let Some(client) = c.vm_client { eye.pixel = super::wire::pixel_offsets(vm, client); }
+            if c.vm_client.is_some() { eye.pixel = client_pixel; }
             eye.eye_ref = wire_eye_ref(world, target.eye, target.mob);
             eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
             eye
@@ -5866,20 +6418,22 @@ impl Server {
     /// than waiting forever.
     pub fn bind_vm_mob(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
         let mut margin = None;
-        if let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) {
+        let client = self.vm_client_for(connection);
+        let client_pixel = client.map_or([0; 4], |cl| super::wire::pixel_offsets(vm, cl));
+        if let Some(idx) = self.client_index_by_conn(connection) {
             let view = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
             margin = Some(view.margin);
             if let Some(pos) = target.pos.or_else(|| self.world.as_ref().map(|w| (w.player.x, w.player.y, w.player.z))) {
-                self.resolve_tiles(vm, pos, view);
+                self.resolve_tiles(vm, pos, view, client_pixel);
             }
+            self.resolve_pending_object(vm, target.eye);
         }
-        let client = self.vm_client_for(connection);
         let eye = self.world.as_ref()
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
             .map(|mut eye| {
                 eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
-                if let Some(client) = client {
-                    eye.pixel = super::wire::pixel_offsets(vm, client);
+                if client.is_some() {
+                    eye.pixel = client_pixel;
                 }
                 eye
             });
@@ -5898,7 +6452,7 @@ impl Server {
         eye: Option<EyeState>,
         margin: Option<[u16; 4]>,
     ) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
         self.sync_perspective(idx, target.eye_perspective);
@@ -5984,7 +6538,8 @@ impl Server {
     }
 
     pub fn vm_client_for(&self, connection: u64) -> Option<u32> {
-        self.clients.iter().find(|c| c.conn_id == connection)?.vm_client
+        let idx = self.client_index_by_conn(connection)?;
+        self.clients[idx].vm_client
     }
 
     /// Every atom-table ref this connection still holds. A list expansion can
@@ -6050,7 +6605,9 @@ impl Server {
         c.vm_client = vm_client;
         c.verb_definitions = Arc::clone(&self.verb_definitions);
         c.apply_limits(&self.config.client_limits);
-        self.clients.push(c);
+        self.push_client(c);
+        // Tests may mutate `clients[i].self_mob` directly after adding a link.
+        self.indexed_clients = 0;
         conn_id
     }
 
@@ -6149,13 +6706,13 @@ impl Server {
     /// Close the connection owned by one VM `/client` (a DM-side kick such as
     /// setting the attached mob's key empty).
     pub fn disconnect_vm_client(&mut self, object: u32) -> bool {
-        let Some(i) = self.clients.iter().position(|c| c.vm_client == Some(object)) else {
+        let Some(i) = self.client_index_by_vm(object) else {
             return false;
         };
         // DD's `del client` deallocates the link and shuts the socket down: the
         // client sees EOF, no message. (s2c 0x001e is the world-reboot frame,
         // which makes DreamSeeker reconnect.)
-        let client = self.clients.remove(i);
+        let client = self.remove_client(i);
         self.finish_link(client, LinkEnd::Kick, false);
         true
     }
@@ -6181,18 +6738,14 @@ impl Server {
 
     /// Peer socket address of a live connection, if still connected.
     pub fn conn_addr(&self, conn_id: u64) -> Option<SocketAddr> {
-        self.clients
-            .iter()
-            .find(|c| c.conn_id == conn_id)
-            .map(|c| c.addr)
+        let idx = self.client_index_by_conn(conn_id)?;
+        Some(self.clients[idx].addr)
     }
 
     /// Stable connection id for a bound VM `/client` object, if still connected.
     pub fn connection_for_vm_client(&self, client_id: u32) -> Option<u64> {
-        self.clients
-            .iter()
-            .find(|c| c.vm_client == Some(client_id))
-            .map(|c| c.conn_id)
+        let idx = self.client_index_by_vm(client_id)?;
+        Some(self.clients[idx].conn_id)
     }
 
     /// Never resume a possibly half-mutated VM, shared appearance pool or
@@ -6263,6 +6816,20 @@ impl Server {
     /// Send a frame to the clients a VM outbound action targets: the ids name
     /// `/client` objects; an empty slice is a `world` broadcast.
     pub fn send_to_clients(&mut self, targets: &[u32], typ: u16, body: &[u8]) {
+        if let [single] = targets {
+            if let Some(idx) = self.client_index_by_vm(*single) {
+                let c = &mut self.clients[idx];
+                if !(self.lifecycle.admitted(c) ||
+                    (c.phase == Phase::StartingClient &&
+                     (skin_dependent(typ) || constructor_output(typ) || typ == S2C_TIMING))) {
+                    c.browser_event("refused", typ, body);
+                    if c.phase == Phase::StartingClient && ui_frame(typ) { c.ui_event("drop_admission", typ, body.len()); }
+                    return;
+                }
+                c.send(typ, body);
+            }
+            return;
+        }
         for c in &mut self.clients {
             if targets.is_empty() || c.vm_client.is_some_and(|id| targets.contains(&id)) {
                 if !(self.lifecycle.admitted(c) ||
@@ -6281,10 +6848,10 @@ impl Server {
     /// outbound this is tied to the socket that asked, even if another client
     /// was created or removed while the VM evaluated the verb argument.
     pub fn send_to_connection(&mut self, connection: u64, typ: u16, body: &[u8]) -> bool {
-        let Some(client) = self.clients.iter_mut().find(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
-        client.send(typ, body);
+        self.clients[idx].send(typ, body);
         true
     }
 
@@ -6363,12 +6930,13 @@ impl Server {
                         .map(|o| (o.x, o.y, o.z)).collect();
                     if affected.is_empty() && (cx >= (x - 1).saturating_add(w) || x - 1 >= cx.saturating_add(cw)
                         || cy >= (y - 1).saturating_add(h) || y - 1 >= cy.saturating_add(ch)) { continue; }
+                    let pixel = c.view.as_ref().map_or([0; 4], |v| v.eye_state.pixel);
                     let mut anchors = Vec::new();
                     for (ax, ay, az) in &affected {
                         anchors.extend(self.pending_tiles.drain_view(*az, *ax, *ay, 1, 1));
                     }
                     if !anchors.is_empty() { self.resolve_pending_cells(vm, anchors); }
-                    self.resolve_tiles(vm, centre, view);
+                    self.resolve_tiles(vm, centre, view, pixel);
                     if let Some(world) = self.world.as_ref() {
                         // Refresh only the overlap with the cache sent to this connection.
                         let left = cx.max(x - 1);
@@ -6409,37 +6977,137 @@ impl Server {
         self.capture_dir.is_some() || self.clients.iter().any(|c| c.may_view_z(z))
     }
 
-    fn defer_pending_object(&mut self, object: u32, z: u16) {
-        if let Some(old_z) = self.pending_object_z.insert(object, z)
-            && old_z != z
-            && let Some(set) = self.pending_objects.get_mut(&old_z)
+    fn cell_has_viewer(&self, x: u16, y: u16, z: u16) -> bool {
+        self.capture_dir.is_some()
+            || self.clients.iter().any(|c| c.may_view_cell(x, y, z, PENDING_VIEW_PAD_TILES))
+    }
+
+    fn pending_bucket_for(&self, vm: &Vm<'_>, object: u32, x: u16, y: u16, z: u16) -> PendingBucket {
+        let isometric = self.world.as_ref().is_some_and(|w| w.map_format == super::wire::MAP_ISOMETRIC);
+        if isometric || super::wire::is_potentially_wide(vm, object) {
+            PendingBucket::WholeZ(z)
+        } else {
+            PendingBucket::Chunk(z, x >> PENDING_CHUNK_SHIFT, y >> PENDING_CHUNK_SHIFT)
+        }
+    }
+
+    fn client_index_by_conn(&self, conn: u64) -> Option<usize> {
+        if let Some(&idx) = self.conn_index.get(&conn)
+            && self.clients.get(idx).is_some_and(|c| c.conn_id == conn)
         {
-            set.remove(&object);
-            if set.is_empty() {
-                self.pending_objects.remove(&old_z);
+            return Some(idx);
+        }
+        self.clients.iter().position(|c| c.conn_id == conn)
+    }
+
+    fn client_index_by_vm(&self, client: u32) -> Option<usize> {
+        if let Some(&idx) = self.vm_client_index.get(&client)
+            && self.clients.get(idx).is_some_and(|c| c.vm_client == Some(client))
+        {
+            return Some(idx);
+        }
+        self.clients.iter().position(|c| c.vm_client == Some(client))
+    }
+
+    fn has_self_mob(&self, mob: u32) -> bool {
+        if self.clients.len() > 4 && self.indexed_clients == self.clients.len() {
+            return self.self_mob_index.contains_key(&mob);
+        }
+        self.clients.iter().any(|c| c.sent_refresh && c.self_mob == Some(mob))
+    }
+
+    fn push_client(&mut self, c: Client) {
+        let idx = self.clients.len();
+        self.conn_index.insert(c.conn_id, idx);
+        if let Some(id) = c.vm_client {
+            self.vm_client_index.insert(id, idx);
+        }
+        if let Some(mob) = c.self_mob {
+            *self.self_mob_index.entry(mob).or_insert(0) += 1;
+        }
+        self.clients.push(c);
+        self.indexed_clients += 1;
+    }
+
+    fn remove_client(&mut self, idx: usize) -> Client {
+        let c = self.clients.remove(idx);
+        self.rebuild_client_indices();
+        c
+    }
+
+    fn rebuild_client_indices(&mut self) {
+        self.conn_index.clear();
+        self.vm_client_index.clear();
+        self.self_mob_index.clear();
+        for (i, c) in self.clients.iter().enumerate() {
+            self.conn_index.insert(c.conn_id, i);
+            if let Some(id) = c.vm_client {
+                self.vm_client_index.insert(id, i);
+            }
+            if let Some(mob) = c.self_mob {
+                *self.self_mob_index.entry(mob).or_insert(0) += 1;
             }
         }
-        self.pending_objects.entry(z).or_default().insert(object);
+        self.indexed_clients = self.clients.len();
+    }
+
+    fn bump_vis_pending_epoch(&mut self) {
+        self.vis_pending_epoch = self.vis_pending_epoch.wrapping_add(1).max(1);
+        self.vis_has_pending_edge = None;
+    }
+
+    fn sync_vis_revision(&mut self) {
+        if self.vis.revision != self.vis_revision_seen {
+            self.vis_revision_seen = self.vis.revision;
+            self.bump_vis_pending_epoch();
+        }
+    }
+
+    fn has_pending_vis_edge(&mut self) -> bool {
+        self.sync_vis_revision();
+        if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
+            self.vis_has_pending_edge = Some(false);
+            return false;
+        }
+        if let Some(cached) = self.vis_has_pending_edge {
+            return cached;
+        }
+        let mut overlap = false;
+        for z in self.pending_objects.zs() {
+            if self.vis.turf_holder_zs.contains_key(&z) || self.vis.turf_entry_zs.contains_key(&z) {
+                overlap = true;
+                break;
+            }
+        }
+        if !overlap {
+            overlap = self.pending_objects.has_overlap_with_ids(&self.vis.by_item);
+        }
+        self.vis_has_pending_edge = Some(overlap);
+        overlap
+    }
+
+    fn defer_pending_object(&mut self, object: u32, bucket: PendingBucket) {
+        if self.pending_objects.insert(object, bucket) {
+            self.bump_vis_pending_epoch();
+        }
     }
 
     fn drop_pending_object(&mut self, object: u32) -> bool {
-        if let Some(old_z) = self.pending_object_z.remove(&object) {
-            if let Some(set) = self.pending_objects.get_mut(&old_z) {
-                set.remove(&object);
-                if set.is_empty() {
-                    self.pending_objects.remove(&old_z);
-                }
-            }
+        if self.pending_objects.remove(object) {
+            self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
             return true;
         }
         false
     }
 
-    fn resolve_pending_objects_for_z(&mut self, vm: &Vm<'_>, z: u16) {
-        let Some(set) = self.pending_objects.remove(&z) else { return };
-        let mut ids: Vec<u32> = set.into_iter().collect();
-        for &id in &ids {
-            self.pending_object_z.remove(&id);
+    fn materialize_pending_ids(&mut self, vm: &Vm<'_>, mut ids: Vec<u32>) {
+        if ids.is_empty() {
+            return;
+        }
+        self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
+        #[cfg(test)]
+        {
+            self.test_pending_objects_resolved += ids.len();
         }
         ids.sort_unstable();
         self.declare_vm_resources(vm);
@@ -6459,9 +7127,60 @@ impl Server {
         }
     }
 
+    fn resolve_pending_objects_for_z(&mut self, vm: &Vm<'_>, z: u16) {
+        let ids = self.pending_objects.take_z(z);
+        self.materialize_pending_ids(vm, ids);
+    }
+
+    fn resolve_pending_objects_for_view(
+        &mut self,
+        vm: &Vm<'_>,
+        (x, y, z): (u16, u16, u16),
+        view: Viewport,
+        pixel: [i16; 4],
+    ) {
+        if !self.pending_objects.has_z(z) {
+            return;
+        }
+        if self.capture_dir.is_some() {
+            self.resolve_pending_objects_for_z(vm, z);
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.world.as_ref().map(|w| {
+            let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+            let tw = i32::from(w.tile_w.max(1));
+            let th = i32::from(w.tile_h.max(1));
+            let [px, py, pw, pz] = pixel;
+            let dx_px = i32::from(px) + i32::from(pw);
+            let dy_px = i32::from(py) + i32::from(pz);
+            let pad_l = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dx_px < 0 { ((-dx_px + tw - 1) / tw) as u16 } else { 0 });
+            let pad_r = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dx_px > 0 { ((dx_px + tw - 1) / tw) as u16 } else { 0 });
+            let pad_b = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dy_px < 0 { ((-dy_px + th - 1) / th) as u16 } else { 0 });
+            let pad_t = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dy_px > 0 { ((dy_px + th - 1) / th) as u16 } else { 0 });
+            (
+                ox.saturating_sub(pad_l),
+                oy.saturating_sub(pad_b),
+                ox.saturating_add(rw).saturating_add(pad_r).min(w.width),
+                oy.saturating_add(rh).saturating_add(pad_t).min(w.height),
+            )
+        }) else {
+            return;
+        };
+        let ids = self.pending_objects.take_rect(z, x0, y0, x1, y1);
+        self.materialize_pending_ids(vm, ids);
+    }
+
     fn resolve_pending_object(&mut self, vm: &Vm<'_>, object: u32) {
         if !self.drop_pending_object(object) {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.test_pending_objects_resolved += 1;
         }
         self.declare_vm_resources(vm);
         let missed = vm.icon_store.missed_ordinals();
@@ -6472,98 +7191,300 @@ impl Server {
         }
     }
 
+    fn collect_pending_vis_targets_from_queue(
+        &self,
+        mut queue: Vec<u32>,
+    ) -> (Vec<(u16, u16, u16)>, Vec<u32>) {
+        let mut needed_turfs: Vec<(u16, u16, u16)> = Vec::new();
+        let mut needed_movables: Vec<u32> = Vec::new();
+        let world = self.world.as_ref();
+        let (ww, wh) = world.map_or((0, 0), |w| (w.width, w.height));
+        let mut visited: HashSet<u32> = HashSet::new();
+        while let Some(id) = queue.pop() {
+            if !visited.insert(id) {
+                continue;
+            }
+            let Some(holder) = self.vis.holders.get(&id) else {
+                continue;
+            };
+            if let VisPlace::Turf(x, y, z) = holder.place
+                && self.pending_objects.has_in_rect(
+                    z,
+                    x.saturating_sub(PENDING_VIEW_PAD_TILES),
+                    y.saturating_sub(PENDING_VIEW_PAD_TILES),
+                    x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
+                    y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
+                )
+            {
+                needed_turfs.push((x, y, z));
+            }
+            for item in &holder.items {
+                match *item {
+                    VisEntry::Turf { x, y, z, .. } => {
+                        if self.pending_objects.has_in_rect(
+                            z,
+                            x.saturating_sub(PENDING_VIEW_PAD_TILES),
+                            y.saturating_sub(PENDING_VIEW_PAD_TILES),
+                            x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
+                            y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
+                        ) {
+                            needed_turfs.push((x, y, z));
+                        }
+                        if self.vis.turf_holder_zs.contains_key(&z) {
+                            queue.extend(
+                                self.vis
+                                    .turfs
+                                    .range((z, y, x, 0)..=(z, y, x, u32::MAX))
+                                    .map(|&(_, _, _, hid)| hid),
+                            );
+                        }
+                        if !self.vis.by_movable.is_empty()
+                            && let Some(w) = world
+                        {
+                            for obj in w.objects.in_rect(x, y, 1, 1, z) {
+                                if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
+                                    queue.extend_from_slice(holders);
+                                }
+                            }
+                        }
+                    }
+                    VisEntry::Movable(child) => {
+                        if self.pending_objects.contains(child) {
+                            needed_movables.push(child);
+                        }
+                        if let Some(holders) = self.vis.by_movable.get(&child) {
+                            queue.extend_from_slice(holders);
+                        }
+                    }
+                    VisEntry::Other => {}
+                }
+            }
+        }
+        (needed_turfs, needed_movables)
+    }
+
+    fn materialize_pending_vis_targets(
+        &mut self,
+        vm: &Vm<'_>,
+        mut turfs: Vec<(u16, u16, u16)>,
+        mut movables: Vec<u32>,
+    ) -> bool {
+        let Some((ww, wh)) = self.world.as_ref().map(|w| (w.width, w.height)) else {
+            return false;
+        };
+        let mut ids = Vec::new();
+        turfs.sort_unstable();
+        turfs.dedup();
+        for (x, y, z) in turfs {
+            ids.extend(self.pending_objects.take_rect(
+                z,
+                x.saturating_sub(PENDING_VIEW_PAD_TILES),
+                y.saturating_sub(PENDING_VIEW_PAD_TILES),
+                x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
+                y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
+            ));
+        }
+        movables.sort_unstable();
+        movables.dedup();
+        for child in movables {
+            if self.pending_objects.remove(child) {
+                ids.push(child);
+            }
+        }
+        if ids.is_empty() {
+            return false;
+        }
+        self.materialize_pending_ids(vm, ids);
+        true
+    }
+
+    fn resolve_pending_vis_for_view(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
+        self.resolve_pending_native_see_through(vm, Some((x, y, z, view)), false);
+        if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
+            return;
+        }
+        if self.capture_dir.is_some() {
+            self.resolve_pending_vis_zs(vm, None);
+            return;
+        }
+        if !self.has_pending_vis_edge() {
+            return;
+        }
+        let Some((ox, oy, rw, rh)) = self.world.as_ref().map(|w| {
+            let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+            (ox, oy, rw.min(w.width.saturating_sub(ox)), rh.min(w.height.saturating_sub(oy)))
+        }) else {
+            return;
+        };
+        if rw == 0 || rh == 0 {
+            return;
+        }
+        if self.resolved_vis_views_epoch != self.vis_pending_epoch {
+            self.resolved_vis_views.clear();
+            self.resolved_vis_views_epoch = self.vis_pending_epoch;
+        }
+        if !self.resolved_vis_views.insert((ox, oy, z, rw, rh)) {
+            return;
+        }
+        #[cfg(test)]
+        {
+            self.test_vis_pending_view_scans += 1;
+        }
+        loop {
+            let mut queue: Vec<u32> = Vec::new();
+            if let Some(w) = self.world.as_ref() {
+                if self.vis.turf_holder_zs.contains_key(&z) {
+                    let last_x = ox + rw - 1;
+                    for row in oy..oy + rh {
+                        queue.extend(
+                            self.vis
+                                .turfs
+                                .range((z, row, ox, 0)..=(z, row, last_x, u32::MAX))
+                                .map(|&(_, _, _, id)| id),
+                        );
+                    }
+                }
+                if !self.vis.by_movable.is_empty() {
+                    for obj in w.objects.in_rect(ox, oy, rw, rh, z) {
+                        if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
+                            queue.extend_from_slice(holders);
+                        }
+                    }
+                }
+            }
+            let (turfs, movables) = self.collect_pending_vis_targets_from_queue(queue);
+            if !self.materialize_pending_vis_targets(vm, turfs, movables) {
+                break;
+            }
+            if !self.has_pending_vis_edge() {
+                break;
+            }
+        }
+    }
+
+    /// Materialize deferred objects on levels shown through engine see-through
+    /// tiles inside a viewer's cache rect. `include_clients` scans every refreshed
+    /// client's cache; otherwise only `extra_view` (a view being entered) is.
+    fn resolve_pending_native_see_through(
+        &mut self,
+        vm: &Vm<'_>,
+        extra_view: Option<(u16, u16, u16, Viewport)>,
+        include_clients: bool,
+    ) {
+        if self.pending_objects.is_empty() {
+            return;
+        }
+        let Some(tiles) = vm.world.tiles.as_deref().filter(|t| t.see_through.active()) else {
+            return;
+        };
+        let Some(w) = self.world.as_ref() else {
+            return;
+        };
+        let mut rects: Vec<(u16, u16, u16, u16, u16)> = if include_clients {
+            self.clients
+                .iter()
+                .filter(|c| c.sent_refresh)
+                .filter_map(|c| c.cache)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        if let Some((x, y, z, view)) = extra_view {
+            let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+            rects.push((ox, oy, z, rw, rh));
+        }
+        let below0 = |z0: u16| {
+            crate::engine::level::see_through::below_z(vm, z0 + 1)
+                .map(|b| b - 1)
+                .filter(|&b| b < w.depth)
+        };
+        let mut st_zs = Vec::new();
+        let mut visited_z = HashSet::new();
+        while let Some((ox, oy, z0, rw, rh)) = rects.pop() {
+            if z0 >= w.depth || rw == 0 || rh == 0 {
+                continue;
+            }
+            let Some(bz0) = below0(z0) else {
+                continue;
+            };
+            // Nothing deferred on any level below: no tile scan needed.
+            let mut deeper = Some(bz0);
+            let mut hops = 0u16;
+            let mut any_pending = false;
+            while let Some(bz) = deeper {
+                if self.pending_objects.has_z(bz) {
+                    any_pending = true;
+                    break;
+                }
+                hops += 1;
+                if hops > w.depth {
+                    break;
+                }
+                deeper = below0(bz);
+            }
+            if !any_pending {
+                continue;
+            }
+            let x0 = ox.saturating_sub(1);
+            let y0 = oy.saturating_sub(1);
+            let x1 = ox.saturating_add(rw).min(w.width);
+            let y1 = oy.saturating_add(rh).min(w.height);
+            let mut found = false;
+            'scan: for y in y0..y1 {
+                for x in x0..x1 {
+                    if tiles.see_through.is_tile(
+                        tiles,
+                        crate::engine::tiles::tile_id(x + 1, y + 1, z0 + 1),
+                    ) {
+                        found = true;
+                        break 'scan;
+                    }
+                }
+            }
+            if found {
+                if self.pending_objects.has_z(bz0) && !st_zs.contains(&bz0) {
+                    st_zs.push(bz0);
+                }
+                if visited_z.insert(bz0) {
+                    rects.push((ox, oy, bz0, rw, rh));
+                }
+            }
+        }
+        st_zs.sort_unstable();
+        for z in st_zs {
+            self.resolve_pending_objects_for_z(vm, z);
+        }
+    }
+
     fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>, extra_view: Option<(u16, u16, u16, Viewport)>) {
         if self.pending_objects.is_empty() {
             return;
         }
-        let native_st = vm
-            .world
-            .tiles
-            .as_deref()
-            .is_some_and(|t| t.see_through.active());
-        if self.vis.holders.is_empty() && !native_st {
+        self.resolve_pending_native_see_through(vm, extra_view, true);
+        if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
             return;
-        }
-        if native_st
-            && let Some(tiles) = vm.world.tiles.as_deref()
-            && let Some(w) = self.world.as_ref()
-        {
-            let mut rects: Vec<(u16, u16, u16, u16, u16)> = self
-                .clients
-                .iter()
-                .filter(|c| c.sent_refresh)
-                .filter_map(|c| c.cache)
-                .collect();
-            if let Some((x, y, z, view)) = extra_view {
-                let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
-                rects.push((ox, oy, z, rw, rh));
-            }
-            let mut st_zs = Vec::new();
-            let mut visited_z = HashSet::new();
-            while let Some((ox, oy, z0, rw, rh)) = rects.pop() {
-                if z0 >= w.depth || rw == 0 || rh == 0 {
-                    continue;
-                }
-                let Some(bz0) = crate::engine::level::see_through::below_z(vm, z0 + 1)
-                    .map(|b| b - 1)
-                    .filter(|&b| b < w.depth)
-                else {
-                    continue;
-                };
-                let x0 = ox.saturating_sub(1);
-                let y0 = oy.saturating_sub(1);
-                let x1 = ox.saturating_add(rw).min(w.width);
-                let y1 = oy.saturating_add(rh).min(w.height);
-                let mut found = false;
-                'scan: for y in y0..y1 {
-                    for x in x0..x1 {
-                        if tiles.see_through.is_tile(
-                            tiles,
-                            crate::engine::tiles::tile_id(x + 1, y + 1, z0 + 1),
-                        ) {
-                            found = true;
-                            break 'scan;
-                        }
-                    }
-                }
-                if found {
-                    if self.pending_objects.contains_key(&bz0) && !st_zs.contains(&bz0) {
-                        st_zs.push(bz0);
-                    }
-                    if visited_z.insert(bz0) {
-                        rects.push((ox, oy, bz0, rw, rh));
-                    }
-                }
-            }
-            st_zs.sort_unstable();
-            for z in st_zs {
-                self.resolve_pending_objects_for_z(vm, z);
-            }
-            if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
-                return;
-            }
         }
         if self.capture_dir.is_some() {
             let mut needed_zs = Vec::new();
             for holder in self.vis.holders.values() {
                 if let VisPlace::Turf(_, _, z) = holder.place
-                    && self.pending_objects.contains_key(&z)
+                    && self.pending_objects.has_z(z)
                     && !needed_zs.contains(&z)
                 {
                     needed_zs.push(z);
                 }
                 for item in &holder.items {
                     match *item {
-                        VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
+                        VisEntry::Turf { z, .. } if self.pending_objects.has_z(z) => {
                             if !needed_zs.contains(&z) {
                                 needed_zs.push(z);
                             }
                         }
                         VisEntry::Movable(id) => {
-                            if let Some(&z) = self.pending_object_z.get(&id)
-                                && !needed_zs.contains(&z)
+                            if let Some(bucket) = self.pending_objects.bucket_of(id)
+                                && !needed_zs.contains(&bucket.z())
                             {
-                                needed_zs.push(z);
+                                needed_zs.push(bucket.z());
                             }
                         }
                         _ => {}
@@ -6576,29 +7497,86 @@ impl Server {
             }
             return;
         }
-        // Only resolve pending z-levels reachable from a viewer's visible cache,
-        // HUD/self/held movables, or a newly entered cache rect. Unviewed levels
-        // (e.g. a newly built stacked planet whose stairs add vis_contents) stay
-        // deferred until viewed, without scanning vis.by_movable worldwide.
+        if !self.has_pending_vis_edge() {
+            return;
+        }
+        // Only resolve pending chunks/movables reachable from a viewer's visible
+        // cache, HUD/self/held movables, or a newly entered cache rect. Unviewed
+        // levels and far-away chunks stay deferred until viewed.
+        let mut iteration = 0usize;
         loop {
-            let mut needed_zs = Vec::new();
+            let epoch = self.vis_pending_epoch;
+            let dirty_indices: Vec<usize> = self.clients.iter().enumerate()
+                .filter_map(|(i, c)| {
+                    let dirty = iteration > 0
+                        || extra_view.is_some()
+                        || c.pending_vis_checked_epoch != epoch
+                        || c.pending_vis_cache_seen != c.cache
+                        || c.pending_vis_self_seen != c.self_mob
+                        || c.pending_vis_held_len != c.held_by_object.len()
+                        || c.pending_vis_hud_len != c.hud_by_object.len()
+                        || c.pending_vis_refresh_seen != c.sent_refresh;
+                    dirty.then_some(i)
+                })
+                .collect();
+            if dirty_indices.is_empty() && extra_view.is_none() {
+                break;
+            }
+            #[cfg(test)]
+            {
+                self.test_vis_pending_client_scans += dirty_indices.len();
+            }
+            let mut queue: Vec<u32> = Vec::new();
             {
                 let world = self.world.as_ref();
-                let mut queue: Vec<u32> = Vec::new();
-                for c in &self.clients {
+                let state = &*self.vis;
+                let collect_map = |c: &MapLink| -> Vec<u32> {
                     if c.sent_refresh {
-                        queue.extend(c.visible_holders(&self.vis, world));
+                        c.visible_holders(state, world)
                     } else {
+                        let mut out = Vec::new();
                         if let Some(id) = c.self_mob
-                            && let Some(holders) = self.vis.by_movable.get(&id)
+                            && let Some(holders) = state.by_movable.get(&id)
                         {
-                            queue.extend_from_slice(holders);
+                            out.extend_from_slice(holders);
                         }
-                        for &id in c.hud_by_object.keys() {
-                            if let Some(holders) = self.vis.by_movable.get(&id) {
-                                queue.extend_from_slice(holders);
+                        if !state.by_movable.is_empty() {
+                            if state.by_movable.len() < c.hud_by_object.len() {
+                                for (id, holders) in &state.by_movable {
+                                    if c.hud_by_object.contains_key(id) {
+                                        out.extend_from_slice(holders);
+                                    }
+                                }
+                            } else {
+                                for &id in c.hud_by_object.keys() {
+                                    if let Some(holders) = state.by_movable.get(&id) {
+                                        out.extend_from_slice(holders);
+                                    }
+                                }
                             }
                         }
+                        out
+                    }
+                };
+                if !self.capture_serial && dirty_indices.len() > 1 {
+                    let mut dirty_mask = vec![false; self.clients.len()];
+                    for &i in &dirty_indices {
+                        dirty_mask[i] = true;
+                    }
+                    let links: Vec<_> = self.clients.iter_mut().enumerate()
+                        .filter(|(i, _)| dirty_mask[*i])
+                        .map(|(_, c)| std::sync::Mutex::new((&mut c.map, Vec::<u32>::new())))
+                        .collect();
+                    vm.engine.jobs.run_link_jobs(&self.link_workers, links.len(), |k| {
+                        let mut slot = links[k].lock().unwrap();
+                        slot.1 = collect_map(slot.0);
+                    });
+                    for slot in links {
+                        queue.extend(slot.into_inner().unwrap().1);
+                    }
+                } else {
+                    for &i in &dirty_indices {
+                        queue.extend(collect_map(&self.clients[i].map));
                     }
                 }
                 if let Some((x, y, z, view)) = extra_view
@@ -6608,93 +7586,56 @@ impl Server {
                     let rw = rw.min(w.width.saturating_sub(ox));
                     let rh = rh.min(w.height.saturating_sub(oy));
                     if rw > 0 && rh > 0 {
-                        let last_x = ox + rw - 1;
-                        for row in oy..oy + rh {
-                            queue.extend(
-                                self.vis
-                                    .turfs
-                                    .range((z, row, ox, 0)..=(z, row, last_x, u32::MAX))
-                                    .map(|&(_, _, _, id)| id),
-                            );
-                        }
-                        for obj in w.objects.in_rect(ox, oy, rw, rh, z) {
-                            if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
-                                queue.extend_from_slice(holders);
-                            }
-                        }
-                    }
-                }
-                let mut visited: HashSet<u32> = HashSet::new();
-                while let Some(id) = queue.pop() {
-                    if !visited.insert(id) {
-                        continue;
-                    }
-                    let Some(holder) = self.vis.holders.get(&id) else {
-                        continue;
-                    };
-                    if let VisPlace::Turf(_, _, z) = holder.place
-                        && self.pending_objects.contains_key(&z)
-                        && !needed_zs.contains(&z)
-                    {
-                        needed_zs.push(z);
-                    }
-                    for item in &holder.items {
-                        match *item {
-                            VisEntry::Turf { x, y, z, .. } => {
-                                if self.pending_objects.contains_key(&z) && !needed_zs.contains(&z) {
-                                    needed_zs.push(z);
-                                }
+                        if state.turf_holder_zs.contains_key(&z) {
+                            let last_x = ox + rw - 1;
+                            for row in oy..oy + rh {
                                 queue.extend(
-                                    self.vis
+                                    state
                                         .turfs
-                                        .range((z, y, x, 0)..=(z, y, x, u32::MAX))
-                                        .map(|&(_, _, _, hid)| hid),
+                                        .range((z, row, ox, 0)..=(z, row, last_x, u32::MAX))
+                                        .map(|&(_, _, _, id)| id),
                                 );
-                                if let Some(w) = world {
-                                    for obj in w.objects.in_rect(x, y, 1, 1, z) {
-                                        if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
-                                            queue.extend_from_slice(holders);
-                                        }
-                                    }
-                                }
                             }
-                            VisEntry::Movable(child) => {
-                                if let Some(&z) = self.pending_object_z.get(&child)
-                                    && !needed_zs.contains(&z)
-                                {
-                                    needed_zs.push(z);
-                                }
-                                if let Some(holders) = self.vis.by_movable.get(&child) {
+                        }
+                        if !state.by_movable.is_empty() {
+                            for obj in w.objects.in_rect(ox, oy, rw, rh, z) {
+                                if let Some(holders) = state.by_movable.get(&obj.object_id) {
                                     queue.extend_from_slice(holders);
                                 }
                             }
-                            VisEntry::Other => {}
                         }
                     }
                 }
             }
-            if needed_zs.is_empty() {
+            for &i in &dirty_indices {
+                let c = &mut self.clients[i];
+                c.pending_vis_checked_epoch = epoch;
+                c.pending_vis_cache_seen = c.cache;
+                c.pending_vis_self_seen = c.self_mob;
+                c.pending_vis_held_len = c.held_by_object.len();
+                c.pending_vis_hud_len = c.hud_by_object.len();
+                c.pending_vis_refresh_seen = c.sent_refresh;
+            }
+            let (turfs, movables) = self.collect_pending_vis_targets_from_queue(queue);
+            if !self.materialize_pending_vis_targets(vm, turfs, movables) {
                 break;
             }
-            needed_zs.sort_unstable();
-            for z in needed_zs {
-                self.resolve_pending_objects_for_z(vm, z);
-            }
-            if self.pending_objects.is_empty() {
+            if !self.has_pending_vis_edge() {
                 break;
             }
+            iteration += 1;
         }
     }
 
-    fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
-        self.resolve_pending_objects_for_z(vm, z);
-        self.resolve_pending_vis_zs(vm, Some((x, y, z, view)));
+    fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport, pixel: [i16; 4]) {
+        self.resolve_pending_objects_for_view(vm, (x, y, z), view, pixel);
+        self.resolve_pending_vis_for_view(vm, (x, y, z), view);
         if !self.pending_tiles.any() { return; }
         let Some(world) = self.world.as_ref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         let (w, h) = (w.min(world.width.saturating_sub(ox)), h.min(world.height.saturating_sub(oy)));
         let mut cells = self.pending_tiles.drain_view(z, ox, oy, w, h);
-        let eye = world.draw_view(x, y, view);
+        let eye = world.draw_view_offset(x, y, view, pixel);
         for anchor in world.objects.remote_in_rect(eye, z) {
             cells.extend(self.pending_tiles.drain_view(z, anchor.x, anchor.y, 1, 1));
         }
@@ -6995,11 +7936,17 @@ impl Server {
             if !c.sent_refresh { continue; }
             if let Some(scene) = &scene {
                 for id in deleted.iter() { c.unhold(*id); }
-                c.project_objects(world, Some(&changed));
+                if c.project_objects(world, Some(&changed)) {
+                    c.pending_vis_checked_epoch = 0;
+                }
                 let (scene, changed, deleted) = (scene.clone(), changed.clone(), deleted.clone());
                 c.publish(move |link| link.object_deltas(&scene, &changed, &deleted));
             } else {
+                let touched_before = c.vis_touched.len();
                 c.object_deltas(world,&changed,&deleted);
+                if c.vis_touched.len() != touched_before {
+                    c.pending_vis_checked_epoch = 0;
+                }
             }
         }
     }
@@ -7068,12 +8015,16 @@ impl Server {
                 self.dm_vis.clear();
                 self.clear_native_see_through(true);
                 self.vis = Default::default();
+                self.vis_revision_seen = 0;
                 self.vis_scanned = false;
+                self.vis_pending_epoch = self.vis_pending_epoch.wrapping_add(1).max(1);
+                self.vis_has_pending_edge = None;
             }
             let world = self.world.as_ref().unwrap();
             if xy_changed {
                 let mut any_active = false;
                 for client in &mut self.clients {
+                    client.pending_vis_checked_epoch = 0;
                     if !client.sent_refresh {
                         continue;
                     }
@@ -7228,10 +8179,19 @@ impl Server {
     /// A visual var changed on a movable: rebuild its appearance and queue the
     /// record for the connections that see it.
     fn refresh_movable(&mut self, vm: &Vm<'_>, object: u32) {
-        if self.pending_object_z.contains_key(&object)
+        if let Some(bucket) = self.pending_objects.bucket_of(object)
             && !self.image_child_looks.current.contains_key(&object)
             && !self.clients.iter().any(|c| c.image_children.contains_key(&object))
         {
+            if let PendingBucket::Chunk(z, _, _) = bucket
+                && super::wire::is_potentially_wide(vm, object)
+            {
+                if self.z_has_viewer(z) {
+                    self.resolve_pending_object(vm, object);
+                } else {
+                    self.defer_pending_object(object, PendingBucket::WholeZ(z));
+                }
+            }
             return;
         }
         let config = Arc::clone(&self.config);
@@ -7336,9 +8296,16 @@ impl Server {
             return;
         };
         let already_placed = self.world.as_ref().is_some_and(|w| w.objects.get(object).is_some());
-        if !already_placed && !self.z_has_viewer(z) {
-            self.defer_pending_object(object, z);
-            return;
+        if !already_placed {
+            let bucket = self.pending_bucket_for(vm, object, x, y, z);
+            let viewed = match bucket {
+                PendingBucket::WholeZ(bz) => self.z_has_viewer(bz),
+                PendingBucket::Chunk(bz, _, _) => self.cell_has_viewer(x, y, bz),
+            };
+            if !viewed {
+                self.defer_pending_object(object, bucket);
+                return;
+            }
         }
         self.drop_pending_object(object);
         self.place_movable_at(vm, object, kind, x, y, z);
@@ -7366,6 +8333,7 @@ impl Server {
         let pixel = super::wire::pixel_offsets(vm, object);
         if let Some(current) = world.objects.get(object) {
             if (current.x, current.y, current.z, current.dir, current.pixel) != (x, y, z, dir, pixel) {
+                let pos_changed = (current.x, current.y, current.z) != (x, y, z);
                 world.objects.update(object, |o| {
                     o.x = x;
                     o.y = y;
@@ -7375,6 +8343,9 @@ impl Server {
                 });
                 world.refresh_draw_bounds(vm, &config.resources, object);
                 self.changed_objects.push(object);
+                if pos_changed && self.vis.by_movable.contains_key(&object) {
+                    self.bump_vis_pending_epoch();
+                }
             } else if world.refresh_draw_bounds(vm, &config.resources, object) {
                 self.changed_objects.push(object);
             }
@@ -7394,6 +8365,9 @@ impl Server {
             self.invalidate_appid(appid);
         }
         self.changed_objects.push(object);
+        if self.vis.by_movable.contains_key(&object) {
+            self.bump_vis_pending_epoch();
+        }
         if crate::net::trace("map") {
             eprintln!("[map] placed object={object} appid={appid} ref={reference} key={key}");
         }
@@ -7440,7 +8414,7 @@ impl Server {
         }
         // Only a connection following its own mob needs the step/teleport
         // frames below. All other map records were updated by place_movable.
-        if !self.clients.iter().any(|c| c.sent_refresh && c.self_mob == Some(id)) {
+        if !self.has_self_mob(id) {
             return;
         }
         // A one-tile move of a client's own mob is player movement, even when it
@@ -7475,18 +8449,23 @@ impl Server {
     /// teleport frames to that connection only. Everyone else sees the mob
     /// through `flush_object_deltas`.
     fn apply_teleport_mutation(&mut self, vm: &Vm<'_>, id: u32) {
+        if !self.has_self_mob(id) {
+            return;
+        }
         // Inside a container the view sync follows the outermost turf instead.
         let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
         let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, id);
         // A full-cache teleport marks its destination as already sent. Resolve
-        // lazy terrain and unviewed-z movables before either the serial send or its worker snapshot.
+        // lazy terrain and unviewed-chunk movables before either the serial send or its worker snapshot.
         if self.pending_tiles.any() || !self.pending_objects.is_empty() {
             for i in 0..self.clients.len() {
                 let c = &self.clients[i];
                 if c.sent_refresh && c.self_mob == Some(id)
                     && let Some(world) = self.world.as_ref()
                 {
-                    self.resolve_tiles(vm, pos, c.viewport_in(world));
+                    let view = c.viewport_in(world);
+                    let pixel = c.view.as_ref().map_or([0; 4], |v| v.eye_state.pixel);
+                    self.resolve_tiles(vm, pos, view, pixel);
                 }
             }
         }
@@ -7520,6 +8499,28 @@ impl Server {
     /// records this client holds. Both frames must name the same record
     /// ref/key and appearance id, or DreamSeeker ignores the flick.
     pub fn send_flick(&mut self, targets: &[u32], object: u32, kind: u8, effect: &FlickIcon) {
+        if let [single] = targets {
+            if let Some(idx) = self.client_index_by_vm(*single) {
+                let world = self.world.as_ref();
+                let c = &mut self.clients[idx];
+                if !c.sent_refresh {
+                    if matches!(c.phase, Phase::Active | Phase::StartingClient)
+                        && c.pending_flicks.len() < 64
+                    {
+                        c.pending_flicks.push((object, kind, effect.clone()));
+                    }
+                    return;
+                }
+                if c.plan.is_some() {
+                    let scene = world.map(WireWorld::send_snapshot);
+                    let effect = effect.clone();
+                    c.publish(move |link| link.flick(scene.as_ref(), object, kind, &effect));
+                } else {
+                    c.flick(world, object, kind, effect);
+                }
+            }
+            return;
+        }
         let world = self.world.as_ref();
         for c in &mut self.clients {
             if !targets.is_empty() && !c.vm_client.is_some_and(|id| targets.contains(&id)) {
@@ -7753,8 +8754,13 @@ impl Server {
         // Frames from different objects are built in object order, but DD sent
         // them in the order their animate() calls ran.
         let mut outgoing: Vec<(u64, u32, AnimFrame, bool)> = Vec::new();
-        let targets: Arc<HashMap<_, _>> = Arc::new(self.images.held.iter_mut()
-            .map(|(&conn, held)| (conn, held.animation_targets())).collect());
+        let need_targets = !inputs.is_empty() || self.animations.snapshot().len() > 0;
+        let targets: Arc<HashMap<_, _>> = if need_targets {
+            Arc::new(self.images.held.iter_mut()
+                .map(|(&conn, held)| (conn, held.animation_targets())).collect())
+        } else {
+            Arc::new(HashMap::new())
+        };
         if let Some(world) = self.world.as_mut() {
             let _wire = crate::serve_samples::WireStage::RetiredAnimations.time();
             self.animations.prune(world, now);
@@ -7991,6 +8997,21 @@ impl Server {
     /// link).
     pub fn send_sound(&mut self, targets: &[u32], sound: &SoundFields) {
         self.catch_up_resource_lists(targets);
+        if let [single] = targets {
+            if let Some(idx) = self.client_index_by_vm(*single) {
+                let c = &mut self.clients[idx];
+                if !(self.lifecycle.admitted(c) || c.phase == Phase::StartingClient) {
+                    return;
+                }
+                if c.plan.is_some() {
+                    let sound = sound.clone();
+                    c.publish(move |link| link.sound(&sound));
+                } else {
+                    c.sound(sound);
+                }
+            }
+            return;
+        }
         for c in &mut self.clients {
             if !(self.lifecycle.admitted(c) || (c.phase == Phase::StartingClient && !targets.is_empty())) {
                 continue;
@@ -8191,6 +9212,25 @@ impl Server {
         let statics = &self.config.resources;
         let dynamics = &self.dynamic_resources;
         let total = statics.len() + dynamics.len();
+        if let [single] = targets {
+            if let Some(idx) = self.client_index_by_vm(*single) {
+                let c = &mut self.clients[idx];
+                let listed = self.lifecycle.admitted(c) || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
+                if listed && c.res_sent < total {
+                    let missing: Vec<(u32, u8)> = statics.iter().chain(dynamics)
+                        .skip(c.res_sent)
+                        .map(|r| (r.id, r.kind))
+                        .collect();
+                    const RESLIST_CHUNK: usize = 6400;
+                    for chunk in missing.chunks(RESLIST_CHUNK) {
+                        c.send(S2C_RESLIST, &res_list(chunk));
+                    }
+                    c.res_sent = total;
+                    c.res_decl_credits = c.res_decl_credits.saturating_add(1);
+                }
+            }
+            return;
+        }
         for c in &mut self.clients {
             let listed = self.lifecycle.admitted(c) || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
             if !listed || c.res_sent >= total {
@@ -8541,7 +9581,7 @@ impl Server {
                     }
                     *preadmit_total += 1;
                     *by_ip.entry(ip_norm).or_default() += 1;
-                    self.clients.push(c);
+                    self.push_client(c);
                     self.note_connect(conn_id);
                     had_work = true;
                 }
@@ -8756,7 +9796,7 @@ impl Server {
 
         for i in removal_order(closed) {
             let was_panicked = panicked.contains(&i);
-            let c = self.clients.remove(i);
+            let c = self.remove_client(i);
             let end = if was_panicked { LinkEnd::Failed } else { LinkEnd::Transport };
             self.finish_link(c, end, true);
         }
@@ -9685,13 +10725,18 @@ impl Server {
     /// 1-based. Other connections see the move through the journal.
     pub fn apply_moved_mob(&mut self, vm: &Vm<'_>, connection: u64, mob: u32, turf: u32, dir: u8) -> bool {
         let Some((x, y, z)) = vm_turf_wire_coords(vm, turf) else {
-            if let Some(c) = self.clients.iter_mut().find(|c| c.conn_id == connection) {
-                c.log(format!("move mob={mob} to unknown turf={turf}"));
+            if let Some(idx) = self.client_index_by_conn(connection) {
+                self.clients[idx].log(format!("move mob={mob} to unknown turf={turf}"));
             }
             return false;
         };
-        if let Some(c) = self.clients.iter().find(|c| c.conn_id == connection) && let Some(world) = self.world.as_ref() {
-            self.resolve_tiles(vm, (x, y, z), c.viewport_in(world));
+        if let Some(idx) = self.client_index_by_conn(connection) && let Some(world) = self.world.as_ref() {
+            let view = self.clients[idx].viewport_in(world);
+            let pixel = self.clients[idx]
+                .view
+                .as_ref()
+                .map_or([0; 4], |v| v.eye_state.pixel);
+            self.resolve_tiles(vm, (x, y, z), view, pixel);
         }
         self.apply_moved_to(connection, mob, (x, y, z), dir)
     }
@@ -9721,19 +10766,26 @@ impl Server {
         mob: u32,
         dir: u8,
     ) {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return;
         };
         let client_id = self.clients[idx].vm_client;
         let identity_appid = self.clients[idx].identity_appid;
+        let cached_meta = self.clients[idx].identity_meta;
         let (view_mode, current_dir) = {
             let Some(world) = self.world.as_ref() else { return };
             // Start from this client's own last appearance, not the shared boot
             // map: the latter would forget a turn back to the boot direction.
             let appid = identity_appid.unwrap_or_else(|| world.player_appid(dir));
-            let current_dir = world.appearance_body(appid)
-                .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
-                .map_or(0, |record| record.dir);
+            let current_dir = if let Some((meta_appid, meta_dir, _)) = cached_meta
+                && meta_appid == appid
+            {
+                meta_dir
+            } else {
+                world.appearance_body(appid)
+                    .and_then(|body| AppearanceRecord::decode(body, wide_verb_ids()))
+                    .map_or(0, |record| record.dir)
+            };
             (world.view_mode, current_dir)
         };
         let moved = step_changes_appearance(current_dir, dir);
@@ -9742,6 +10794,7 @@ impl Server {
             .and_then(|client| vm.field_by_name(Val::object(client), "eye"))
             .filter(|value| value.tag == 0x29)
             .map_or(mob, |value| value.data);
+        self.resolve_pending_object(vm, eye_atom);
         let eye = eye_state_for_vm(vm, eye_atom, view_mode).map(|mut eye| {
             eye.turf_eye = explicit_turf_eye(vm, mob, eye_atom);
             if let Some(client) = client_id {
@@ -9755,6 +10808,7 @@ impl Server {
         let c = &mut self.clients[idx];
         if c.plan.is_some() { c.step_eye(mob, eye_atom, mob_mapped, dir, eye); }
         c.publish(move |link| link.step_eye(mob,eye_atom,mob_mapped,dir,eye));
+        let missed = vm.icon_store.missed_ordinals();
         let Some(probe) = self.own_mob_body(vm, resources, mob, 0, dir, moved) else {
             return;
         };
@@ -9765,7 +10819,11 @@ impl Server {
         let Some((appid, body)) = self.intern_identity_body(idx, probe) else {
             return;
         };
+        let digest = (vm.icon_store.missed_ordinals() == missed)
+            .then(|| super::wire::atom_appearance_digest(vm, mob));
         let c = &mut self.clients[idx];
+        c.identity_meta = Some((appid, dir, moved));
+        c.identity_digest = digest.map(|d| (mob, dir, moved, d));
         if let Some(world) = &mut self.world { c.retain_identity_members(world, appid, &body); }
         if c.plan.is_some() {
             c.identity_mob = Some(mob);
@@ -9781,10 +10839,11 @@ impl Server {
 
     /// As `apply_moved_mob`, with wire coordinates already resolved.
     pub fn apply_moved_to(&mut self, connection: u64, mob: u32, (x, y, z): (u16, u16, u16), dir: u8) -> bool {
-        let Some(idx) = self.clients.iter().position(|c| c.conn_id == connection) else {
+        let Some(idx) = self.client_index_by_conn(connection) else {
             return false;
         };
         let c = &mut self.clients[idx];
+        c.pending_vis_checked_epoch = 0;
         if self.world.is_some() && c.sent_refresh { self.key_moved_mobs.insert(mob); }
         if let Some(world) = self.world.as_ref() {
             if c.plan.is_some() {
@@ -10568,6 +11627,7 @@ impl Server {
 mod tests {
     use super::*;
     mod map_fixture;
+    mod scaling;
     mod view_bounds;
     use super::super::cipher::decrypt_body;
     use super::super::frame::{encode_c2s, encode_frame, FrameReader};

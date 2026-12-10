@@ -1790,6 +1790,45 @@ pub(super) fn pixel_offsets<'a>(source: &impl AppearanceSource<'a>, id: u32) -> 
         .map(|name| number_any(source, id, name).map_or(0, clamp_i16))
 }
 
+/// Fast conservative check for whether a deferred movable may extend beyond
+/// the +/-16-tile (512 px) spatial chunk halo used by `PendingObjects`.
+/// Objects returning `true` stay in the per-z `whole_z` bucket so remote
+/// visibility is never missed; normal world objects stay in their 16x16 chunk.
+pub(super) fn is_potentially_wide(vm: &Vm<'_>, id: u32) -> bool {
+    if let Some(flags) = number_any(vm, id, "appearance_flags")
+        && ((flags.clamp(0.0, 65535.0) as u32) & 0x100) != 0
+    {
+        return false; // TILE_BOUND never draws outside its own tile.
+    }
+    let [px, py, pw, pz] = pixel_offsets(vm, id);
+    if (i32::from(px) + i32::from(pw)).abs() > 256 || (i32::from(py) + i32::from(pz)).abs() > 256 {
+        return true;
+    }
+    if number_any(vm, id, "icon_w").is_some_and(|v| v.abs() > 256.0)
+        || number_any(vm, id, "icon_z").is_some_and(|v| v.abs() > 256.0)
+    {
+        return true;
+    }
+    if field_any(vm, id, "transform").is_some_and(|v| v.tag == 0x29) {
+        return true;
+    }
+    if !vm.vis_contents_of(id).is_empty() {
+        return true;
+    }
+    if let Some(mt) = field_any(vm, id, "maptext").filter(|v| v.tag == 0x06)
+        && !vm.string_of(mt.data).is_empty()
+    {
+        let w = number_any(vm, id, "maptext_width").unwrap_or(32.0).abs();
+        let h = number_any(vm, id, "maptext_height").unwrap_or(32.0).abs();
+        let x = number_any(vm, id, "maptext_x").unwrap_or(0.0).abs();
+        let y = number_any(vm, id, "maptext_y").unwrap_or(0.0).abs();
+        if w + x > 256.0 || h + y > 256.0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PixelOffsets { Hud, Direct, Zero }
 
@@ -3462,13 +3501,16 @@ fn hud_from_vm_with(
     objects: &[u32],
     fields: &HashMap<u32, PreparedAppearanceFields>,
     previous: Option<&WireHud>,
+    unchanged: &HashSet<u32>,
     appid_base: u32,
     alloc_ref: &mut dyn FnMut(u32, u8) -> (u32, u16),
     sink: &mut dyn OverlaySink,
+    rebuilt_out: &mut usize,
 ) -> WireHud {
     let mut by_object = HashMap::new();
     let mut old_bodies = HashMap::new();
     let mut sent_appids = HashSet::new();
+    let mut prev_placements = HashMap::new();
     let mut next_appid = appid_base;
     if let Some(previous) = previous {
         for (appid, body) in &previous.appearances {
@@ -3478,6 +3520,9 @@ fn hud_from_vm_with(
         }
         for p in &previous.placements {
             by_object.insert(p.object_id, p.appid);
+            if !unchanged.is_empty() {
+                prev_placements.entry(p.object_id).or_insert(*p);
+            }
         }
     }
     let mut builder = Builder {
@@ -3505,6 +3550,18 @@ fn hud_from_vm_with(
     };
     let mut placements = Vec::with_capacity(objects.len());
     for &object_id in objects {
+        if unchanged.contains(&object_id)
+            && let Some(&old_p) = prev_placements.get(&object_id)
+            && builder.old_bodies.contains_key(&old_p.appid)
+        {
+            let (ref_id, key) = alloc_ref(object_id, old_p.kind);
+            placements.push(WireHudPlacement {
+                object_id, ref_id, key, ver: key,
+                appid: old_p.appid, kind: old_p.kind, icon: old_p.icon,
+            });
+            continue;
+        }
+        *rebuilt_out += 1;
         if let Some((appid, kind, icon)) = builder.register_hud(object_id, fields.get(&object_id), sink) {
             let (ref_id, key) = alloc_ref(object_id, kind);
             // Stock's `0x0076` version is the same generation key published in
@@ -3531,22 +3588,68 @@ pub(super) fn screen_objects(vm: &Vm<'_>, client_id: u32) -> Option<Vec<u32>> {
 /// and matrices. Equal digests mean `hud_from_vm` would build the same
 /// snapshot. Everything is read in place with an Fx-style mix, so an
 /// unchanged HUD costs a walk over its fields.
+#[cfg(test)]
 pub fn hud_fingerprint(vm: &Vm<'_>, client_id: u32) -> Option<u64> {
     let screen = screen_list(vm, client_id)?;
     let ids = vm.appearance_var_ids();
     Some(Digest { read: vm, transform: ids.transform, filters: ids.lists[3] }.screen(screen))
 }
 
+/// Digest of a single atom's appearance-relevant physical state (same basis as
+/// `hud_fingerprint`), used to skip rebuilding unchanged own-mob identities.
+pub fn atom_appearance_digest(vm: &Vm<'_>, object: u32) -> u64 {
+    let ids = vm.appearance_var_ids();
+    Digest { read: vm, transform: ids.transform, filters: ids.lists[3] }.object(object, 2, true)
+}
+
+#[derive(Debug)]
+pub(super) enum HudFingerprintResult {
+    Unchanged(u64),
+    Changed(u64, Vec<(u32, u64)>),
+}
+
+impl HudFingerprintResult {
+    pub(super) fn screen(&self) -> u64 {
+        match *self {
+            Self::Unchanged(fp) | Self::Changed(fp, _) => fp,
+        }
+    }
+}
+
+pub(super) fn hud_fingerprint_with_objects(
+    vm: &Vm<'_>,
+    client_id: u32,
+    previous: Option<u64>,
+) -> Option<HudFingerprintResult> {
+    let screen = screen_list(vm, client_id)?;
+    let ids = vm.appearance_var_ids();
+    Some(Digest { read: vm, transform: ids.transform, filters: ids.lists[3] }
+        .screen_with_objects(screen, previous))
+}
+
 fn screen_list(vm: &Vm<'_>, client_id: u32) -> Option<u32> {
     vm.field_by_name(Val::object(client_id), "screen").filter(|v| v.tag == 0x28).map(|v| v.data)
 }
 
-/// Prepare fields only for HUDs whose screen digest changed. Shared objects
-/// need one row for the whole flush. Workers never intern icons or wire IDs.
+#[cfg(test)]
 pub(super) fn prepare_hud_fields(
-    vm: &Vm<'_>, dirty_clients: impl Iterator<Item = u32>, workers: &crate::engine::jobs::LinkWorkers,
+    vm: &Vm<'_>, clients: impl IntoIterator<Item = u32>, workers: &crate::engine::jobs::LinkWorkers,
 ) -> HashMap<u32, PreparedAppearanceFields> {
-    let objects: HashSet<u32> = dirty_clients.flat_map(|client| screen_objects(vm, client).unwrap_or_default()).collect();
+    let mut objects = HashSet::new();
+    for client_id in clients {
+        if let Some(items) = screen_objects(vm, client_id) {
+            objects.extend(items);
+        }
+    }
+    prepare_hud_fields_for_objects(vm, objects, workers)
+}
+
+/// Prepare fields only for HUD objects whose individual digest changed (or are
+/// new). Shared objects need one row for the whole flush. Workers never intern
+/// icons or wire IDs.
+pub(super) fn prepare_hud_fields_for_objects(
+    vm: &Vm<'_>, objects: HashSet<u32>, workers: &crate::engine::jobs::LinkWorkers,
+) -> HashMap<u32, PreparedAppearanceFields> {
     if objects.is_empty() { return HashMap::new(); }
     let objects: Vec<_> = objects.into_iter().collect();
     let plan = AppearanceFieldPlan::new(vm);
@@ -3564,20 +3667,20 @@ pub(super) fn prepare_hud_fields(
 
 /// Resolve DM names before reservation. Each worker writes a distinct result
 /// slot, so publication can keep the original link and allocator order.
-pub(super) fn hud_fingerprints(
-    vm: &Vm<'_>, clients: &[(u64, u32)], workers: &crate::engine::jobs::LinkWorkers,
-) -> Vec<Option<u64>> {
-    let screens: Vec<_> = clients.iter().map(|&(_, id)| screen_list(vm, id)).collect();
+pub(super) fn hud_fingerprints_with_objects(
+    vm: &Vm<'_>, clients: &[(u64, u32, Option<u64>)], workers: &crate::engine::jobs::LinkWorkers,
+) -> Vec<Option<HudFingerprintResult>> {
+    let screens: Vec<_> = clients.iter().map(|&(_, id, prev)| (screen_list(vm, id), prev)).collect();
     let results: Vec<_> = screens.iter().map(|_| std::sync::OnceLock::new()).collect();
-    if screens.iter().any(Option::is_some) {
+    if screens.iter().any(|(s, _)| s.is_some()) {
         let ids = vm.appearance_var_ids();
         let (transform, filters) = (ids.transform, ids.lists[3]);
         let jobs = &vm.engine.jobs;
         jobs.with_frozen_world(vm.world.shared(), |world, _| {
             jobs.run_link_jobs(workers, screens.len(), |i| {
-                if let Some(screen) = screens[i] {
+                if let (Some(screen), prev) = screens[i] {
                     let reader = FrozenHud { world, retry: std::cell::Cell::new(false) };
-                    let digest = Digest { read: &reader, transform, filters }.screen(screen);
+                    let digest = Digest { read: &reader, transform, filters }.screen_with_objects(screen, prev);
                     if !reader.retry.get() {
                         results[i].set(digest).expect("one digest per link");
                     }
@@ -3586,6 +3689,17 @@ pub(super) fn hud_fingerprints(
         });
     }
     results.into_iter().map(std::sync::OnceLock::into_inner).collect()
+}
+
+#[cfg(test)]
+pub(super) fn hud_fingerprints(
+    vm: &Vm<'_>, clients: &[(u64, u32)], workers: &crate::engine::jobs::LinkWorkers,
+) -> Vec<Option<u64>> {
+    let wrapped: Vec<_> = clients.iter().map(|&(conn, id)| (conn, id, None)).collect();
+    hud_fingerprints_with_objects(vm, &wrapped, workers)
+        .into_iter()
+        .map(|res| res.map(|r| r.screen()))
+        .collect()
 }
 
 /// FxHash's step: rotate, xor, multiply.
@@ -3732,6 +3846,7 @@ fn batched_hud_digest_matches_live_rows_and_retries_packed_coordinates() {
 }
 
 impl<R: HudRead> Digest<'_, R> {
+    #[cfg(test)]
     fn screen(&self, id: u32) -> u64 {
         self.read.positions(id, |items| {
             let mut h = 0;
@@ -3740,6 +3855,24 @@ impl<R: HudRead> Digest<'_, R> {
                 h = mix(h, self.object(item.data, 2, true));
             }
             h
+        })
+    }
+
+    fn screen_with_objects(&self, id: u32, previous: Option<u64>) -> HudFingerprintResult {
+        self.read.positions(id, |items| {
+            let mut h = 0;
+            let mut objects = Vec::with_capacity(items.len());
+            for item in items.iter().filter(|item| item.tag == 0x29) {
+                let obj = self.object(item.data, 2, true);
+                h = mix(h, u64::from(item.data));
+                h = mix(h, obj);
+                objects.push((item.data, obj));
+            }
+            if previous == Some(h) {
+                HudFingerprintResult::Unchanged(h)
+            } else {
+                HudFingerprintResult::Changed(h, objects)
+            }
         })
     }
     /// An object's class, creation number and fields, order-independent (a
@@ -4771,19 +4904,25 @@ impl WireWorld {
     /// refs from the same per-table ref allocator as map movables, so a screen
     /// obj can never share a ref with a map obj. Also returns the overlay ids
     /// interning recycled, which every connection must take again.
-    pub(super) fn hud_from_vm(
+    pub(super) fn hud_from_vm_incremental(
         &mut self,
         vm: &Vm<'_>,
         resources: &[ResourceFile],
         client_id: u32,
         previous: Option<&WireHud>,
         fields: &HashMap<u32, PreparedAppearanceFields>,
+        unchanged: &HashSet<u32>,
+        rebuilt_out: &mut usize,
     ) -> (WireHud, Vec<u32>) {
         // Overlay and underlay members first: they draw dynamic ids, which must
-        // not land in the run the screen atoms take next.
+        // not land in the run the screen atoms take next. Unchanged placements
+        // keep their previous appids and retained overlay memberships.
         let mut live = LiveOverlays::new(self);
         let objects = screen_objects(vm, client_id).unwrap_or_default();
         for &object in &objects {
+            if unchanged.contains(&object) {
+                continue;
+            }
             let source = PreparedAppearanceSource { source: vm, object, fields: fields.get(&object) };
             for field in POINTER_FIELDS {
                 if let Some(value) = field_any_live(&source, object, field) {
@@ -4796,10 +4935,23 @@ impl WireWorld {
         let appid_base = self.next_appid();
         let refs = &mut self.refs;
         let mut sink = InternedOverlays(&self.layered_appids, &passing);
-        let hud = hud_from_vm_with(vm, resources, &objects, fields, previous, appid_base, &mut |object, kind| {
+        let hud = hud_from_vm_with(vm, resources, &objects, fields, previous, unchanged, appid_base, &mut |object, kind| {
             refs.ensure(Table::for_wire_kind(kind), object)
-        }, &mut sink);
+        }, &mut sink, rebuilt_out);
         (hud, recycled)
+    }
+
+    #[cfg(test)]
+    pub(super) fn hud_from_vm(
+        &mut self,
+        vm: &Vm<'_>,
+        resources: &[ResourceFile],
+        client_id: u32,
+        previous: Option<&WireHud>,
+        fields: &HashMap<u32, PreparedAppearanceFields>,
+    ) -> (WireHud, Vec<u32>) {
+        let mut rebuilt = 0;
+        self.hud_from_vm_incremental(vm, resources, client_id, previous, fields, &HashSet::new(), &mut rebuilt)
     }
 
     /// Boot appid used when a client has not interned a stepped look yet.

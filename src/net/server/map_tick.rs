@@ -195,6 +195,59 @@ impl MapLink {
             })
     }
 
+    pub(super) fn may_view_cell(&self, x: u16, y: u16, z: u16, pad: u16) -> bool {
+        if !self.sent_refresh {
+            return true;
+        }
+        let (px_pad, py_pad) = self.view.as_ref().map_or((0, 0), |v| {
+            let [px, py, pw, pz] = v.eye_state.pixel;
+            let dx = (i32::from(px) + i32::from(pw)).unsigned_abs();
+            let dy = (i32::from(py) + i32::from(pz)).unsigned_abs();
+            (((dx + 15) / 16).min(256) as u16, ((dy + 15) / 16).min(256) as u16)
+        });
+        let pad_x = pad.saturating_add(px_pad);
+        let pad_y = pad.saturating_add(py_pad);
+        let in_rect = |ox: u16, oy: u16, cz: u16, w: u16, h: u16| -> bool {
+            cz == z
+                && x >= ox.saturating_sub(pad_x)
+                && x < ox.saturating_add(w).saturating_add(pad_x)
+                && y >= oy.saturating_sub(pad_y)
+                && y < oy.saturating_add(h).saturating_add(pad_y)
+        };
+        if let Some((ox, oy, cz, w, h)) = self.cache
+            && in_rect(ox, oy, cz, w, h)
+        {
+            return true;
+        }
+        if self.player_z == z {
+            let rx = self
+                .view
+                .as_ref()
+                .map_or(16u16, |v| v.win_w / 2 + v.margin.into_iter().max().unwrap_or(0) + 2)
+                .saturating_add(pad_x);
+            let ry = self
+                .view
+                .as_ref()
+                .map_or(16u16, |v| v.win_h / 2 + v.margin.into_iter().max().unwrap_or(0) + 2)
+                .saturating_add(pad_y);
+            if x.abs_diff(self.player_x) <= rx && y.abs_diff(self.player_y) <= ry {
+                return true;
+            }
+        }
+        if self.remote_anchors.contains_key(&(x, y, z)) {
+            return true;
+        }
+        if let Some(p) = &self.plan {
+            if p.original.remote_anchors.contains_key(&(x, y, z)) {
+                return true;
+            }
+            if p.possible_caches.iter().any(|&(ox, oy, cz, w, h)| in_rect(ox, oy, cz, w, h)) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn note_pending_cache(&mut self, world: &WireWorld, (x,y,z): (u16,u16,u16), view: Viewport) {
         if let Some(p) = &mut self.plan {
             let (ox,oy,w,h) = world.cache_rect(x,y,view);
@@ -280,8 +333,10 @@ impl MapLink {
 
     /// Predict just the ownership predicates used by serial reachability.
     /// The full held map, generation keys and encoded deltas belong to the job.
-    pub(super) fn project_objects(&mut self, world: &WireWorld, only: Option<&[u32]>) {
-        if self.plan.is_none() { return; }
+    /// Returns true if any object was newly held or re-keyed on this projection.
+    pub(super) fn project_objects(&mut self, world: &WireWorld, only: Option<&[u32]>) -> bool {
+        if self.plan.is_none() { return false; }
+        let mut gained = false;
         let view = self.viewport_in(world);
         let (ox, oy, w, h) = world.cache_rect(self.player_x, self.player_y, view);
         let eye = self.draw_view(world, view);
@@ -317,7 +372,12 @@ impl MapLink {
                 if self.held_by_object.get(&id) != Some(&(table, o.reference))
                     || self.held.get(&(table, o.reference)) != Some(&Held::of(o))
                 {
+                    let prev_ref = self.held_by_object.get(&id).copied();
+                    let prev_key = prev_ref.and_then(|k| self.held.get(&k).map(|h| h.key));
                     self.hold(table, o);
+                    if prev_ref != Some((table, o.reference)) || prev_key != Some(o.key) {
+                        gained = true;
+                    }
                 }
                 if world.objects.has_draw_bounds(id) {
                     self.note_remote_anchor((o.x, o.y, o.z));
@@ -327,6 +387,7 @@ impl MapLink {
                 self.unhold(id);
             }
         }
+        gained
     }
 
     pub(super) fn project_follow(
