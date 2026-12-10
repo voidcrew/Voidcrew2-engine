@@ -8,7 +8,9 @@
 //! `Condvar` using near-zero CPU when the pool is full and wakes immediately on demand,
 //! consumption, or shutdown.
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
+use crate::engine::jobs::{JobHandle, JobSpec};
 use crate::runtime::Val;
+use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -22,6 +24,13 @@ pub(crate) struct PoolEntry {
     pub(crate) bytes: usize,
     pub(crate) build_ms: f64,
     pub(crate) capture_ms: f64,
+}
+
+/// Off-thread parsed capture returned by `rd_ho_pool_take_async`. Keeps the compact
+/// `PoolEntry` so an unused prefetch can be returned to the pool without losing a copy.
+pub(crate) struct ParsedPoolEntry {
+    pub(crate) entry: Arc<PoolEntry>,
+    pub(crate) doc: Arc<Value>,
 }
 
 #[derive(Clone, Debug)]
@@ -369,6 +378,25 @@ pub(crate) fn push_entry(entry: PoolEntry) -> bool {
     true
 }
 
+pub(crate) fn return_entry(entry: Arc<PoolEntry>) {
+    let (lock, cvar) = &*POOL;
+    let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if pool.stop_requested {
+        return;
+    }
+    if pool.total_bytes.saturating_add(entry.bytes) > pool.max_bytes.saturating_mul(2) {
+        return;
+    }
+    pool.total_bytes += entry.bytes;
+    if pool.total_bytes > pool.peak_bytes {
+        pool.peak_bytes = pool.total_bytes;
+    }
+    let key = entry.key.clone();
+    pool.fifo_keys.push_front(key.clone());
+    pool.entries.entry(key).or_default().push_front(entry);
+    cvar.notify_all();
+}
+
 pub(crate) fn take_entry(key: &str) -> Option<Arc<PoolEntry>> {
     let (lock, cvar) = &*POOL;
     let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -575,6 +603,69 @@ pub(super) fn bridge_stats(cx: &BridgeCx, _args: &[Val]) -> BridgeResult {
             ("per_key", Val { tag: 0x28, data: per_key_list }),
         ],
     )))
+}
+
+pub(super) fn bridge_take_async(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    if args[0].tag != 0x06 {
+        return Err("pool key must be text".into());
+    }
+    let key = cx.vm.string_of(args[0].data);
+    let Some(entry) = take_entry(&key) else {
+        return Ok(BridgeOut::Value(Val::null()));
+    };
+    let bytes_hint = entry.bytes;
+    let entry_for_job = Arc::clone(&entry);
+    let spec = JobSpec {
+        system: "handover",
+        seed: 0,
+        deadline_tick: None,
+        latency_ticks: None,
+        bytes_hint,
+        run: Box::new(move |gen_cx| {
+            if gen_cx.cancelled() {
+                return_entry(entry_for_job);
+                return Err("cancelled".into());
+            }
+            let parsed: Value =
+                serde_json::from_slice(&entry_for_job.doc_json).map_err(|e| e.to_string())?;
+            if gen_cx.cancelled() {
+                return_entry(entry_for_job);
+                return Err("cancelled".into());
+            }
+            Ok(Box::new(ParsedPoolEntry {
+                entry: entry_for_job,
+                doc: Arc::new(parsed),
+            }))
+        }),
+    };
+    match cx.vm.engine.jobs.submit(cx.vm.now.get(), spec) {
+        Some(h) => Ok(BridgeOut::Value(api::make_num(f64::from(h.0)))),
+        None => {
+            return_entry(entry);
+            Ok(BridgeOut::Value(api::make_num(0.0)))
+        }
+    }
+}
+
+pub(super) fn bridge_return_parsed(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let raw = if args[0].tag == 0x2a { args[0].as_f32() as i32 } else { 0 };
+    if raw <= 0 {
+        return Ok(BridgeOut::Value(api::make_num(0.0)));
+    }
+    let h = JobHandle(raw as u32);
+    let returned = match cx.vm.engine.jobs.take_output::<ParsedPoolEntry>(h) {
+        Ok(parsed) => {
+            return_entry(parsed.entry);
+            cx.vm.engine.jobs.defer_drop(parsed.doc);
+            1.0
+        }
+        Err(_) => {
+            let _ = cx.vm.engine.jobs.cancel(h);
+            0.0
+        }
+    };
+    let _ = cx.vm.engine.jobs.free(h);
+    Ok(BridgeOut::Value(api::make_num(returned)))
 }
 
 pub(super) fn bridge_stop(_cx: &BridgeCx, _args: &[Val]) -> BridgeResult {

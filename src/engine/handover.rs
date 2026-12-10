@@ -237,6 +237,7 @@ pub(crate) fn area_of(cx: &BridgeCx, spec: Val) -> Result<(Area, Vec<(String, Va
             "detail",
             "file",
             "pool_key",
+            "parsed_job",
             "build_ms",
             "time",
             "time_fields",
@@ -1263,10 +1264,13 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { name: "rd_ho_pool_cancel_inflight", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_cancel_inflight },
         BridgeEntry { name: "rd_ho_pool_has", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_has },
         BridgeEntry { name: "rd_ho_pool_stats", system: "handover", min_args: 0, max_args: 0, call: pool::bridge_stats },
+        BridgeEntry { name: "rd_ho_pool_take_async", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_take_async },
+        BridgeEntry { name: "rd_ho_pool_return_parsed", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_return_parsed },
         BridgeEntry { name: "rd_ho_session_begin", system: "handover", min_args: 1, max_args: 1, call: transfer::session_begin },
         BridgeEntry { name: "rd_ho_session_coa_done", system: "handover", min_args: 2, max_args: 2, call: transfer::session_coa_done },
         BridgeEntry { name: "rd_ho_session_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_step },
         BridgeEntry { name: "rd_ho_session_commit", system: "handover", min_args: 1, max_args: 1, call: transfer::session_commit },
+        BridgeEntry { name: "rd_ho_session_commit_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_commit_step },
         BridgeEntry { name: "rd_ho_session_abort", system: "handover", min_args: 1, max_args: 1, call: transfer::session_abort },
         BridgeEntry { name: "rd_ho_globals_snapshot", system: "handover", min_args: 0, max_args: 0, call: globals_snapshot },
         BridgeEntry { name: "rd_ho_globals_diff", system: "handover", min_args: 1, max_args: 1, call: globals_diff },
@@ -2345,6 +2349,177 @@ mod tests {
             assert!(vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
 
             // Unload installed ruin and confirm exact baseline restored.
+            vm.delete_object(&f, Val::object(inst_obj), 0).unwrap();
+            vm.delete_object(&f, Val::object(inst_area), 0).unwrap();
+            let unload_rect = crate::engine::level::Rect { z: 2, x: 5, y: 5, w: 2, h: 1 };
+            tiles.replace_rect(unload_rect, Proto { class: default_turf, area: ground_area }, None);
+            vm.now.set(tick_n);
+            vm.collect_tick();
+            vm.now.set(tick_n + 1);
+            vm.collect_tick();
+            assert_eq!(vm.heap().live_atom_count(), base_atoms);
+            assert_eq!(tiles.live_tile_count(), base_tiles);
+            assert!(!vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
+            pool::reset_for_test();
+        });
+    }
+
+    #[test]
+    fn async_parse_and_sliced_commit_respect_gc_and_return_unused() {
+        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        pool::reset_for_test();
+        with_test_vm(|vm| {
+            let ground_area = setup_tile_world(vm, 10, 10, 2);
+            let default_turf = vm.world.default_turf;
+            let default_area = vm.world.default_area;
+            let tag_field = vm.alloc_name("ruin_tag");
+            let reg_list = vm.lists().create(Vec::new(), false);
+            add_global(vm, "ho_async_reg", Val { tag: LIST, data: reg_list });
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "rd_ho_session_commit_step" };
+            let rules_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("strict", api::make_num(1.0)),
+                    (
+                        "rules",
+                        api::make_list(
+                            &cx,
+                            &[api::make_assoc(
+                                &cx,
+                                &[
+                                    ("name", api::make_text(&cx, "reg_list")),
+                                    ("kind", api::make_text(&cx, "list")),
+                                    ("global", api::make_text(&cx, "ho_async_reg")),
+                                    ("action", api::make_text(&cx, "append_unique")),
+                                ],
+                            )],
+                        ),
+                    ),
+                    ("allow_positional", api::make_list(&cx, &[])),
+                    ("time_fields", api::make_list(&cx, &[])),
+                ],
+            );
+            set_rules(&cx, &[rules_spec]).unwrap();
+
+            let rect_b = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+
+            let t0 = tile_id(2, 2, 1);
+            let t1 = tile_id(3, 2, 1);
+            let ruin_area = vm.heap().alloc(default_area, &[]);
+            set_loc(&f, t0, Val::object(ruin_area));
+            set_loc(&f, t1, Val::object(ruin_area));
+            let obj = vm.heap().alloc(4, &[]);
+            set_loc(&f, obj, Val::object(t0));
+            vm.heap().set(obj, tag_field, api::make_text(&cx, "hello_async_commit"));
+            vm.lists().append(reg_list, &[Val::object(obj)], &[]);
+
+            let tiles = vm.world.tiles.as_ref().unwrap().clone();
+            let base_tiles = tiles.live_tile_count();
+            let base_atoms = vm.heap().live_atom_count();
+
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_b),
+                    ("pool_key", api::make_text(&cx, "async_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let _ = transfer::capture(&cx, &[cap_spec]).unwrap();
+            assert_eq!(pool::count_for("async_ruin|2"), 1);
+
+            // 1. Take async -> pump -> return unused -> verify entry is back in pool.
+            let job1 = match pool::bridge_take_async(&cx, &[api::make_text(&cx, "async_ruin|2")]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert!(job1.as_f32() >= 1.0);
+            assert_eq!(pool::count_for("async_ruin|2"), 0);
+            vm.now.set(1);
+            vm.engine.jobs.pump(vm);
+            let ret = match pool::bridge_return_parsed(&cx, &[job1]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(ret, Val::num(1.0));
+            assert_eq!(pool::count_for("async_ruin|2"), 1);
+
+            // 2. Take async again -> pump -> session_begin(parsed_job) -> step -> commit_step (with GC) -> unload!
+            let job2 = match pool::bridge_take_async(&cx, &[api::make_text(&cx, "async_ruin|2")]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            vm.now.set(2);
+            vm.engine.jobs.pump(vm);
+
+            let rect_i = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(5.0), api::make_num(5.0), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            let begin_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("parsed_job", job2),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let bres = match transfer::session_begin(&cx, &[begin_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(vm.lists().get(bres.data, api::make_text(&cx, "ok")), Some(Val::num(1.0)));
+            let handle = vm.lists().get(bres.data, api::make_text(&cx, "handle")).unwrap();
+
+            let mut tick_n = 3u64;
+            loop {
+                let sres = match transfer::session_step(&cx, &[handle, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                let done = vm.lists().get(sres.data, api::make_text(&cx, "done")) == Some(Val::num(1.0));
+                vm.now.set(tick_n);
+                tick_n += 1;
+                vm.collect_tick();
+                if done {
+                    break;
+                }
+            }
+
+            let cres = loop {
+                let step = match transfer::session_commit_step(&cx, &[handle, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                if vm.lists().get(step.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break step;
+                }
+                vm.now.set(tick_n);
+                tick_n += 1;
+                vm.collect_tick();
+            };
+            assert_eq!(vm.lists().get(cres.data, api::make_text(&cx, "ok")), Some(Val::num(1.0)));
+            assert_eq!(vm.heap().live_atom_count(), base_atoms + 2);
+
+            let it0 = tile_id(5, 5, 2);
+            let inst_obj = vm.world.contents.borrow().get(it0)[0];
+            let inst_area = vm.heap().own(it0, vm.world.loc_id_spatial).unwrap().data;
+            let inst_tag = vm.heap().own(inst_obj, tag_field).unwrap();
+            assert_eq!(vm.string_of(inst_tag.data), "hello_async_commit");
+            assert!(vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
+
             vm.delete_object(&f, Val::object(inst_obj), 0).unwrap();
             vm.delete_object(&f, Val::object(inst_area), 0).unwrap();
             let unload_rect = crate::engine::level::Rect { z: 2, x: 5, y: 5, w: 2, h: 1 };
