@@ -396,11 +396,16 @@ impl Definition {
             }
             let mut junction_images = BTreeMap::new();
             let mut smoothed_classes = BTreeSet::new();
+            let mut see_through_classes = BTreeSet::new();
             if !is_classic {
+                let tiles_ref = cx.vm.world.tiles.as_deref();
                 for (&id, class) in &classes {
-                    if cx.vm.world.tiles.as_deref().is_some_and(|tiles|
-                        tiles.certified.is_smoothed(&cx.vm.class_paths[id as usize]))
-                    {
+                    if tiles_ref.is_some_and(|tiles| tiles.see_through.is_class(id)) {
+                        see_through_classes.insert(id);
+                    }
+                    if tiles_ref.is_some_and(|tiles| {
+                        tiles.certified.is_smoothed(&cx.vm.class_paths[id as usize])
+                    }) {
                         smoothed_classes.insert(id);
                     } else if class.smoothing_flags & 3 != 0
                         && !super::level::bridge::mineral(&cx.vm.class_paths[id as usize])
@@ -445,6 +450,7 @@ impl Definition {
             }
             levels.push(emit::Level {
                 smoothed_classes,
+                see_through_classes,
                 junction_images,
                 tiles,
                 areas,

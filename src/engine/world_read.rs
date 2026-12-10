@@ -85,6 +85,7 @@ impl World {
             let vectors = world.vectors.reserve(token);
             let dynamic_fields = world.dynamic_fields.reserve(token);
             let _assoc_only = world.assoc_only.reserve(token);
+            let _pos_index = world.pos_index.reserve(token);
             let grid = world.grid.reserve(token);
             let contents = world.contents.reserve(token);
             let strings = world.dyn_strings.reserve(token);

@@ -256,7 +256,8 @@ impl Install {
         for c in &mut data.cells {
             let class = data.classes[c.class as usize];
             let eager = c.image != 0
-                && (tiles.vertical.get(class).is_some_and(vertical::Vertical::transparent)
+                && ((tiles.vertical.get(class).is_some_and(vertical::Vertical::transparent)
+                    && !tiles.see_through.is_class(class))
                     || plane.is_none()
                     || !eligible[c.look as usize]
                     || ((stacked || lit[c.area as usize]) && tiles.image_version(c.image) < 3));

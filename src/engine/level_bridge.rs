@@ -36,6 +36,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
         entry("rd_class_vertical", 2, vertical::declare),
+        entry("rd_class_see_through", 2, see_through::declare),
         entry("rd_vertical_stats", 5, vertical::stats),
         entry("rd_area_keep_members", 2, area_keep_members),
         entry("rd_area_count_type", 2, area_count_type),
@@ -484,6 +485,7 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         return Err("class is not a reviewed direct turf".into());
     }
     let smoothed = registry.smoothed(path);
+    let static_overlay = registry.static_overlay(path);
     let mut row = BTreeMap::new();
     for (k, v) in api::assoc_items(cx, a[1])? {
         if k.tag != 0x06 {
@@ -494,7 +496,12 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             continue;
         }
         let appearance_field = smoothed.is_some() && matches!(name.as_str(), "icon" | "transform" | "no_rock_mask");
-        if !image_field(&name) && !appearance_field && !matches!(name.as_str(), "version" | "wall_overlay") {
+        let overlay_field = !wall && static_overlay.is_some() && name == "static_overlay";
+        if !image_field(&name)
+            && !appearance_field
+            && !overlay_field
+            && !matches!(name.as_str(), "version" | "wall_overlay")
+        {
             return Err(format!("unsupported image var {name}"));
         }
         row.insert(name, v);
@@ -553,6 +560,20 @@ fn define(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
             return Err("invalid open image atmosphere or wall fields".into());
         }
         if version == 3 { row.insert("planetary_atmos".into(), Val::num(1.)); }
+        if let Some(expected) = static_overlay {
+            let overlay = row.remove("static_overlay").ok_or("missing static_overlay")?;
+            let app = certify::parse_static_overlay(cx, overlay)?;
+            if app != expected {
+                return Err("static_overlay differs from certified declaration".into());
+            }
+            let overlays = vm.special_list_ids()[0];
+            let cached = tiles(cx)?
+                .class_images(class)
+                .into_iter()
+                .filter_map(|i| tiles(cx).ok()?.image_value(i, overlays))
+                .find(|v| vm.lists().items(v.data) == [app]);
+            row.insert("overlays".into(), cached.unwrap_or_else(|| api::make_list(cx, &[app])));
+        }
         let gas = row
             .get("initial_gas_mix")
             .copied()

@@ -534,11 +534,13 @@ fn class_default_info<'a>(
     cx: &mut EvalCx<'_>,
     cache: &'a mut HashMap<u32, (bool, Vec<u32>)>,
     vm: &Vm,
+    tiles: &TileMap,
     class: u32,
 ) -> &'a (bool, Vec<u32>) {
     cache.entry(class).or_insert_with(|| {
         let path = &vm.class_paths[class as usize];
-        let shaft = path.split('/').any(|part| part == "openspace");
+        let shaft =
+            path.split('/').any(|part| part == "openspace") && !tiles.see_through.is_class(class);
         let fields = vm
             .world
             .class_defaults
@@ -554,7 +556,8 @@ fn class_default_info<'a>(
 
 impl Local<'_> {
     fn flags(&mut self, vm: &Vm, cx: &mut EvalCx<'_>, tiles: &TileMap, id: u32, class: u32) -> u32 {
-        let (shaft, defaults) = class_default_info(self.schema, cx, &mut self.defaults, vm, class);
+        let (shaft, defaults) =
+            class_default_info(self.schema, cx, &mut self.defaults, vm, tiles, class);
         let mut flags = if *shaft { SHAFT } else { 0 };
         for &f in defaults.iter() {
             if let Some(v) = vm.heap().get(id, f) {
@@ -595,13 +598,13 @@ pub(crate) fn obligations(
         |class| {
             let mut cache = class_cache.borrow_mut();
             let mut cx = eval.borrow_mut();
-            let (shaft, defaults) = class_default_info(schema, &mut cx, &mut cache, vm, class);
+            let (shaft, defaults) = class_default_info(schema, &mut cx, &mut cache, vm, tiles, class);
             *shaft || !defaults.is_empty()
         },
         |id, class| {
             let mut cache = class_cache.borrow_mut();
             let mut cx = eval.borrow_mut();
-            let (shaft, defaults) = class_default_info(schema, &mut cx, &mut cache, vm, class);
+            let (shaft, defaults) = class_default_info(schema, &mut cx, &mut cache, vm, tiles, class);
             let mut reason = if *shaft { SHAFT } else { 0 };
             for &f in defaults.iter() {
                 if let Some(v) = vm.heap().get(id, f) {

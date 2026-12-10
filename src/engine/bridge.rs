@@ -448,6 +448,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     }
     if versions.iter().any(|(name, _)| *name == "level") {
         versions.push(("level_vertical", Val::num(2.)));
+        versions.push(("level_see_through", Val::num(1.)));
         versions.push(("level_smoothed", Val::num(2.)));
         if versions.iter().any(|(name, _)| *name == "recipe") {
             versions.push(("recipe_perimeter", Val::num(1.)));

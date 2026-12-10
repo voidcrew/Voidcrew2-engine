@@ -617,6 +617,7 @@ impl ImageRow {
 
 pub(crate) struct TileMap {
     pub(crate) vertical: super::level::vertical::Registry,
+    pub(crate) see_through: super::level::see_through::Registry,
     pub(crate) certified: super::level::certify::Registry,
     pub(crate) bindings: Rc<Bindings>,
     pub(crate) listener_fields: Vec<u32>,
@@ -663,6 +664,7 @@ impl TileMap {
     ) -> Self {
         Self {
             vertical: Default::default(),
+            see_through: Default::default(),
             certified: Default::default(),
             band_watch: Default::default(),
             images: PhaseCell::default(),
@@ -878,6 +880,9 @@ impl TileMap {
             ..Cell::default()
         };
         level.write(id, cell);
+        if self.see_through.active() {
+            self.see_through.bump();
+        }
     }
     pub(crate) fn install(&self, id: u32, proto: Proto) {
         self.reset_class(id, proto.class);
@@ -1422,6 +1427,9 @@ impl TileMap {
         measure: bool,
         jobs: Option<&crate::engine::jobs::JobSystem>,
     ) -> usize {
+        if self.see_through.active() {
+            self.see_through.bump();
+        }
         if self.band_watch.active() { for id in rect.ids() { self.band_watch.write(id); } }
         let (w, h, _) = self.dims();
         let whole = (rect.x, rect.y, rect.w, rect.h) == (1, 1, w, h);
