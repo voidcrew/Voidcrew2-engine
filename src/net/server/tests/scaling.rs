@@ -105,7 +105,7 @@ fn unviewed_pending_objects_do_not_cause_quadratic_vis_scans() {
             // Phase 1: pending objects on an isolated unviewed z-level (z=3, e.g. overmap).
             let isolated_obj = alloc_obj_on_turf(vm, 20, 20, 4);
             server.place_movable(vm, isolated_obj);
-            assert!(server.pending_object_z.contains_key(&isolated_obj), "unviewed z=3 object stays pending");
+            assert!(server.pending_objects.contains(isolated_obj), "unviewed z=3 object stays pending");
 
             server.test_vis_pending_client_scans = 0;
             server.test_vis_pending_view_scans = 0;
@@ -126,13 +126,13 @@ fn unviewed_pending_objects_do_not_cause_quadratic_vis_scans() {
             }
             isolated_client_scans = server.test_vis_pending_client_scans;
             isolated_view_scans = server.test_vis_pending_view_scans;
-            assert!(server.pending_object_z.contains_key(&isolated_obj), "isolated z=3 stays pending");
+            assert!(server.pending_objects.contains(isolated_obj), "isolated z=3 stays pending");
 
             // Phase 2: stacked unviewed planet (z=3 turfs project z=2 turfs via vis_contents),
             // while all 60 clients remain on z=0 and z=1.
             let lower_obj = alloc_obj_on_turf(vm, 21, 21, 3); // wire z=2
             server.place_movable(vm, lower_obj);
-            assert!(server.pending_object_z.contains_key(&lower_obj));
+            assert!(server.pending_objects.contains(lower_obj));
             let upper_turf = vm.turf_at(21, 21, 4).unwrap(); // wire (20, 20, 3)
             let lower_cell = (2u32 * 64 + 20) * 64 + 20;
             server.vis.set(upper_turf, Some(VisHolder {
@@ -158,7 +158,7 @@ fn unviewed_pending_objects_do_not_cause_quadratic_vis_scans() {
             }
             stacked_client_scans = server.test_vis_pending_client_scans;
             stacked_view_scans = server.test_vis_pending_view_scans;
-            assert!(server.pending_object_z.contains_key(&lower_obj), "unviewed z=2 stays pending");
+            assert!(server.pending_objects.contains(lower_obj), "unviewed z=2 stays pending");
 
             // Phase 3: client 0 lands on z=3 at (20, 20, 3) in the real tick order
             // (`flush_vis_contents` before `resync_view` on tick N, then `flush_vis_contents` on tick N+1).
@@ -172,8 +172,8 @@ fn unviewed_pending_objects_do_not_cause_quadratic_vis_scans() {
             server.resync_view(vm, conn0, landed);
             if !serial { server.finish_map_tick(vm); }
 
-            assert!(!server.pending_object_z.contains_key(&isolated_obj), "z=3 resolved on landing");
-            assert!(!server.pending_object_z.contains_key(&lower_obj), "vis-projected z=2 resolved on landing");
+            assert!(!server.pending_objects.contains(isolated_obj), "z=3 resolved on landing");
+            assert!(!server.pending_objects.contains(lower_obj), "vis-projected z=2 resolved on landing");
             assert!(server.world.as_ref().unwrap().objects.get(isolated_obj).is_some());
             assert!(server.world.as_ref().unwrap().objects.get(lower_obj).is_some());
 
@@ -379,4 +379,175 @@ fn sync_player_identities_skips_unchanged_mobs_and_rebuilds_on_change() {
             }
         }
     });
+}
+
+/// Regression test for the 510x510 first-landing and deferred-ruin hitches:
+/// landing on a 510x510 level with thousands of scattered pending objects must
+/// materialize only the viewport's nearby 16x16 chunks (plus potentially wide
+/// objects), far-away ruins spawned while a viewer is elsewhere on the same z
+/// must stay deferred, and moving near them must materialize the exact same
+/// visible objects as eager placement.
+#[test]
+fn first_landing_on_510_level_resolves_only_viewport_chunks() {
+    fn run_510(eager: bool) -> (Vec<u32>, Vec<u32>, usize, usize) {
+        let mut held_at_center = Vec::new();
+        let mut held_at_ruin = Vec::new();
+        let mut landing_resolved = 0usize;
+        let mut ruin_still_pending = 0usize;
+        crate::runtime::with_test_vm(|vm| {
+            let (w, h, d) = (510i32, 510i32, 2i32);
+            let turf_class = vm.world.default_turf;
+            let area_class = vm.world.default_area;
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
+            let loc_field = vm.strings.iter().position(|s| s == "loc").unwrap() as u32;
+            let pixel_x_field = vm.alloc_name("pixel_x");
+            let area = vm.heap().alloc(area_class, &[(vm.type_field, Val { tag: 0x3f, data: area_class })]);
+            {
+                let mut grid = vm.world.grid.borrow_mut();
+                grid.dimensions = (w, h, d);
+                grid.turfs = vec![0; (w * h * d) as usize];
+            }
+            let ensure_turf = |vm: &mut Vm<'_>, x: i32, y: i32, z: i32| -> u32 {
+                if let Some(existing) = vm.turf_at(x, y, z)
+                    && existing != 0
+                {
+                    return existing;
+                }
+                let turf = vm.heap().alloc(turf_class, &[
+                    (vm.type_field, Val { tag: 0x3f, data: turf_class }),
+                    (loc_field, Val::object(area)),
+                ]);
+                let mut grid = vm.world.grid.borrow_mut();
+                let idx = (((z - 1) * h + (y - 1)) * w + (x - 1)) as usize;
+                grid.turfs[idx] = turf;
+                grid.positions.insert(turf, (x, y, z));
+                turf
+            };
+
+            let mut world = crate::net::wire::capture_world_for_tests();
+            world.resize_grid(510, 510, 2);
+            world.appids.reserve_boot(0..16);
+            for id in 0u32..16 {
+                world.set_appearance_body(id, [id.to_le_bytes().as_slice(), &[id as u8]].concat());
+            }
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            }).unwrap();
+            server.capture_serial = true;
+            server.set_world(world);
+            let clients = setup_active_clients(&mut server, 1);
+            let (conn, mob) = clients[0];
+
+            // Scatter 4 normal objects in each of 31x31 chunks across z=2 (wire z=1).
+            let mut corner_obj = 0u32;
+            let mut center_obj = 0u32;
+            let mut all_objs = Vec::new();
+            for cy in 0..31i32 {
+                for cx in 0..31i32 {
+                    let tx = cx * 16 + 8;
+                    let ty = cy * 16 + 8;
+                    let turf = ensure_turf(vm, tx, ty, 2);
+                    for k in 0..4 {
+                        let obj = vm.heap().alloc(obj_class, &[
+                            (vm.type_field, Val { tag: 0x3f, data: obj_class }),
+                            (loc_field, Val::object(turf)),
+                        ]);
+                        if cx == 0 && cy == 0 && k == 0 { corner_obj = obj; }
+                        if cx == 15 && cy == 15 && k == 0 { center_obj = obj; }
+                        all_objs.push(obj);
+                    }
+                }
+            }
+            // Two potentially wide objects (pixel_x = 400) in far corners of z=2.
+            let wide_turf_a = ensure_turf(vm, 10, 490, 2);
+            let wide_turf_b = ensure_turf(vm, 490, 10, 2);
+            let wide_a = vm.heap().alloc(obj_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: obj_class }),
+                (loc_field, Val::object(wide_turf_a)),
+                (pixel_x_field, Val::num(400.0)),
+            ]);
+            let wide_b = vm.heap().alloc(obj_class, &[
+                (vm.type_field, Val { tag: 0x3f, data: obj_class }),
+                (loc_field, Val::object(wide_turf_b)),
+                (pixel_x_field, Val::num(400.0)),
+            ]);
+            all_objs.push(wide_a);
+            all_objs.push(wide_b);
+
+            for &obj in &all_objs {
+                if eager {
+                    server.place_movable_now(vm, obj);
+                } else {
+                    server.place_movable(vm, obj);
+                }
+            }
+            if !eager {
+                assert_eq!(server.pending_objects.len(), all_objs.len());
+            }
+
+            // Land at center (248, 248, 1) -> wire (247, 247, 1), right next to chunk (15, 15).
+            server.test_pending_objects_resolved = 0;
+            let land_center = ViewTarget {
+                mob, eye: mob, mob_mapped: true, eye_perspective: false,
+                dir: 2, pos: Some((247, 247, 1)), view: (15, 15),
+            };
+            server.resync_view(vm, conn, land_center);
+            server.flush_vm_object_deltas(vm);
+            landing_resolved = server.test_pending_objects_resolved;
+
+            if !eager {
+                assert!(server.world.as_ref().unwrap().objects.get(center_obj).is_some(), "viewport object materialized");
+                assert!(server.world.as_ref().unwrap().objects.get(wide_a).is_some(), "wide object materialized");
+                assert!(server.world.as_ref().unwrap().objects.get(wide_b).is_some(), "wide object materialized");
+                assert!(server.pending_objects.contains(corner_obj), "far corner object remains deferred");
+            }
+            held_at_center = server.clients[0].held_by_object.keys().copied().collect();
+            held_at_center.sort_unstable();
+
+            // Stamp a 200-object deferred ruin far away at (10, 10, 2) while player stays at center.
+            let ruin_turf = ensure_turf(vm, 10, 10, 2);
+            let mut ruin_objs = Vec::with_capacity(200);
+            for _ in 0..200 {
+                let obj = vm.heap().alloc(obj_class, &[
+                    (vm.type_field, Val { tag: 0x3f, data: obj_class }),
+                    (loc_field, Val::object(ruin_turf)),
+                ]);
+                if eager {
+                    server.place_movable_now(vm, obj);
+                } else {
+                    server.place_movable(vm, obj);
+                }
+                ruin_objs.push(obj);
+            }
+            server.flush_vm_object_deltas(vm);
+            ruin_still_pending = ruin_objs.iter().filter(|&&id| server.pending_objects.contains(id)).count();
+
+            // Move player to the ruin at wire (9, 9, 1): ruin objects must now materialize on wire.
+            let visit_ruin = ViewTarget {
+                mob, eye: mob, mob_mapped: true, eye_perspective: false,
+                dir: 2, pos: Some((9, 9, 1)), view: (15, 15),
+            };
+            server.resync_view(vm, conn, visit_ruin);
+            server.flush_vm_object_deltas(vm);
+            if !eager {
+                assert!(ruin_objs.iter().all(|&id| !server.pending_objects.contains(id)), "ruin resolved when viewed");
+            }
+            held_at_ruin = server.clients[0].held_by_object.keys().copied().collect();
+            held_at_ruin.sort_unstable();
+        });
+        (held_at_center, held_at_ruin, landing_resolved, ruin_still_pending)
+    }
+
+    let (eager_center, eager_ruin, _, _) = run_510(true);
+    let (chunk_center, chunk_ruin, landing_resolved, ruin_pending) = run_510(false);
+
+    assert_eq!(chunk_center, eager_center, "chunked landing must hold the exact same visible objects as eager");
+    assert_eq!(chunk_ruin, eager_ruin, "chunked visit to far ruin must hold the exact same visible objects as eager");
+    assert!(
+        landing_resolved <= 120,
+        "landing on 510x510 must resolve only local chunks + wide objects (got {landing_resolved} of 3846)"
+    );
+    assert!(landing_resolved >= 6, "landing must resolve local center objects and wide objects");
+    assert_eq!(ruin_pending, 200, "far-away deferred ruin spawned on viewed z must stay completely deferred");
 }

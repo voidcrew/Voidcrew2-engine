@@ -576,7 +576,7 @@ fn headless_turf_edits_publish_latest_live_appearance_to_a_late_view() {
         client.phase = Phase::Active;
         server.clients.push(client);
         let view = Viewport::from_view(3, 3);
-        server.resolve_tiles(vm, (20, 7, 0), view);
+        server.resolve_tiles(vm, (20, 7, 0), view, [0; 4]);
         assert!(server.pending_tiles.any());
         {
             let world = server.world.as_ref().unwrap();
@@ -586,7 +586,7 @@ fn headless_turf_edits_publish_latest_live_appearance_to_a_late_view() {
             assert!(records.iter().any(|r| r.icon_state == "last"));
             assert!(records.iter().all(|r| r.icon_state != "first" && r.icon_state != "different-z"));
         }
-        server.resolve_tiles(vm, (0, 0, 1), view);
+        server.resolve_tiles(vm, (0, 0, 1), view, [0; 4]);
         assert!(!server.pending_tiles.any());
         let world = server.world.as_ref().unwrap();
         let app = world.turf_appid_at_cell(usize::from(w) * usize::from(h)).unwrap();
@@ -1024,7 +1024,7 @@ fn certified_plane_offset_class_matches_dm_twin_on_wire_at_all_three_depths() {
                 assert_eq!(vm.field_by_name(Val::object(twin_id), "layer"), Some(Val::num(2.0)));
 
                 let z0 = z - 1;
-                server.resolve_tiles(vm, (3, 1, z0), view);
+                server.resolve_tiles(vm, (3, 1, z0), view, [0; 4]);
                 let (mut client, _peer) = loopback_client();
                 client.key = Some(6100 + u32::from(z));
                 client.phase = Phase::Active;
@@ -1094,8 +1094,8 @@ fn unviewed_z_movables_defer_until_viewed_or_shaft_visible() {
         server.apply_map_mutation(vm, &[], MapMutation::Created(gone));
         assert!(server.world.as_ref().unwrap().objects.get(keep).is_none());
         assert!(server.world.as_ref().unwrap().objects.get(gone).is_none());
-        assert!(server.pending_object_z.contains_key(&keep));
-        assert!(server.pending_object_z.contains_key(&gone));
+        assert!(server.pending_objects.contains(keep));
+        assert!(server.pending_objects.contains(gone));
 
         // Mutate look and move while unviewed; delete the other before any client connects.
         frame.set_cache(Val::object(keep));
@@ -1105,7 +1105,7 @@ fn unviewed_z_movables_defer_until_viewed_or_shaft_visible() {
         server.apply_map_mutation(vm, &[], MapMutation::Moved { id: keep, from: Some(t0), to: Some(t1) });
         server.apply_map_mutation(vm, &[], MapMutation::Deleted(gone));
         assert!(server.world.as_ref().unwrap().objects.get(keep).is_none());
-        assert!(!server.pending_object_z.contains_key(&gone));
+        assert!(!server.pending_objects.contains(gone));
 
         // A client on z=1 looking down a shaft onto z=0 resolves z=0 movables.
         let lower_cell = 2 * u32::from(w) + 3;
@@ -1129,6 +1129,6 @@ fn unviewed_z_movables_defer_until_viewed_or_shaft_visible() {
         let placed = world.objects.get(keep).expect("deferred movable resolved via shaft");
         assert_eq!((placed.x, placed.y, placed.z), (3, 2, 0));
         assert!(world.objects.get(gone).is_none());
-        assert!(!server.pending_object_z.contains_key(&keep));
+        assert!(!server.pending_objects.contains(keep));
     });
 }

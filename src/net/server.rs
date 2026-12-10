@@ -2712,6 +2712,8 @@ pub struct Server {
     pub(crate) test_hud_objects_rebuilt: usize,
     #[cfg(test)]
     pub(crate) test_identity_rebuilds: usize,
+    #[cfg(test)]
+    pub(crate) test_pending_objects_resolved: usize,
     /// What each movable's `particles` currently is on the wire (`flush_particles`).
     particles: Arc<ParticleDefs>,
     /// The VM's particle write count `particles` was built at.
@@ -2720,10 +2722,10 @@ pub struct Server {
     particles_live: bool,
     particles_version: u64,
     pending_tiles: super::wire::PendingTiles,
-    /// Movables on z-levels with no active viewer; materialized into `world.objects`
-    /// when a client views that z-level (or reaches it through `vis_contents`).
-    pending_objects: HashMap<u16, HashSet<u32>>,
-    pending_object_z: HashMap<u32, u16>,
+    /// Movables on unviewed tiles/levels, spatially bucketed into 16x16 chunks
+    /// (plus per-z `whole_z` for potentially wide objects); materialized into
+    /// `world.objects` only for chunks around an entering viewport or `vis_contents`.
+    pending_objects: PendingObjects,
     /// Dispatched commands whose response flush has not happened yet.
     pending_latency: HashMap<u64, Vec<PendingLatency>>,
     last_log_flush: Option<Instant>,
@@ -2734,6 +2736,220 @@ pub struct Server {
     /// Test hook: force a panic after `handle_frame` for `(conn_id, c2s_type)`.
     #[cfg(test)]
     panic_on_c2s: Option<(u64, u16)>,
+}
+
+const PENDING_CHUNK_SHIFT: u16 = 4;
+const PENDING_VIEW_PAD_TILES: u16 = 16;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingBucket {
+    Chunk(u16, u16, u16),
+    WholeZ(u16),
+}
+
+impl PendingBucket {
+    fn z(self) -> u16 {
+        match self {
+            Self::Chunk(z, _, _) | Self::WholeZ(z) => z,
+        }
+    }
+}
+
+#[derive(Default)]
+struct PendingObjects {
+    chunks: HashMap<(u16, u16, u16), HashSet<u32>>,
+    whole_z: HashMap<u16, HashSet<u32>>,
+    z_counts: HashMap<u16, usize>,
+    by_object: HashMap<u32, PendingBucket>,
+}
+
+impl PendingObjects {
+    fn is_empty(&self) -> bool {
+        self.by_object.is_empty()
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        self.by_object.len()
+    }
+
+    fn clear(&mut self) {
+        self.chunks.clear();
+        self.whole_z.clear();
+        self.z_counts.clear();
+        self.by_object.clear();
+    }
+
+    fn has_z(&self, z: u16) -> bool {
+        self.z_counts.contains_key(&z)
+    }
+
+    fn zs(&self) -> impl Iterator<Item = u16> + '_ {
+        self.z_counts.keys().copied()
+    }
+
+    fn contains(&self, id: u32) -> bool {
+        self.by_object.contains_key(&id)
+    }
+
+    fn bucket_of(&self, id: u32) -> Option<PendingBucket> {
+        self.by_object.get(&id).copied()
+    }
+
+    fn dec_z(&mut self, z: u16, n: usize) {
+        if let Some(count) = self.z_counts.get_mut(&z) {
+            if *count <= n {
+                self.z_counts.remove(&z);
+            } else {
+                *count -= n;
+            }
+        }
+    }
+
+    fn insert(&mut self, id: u32, bucket: PendingBucket) -> bool {
+        let prev = self.by_object.insert(id, bucket);
+        if prev == Some(bucket) {
+            return false;
+        }
+        if let Some(old) = prev {
+            match old {
+                PendingBucket::Chunk(oz, cx, cy) => {
+                    if let Some(set) = self.chunks.get_mut(&(oz, cx, cy)) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            self.chunks.remove(&(oz, cx, cy));
+                        }
+                    }
+                }
+                PendingBucket::WholeZ(oz) => {
+                    if let Some(set) = self.whole_z.get_mut(&oz) {
+                        set.remove(&id);
+                        if set.is_empty() {
+                            self.whole_z.remove(&oz);
+                        }
+                    }
+                }
+            }
+            self.dec_z(old.z(), 1);
+        }
+        match bucket {
+            PendingBucket::Chunk(z, cx, cy) => {
+                self.chunks.entry((z, cx, cy)).or_default().insert(id);
+            }
+            PendingBucket::WholeZ(z) => {
+                self.whole_z.entry(z).or_default().insert(id);
+            }
+        }
+        *self.z_counts.entry(bucket.z()).or_insert(0) += 1;
+        true
+    }
+
+    fn remove(&mut self, id: u32) -> bool {
+        let Some(old) = self.by_object.remove(&id) else {
+            return false;
+        };
+        match old {
+            PendingBucket::Chunk(oz, cx, cy) => {
+                if let Some(set) = self.chunks.get_mut(&(oz, cx, cy)) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        self.chunks.remove(&(oz, cx, cy));
+                    }
+                }
+            }
+            PendingBucket::WholeZ(oz) => {
+                if let Some(set) = self.whole_z.get_mut(&oz) {
+                    set.remove(&id);
+                    if set.is_empty() {
+                        self.whole_z.remove(&oz);
+                    }
+                }
+            }
+        }
+        self.dec_z(old.z(), 1);
+        true
+    }
+
+    fn take_z(&mut self, z: u16) -> Vec<u32> {
+        if !self.has_z(z) {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        if let Some(set) = self.whole_z.remove(&z) {
+            ids.extend(set);
+        }
+        let chunk_keys: Vec<_> = self.chunks.keys().copied().filter(|&(cz, _, _)| cz == z).collect();
+        for key in chunk_keys {
+            if let Some(set) = self.chunks.remove(&key) {
+                ids.extend(set);
+            }
+        }
+        for &id in &ids {
+            self.by_object.remove(&id);
+        }
+        self.z_counts.remove(&z);
+        ids
+    }
+
+    fn take_rect(&mut self, z: u16, x0: u16, y0: u16, x1_excl: u16, y1_excl: u16) -> Vec<u32> {
+        if !self.has_z(z) || x0 >= x1_excl || y0 >= y1_excl {
+            return Vec::new();
+        }
+        let mut ids = Vec::new();
+        if let Some(set) = self.whole_z.remove(&z) {
+            ids.extend(set);
+        }
+        let cx0 = x0 >> PENDING_CHUNK_SHIFT;
+        let cy0 = y0 >> PENDING_CHUNK_SHIFT;
+        let cx1 = (x1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        let cy1 = (y1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if let Some(set) = self.chunks.remove(&(z, cx, cy)) {
+                    ids.extend(set);
+                }
+            }
+        }
+        if !ids.is_empty() {
+            for &id in &ids {
+                self.by_object.remove(&id);
+            }
+            self.dec_z(z, ids.len());
+        }
+        ids
+    }
+
+    fn has_in_rect(&self, z: u16, x0: u16, y0: u16, x1_excl: u16, y1_excl: u16) -> bool {
+        if !self.has_z(z) || x0 >= x1_excl || y0 >= y1_excl {
+            return false;
+        }
+        if self.whole_z.contains_key(&z) {
+            return true;
+        }
+        let cx0 = x0 >> PENDING_CHUNK_SHIFT;
+        let cy0 = y0 >> PENDING_CHUNK_SHIFT;
+        let cx1 = (x1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        let cy1 = (y1_excl - 1) >> PENDING_CHUNK_SHIFT;
+        for cy in cy0..=cy1 {
+            for cx in cx0..=cx1 {
+                if self.chunks.contains_key(&(z, cx, cy)) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn has_overlap_with_ids(&self, ids: &HashMap<u32, Vec<u32>>) -> bool {
+        if ids.is_empty() || self.by_object.is_empty() {
+            return false;
+        }
+        if ids.len() <= self.by_object.len() {
+            ids.keys().any(|id| self.by_object.contains_key(id))
+        } else {
+            self.by_object.keys().any(|id| ids.contains_key(id))
+        }
+    }
 }
 
 /// Where a vis_contents holder is, for the wire.
@@ -3699,13 +3915,14 @@ impl Server {
             test_hud_objects_rebuilt: 0,
             #[cfg(test)]
             test_identity_rebuilds: 0,
+            #[cfg(test)]
+            test_pending_objects_resolved: 0,
             particles: Default::default(),
             particles_seen: None,
             particles_live: false,
             particles_version: 0,
             pending_tiles: Default::default(),
-            pending_objects: HashMap::new(),
-            pending_object_z: HashMap::new(),
+            pending_objects: PendingObjects::default(),
             animations: Default::default(),
             terrain_animations: Default::default(),
             pending_latency: HashMap::new(),
@@ -3851,6 +4068,19 @@ impl Server {
             self.vis.set(holder, Some(vis_holder(vm, world, holder)));
         }
         self.sync_vis_revision();
+        if !changed.is_empty() && !self.pending_objects.is_empty() {
+            for &holder in &changed {
+                if let Some(PendingBucket::Chunk(z, _, _)) = self.pending_objects.bucket_of(holder)
+                    && self.vis.holders.contains_key(&holder)
+                {
+                    if self.z_has_viewer(z) {
+                        self.resolve_pending_object(vm, holder);
+                    } else {
+                        self.defer_pending_object(holder, PendingBucket::WholeZ(z));
+                    }
+                }
+            }
+        }
         // Replacing a holder's vis_contents changes its draw index. Stock
         // keeps that membership across a visual-only write to a child.
         if !changed.is_empty() {
@@ -4019,7 +4249,6 @@ impl Server {
     pub fn set_world(&mut self, mut world: WireWorld) {
         self.pending_tiles = Default::default();
         self.pending_objects.clear();
-        self.pending_object_z.clear();
         self.bump_vis_pending_epoch();
         self.vis_has_pending_edge = Some(false);
         self.image_child_looks = Default::default();
@@ -5649,12 +5878,15 @@ impl Server {
         // An eye in nullspace keeps the last view; there is no turf to centre on.
         let Some((x, y, z)) = target.pos else { return false };
         let viewport = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
-        self.resolve_tiles(vm, (x, y, z), viewport);
+        let client_pixel = self.clients[idx]
+            .vm_client
+            .map_or([0; 4], |client| super::wire::pixel_offsets(vm, client));
+        self.resolve_tiles(vm, (x, y, z), viewport, client_pixel);
         self.resolve_pending_object(vm, target.eye);
         let Some(world) = self.world.as_ref() else { return false };
         let c = &mut self.clients[idx].map;
         let eye = eye_state_for_vm(vm, target.mob, world.view_mode).map(|mut eye| {
-            if let Some(client) = c.vm_client { eye.pixel = super::wire::pixel_offsets(vm, client); }
+            if c.vm_client.is_some() { eye.pixel = client_pixel; }
             eye.eye_ref = wire_eye_ref(world, target.eye, target.mob);
             eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
             eye
@@ -5688,20 +5920,22 @@ impl Server {
     /// than waiting forever.
     pub fn bind_vm_mob(&mut self, vm: &Vm<'_>, connection: u64, target: ViewTarget) -> bool {
         let mut margin = None;
+        let client = self.vm_client_for(connection);
+        let client_pixel = client.map_or([0; 4], |cl| super::wire::pixel_offsets(vm, cl));
         if let Some(idx) = self.client_index_by_conn(connection) {
             let view = self.viewport_for_vm(idx, vm, self.world.as_ref(), target.view);
             margin = Some(view.margin);
             if let Some(pos) = target.pos.or_else(|| self.world.as_ref().map(|w| (w.player.x, w.player.y, w.player.z))) {
-                self.resolve_tiles(vm, pos, view);
+                self.resolve_tiles(vm, pos, view, client_pixel);
             }
+            self.resolve_pending_object(vm, target.eye);
         }
-        let client = self.vm_client_for(connection);
         let eye = self.world.as_ref()
             .and_then(|world| eye_state_for_vm(vm, target.mob, world.view_mode))
             .map(|mut eye| {
                 eye.turf_eye = explicit_turf_eye(vm, target.mob, target.eye);
-                if let Some(client) = client {
-                    eye.pixel = super::wire::pixel_offsets(vm, client);
+                if client.is_some() {
+                    eye.pixel = client_pixel;
                 }
                 eye
             });
@@ -6198,12 +6432,13 @@ impl Server {
                         .map(|o| (o.x, o.y, o.z)).collect();
                     if affected.is_empty() && (cx >= (x - 1).saturating_add(w) || x - 1 >= cx.saturating_add(cw)
                         || cy >= (y - 1).saturating_add(h) || y - 1 >= cy.saturating_add(ch)) { continue; }
+                    let pixel = c.view.as_ref().map_or([0; 4], |v| v.eye_state.pixel);
                     let mut anchors = Vec::new();
                     for (ax, ay, az) in &affected {
                         anchors.extend(self.pending_tiles.drain_view(*az, *ax, *ay, 1, 1));
                     }
                     if !anchors.is_empty() { self.resolve_pending_cells(vm, anchors); }
-                    self.resolve_tiles(vm, centre, view);
+                    self.resolve_tiles(vm, centre, view, pixel);
                     if let Some(world) = self.world.as_ref() {
                         // Refresh only the overlap with the cache sent to this connection.
                         let left = cx.max(x - 1);
@@ -6242,6 +6477,20 @@ impl Server {
 
     fn z_has_viewer(&self, z: u16) -> bool {
         self.capture_dir.is_some() || self.clients.iter().any(|c| c.may_view_z(z))
+    }
+
+    fn cell_has_viewer(&self, x: u16, y: u16, z: u16) -> bool {
+        self.capture_dir.is_some()
+            || self.clients.iter().any(|c| c.may_view_cell(x, y, z, PENDING_VIEW_PAD_TILES))
+    }
+
+    fn pending_bucket_for(&self, vm: &Vm<'_>, object: u32, x: u16, y: u16, z: u16) -> PendingBucket {
+        let isometric = self.world.as_ref().is_some_and(|w| w.map_format == super::wire::MAP_ISOMETRIC);
+        if isometric || super::wire::is_potentially_wide(vm, object) {
+            PendingBucket::WholeZ(z)
+        } else {
+            PendingBucket::Chunk(z, x >> PENDING_CHUNK_SHIFT, y >> PENDING_CHUNK_SHIFT)
+        }
     }
 
     fn client_index_by_conn(&self, conn: u64) -> Option<usize> {
@@ -6326,61 +6575,42 @@ impl Server {
             return cached;
         }
         let mut overlap = false;
-        for &z in self.pending_objects.keys() {
+        for z in self.pending_objects.zs() {
             if self.vis.turf_holder_zs.contains_key(&z) || self.vis.turf_entry_zs.contains_key(&z) {
                 overlap = true;
                 break;
             }
         }
-        if !overlap && !self.vis.by_item.is_empty() {
-            if self.vis.by_item.len() <= self.pending_object_z.len() {
-                overlap = self.vis.by_item.keys().any(|id| self.pending_object_z.contains_key(id));
-            } else {
-                overlap = self.pending_object_z.keys().any(|id| self.vis.by_item.contains_key(id));
-            }
+        if !overlap {
+            overlap = self.pending_objects.has_overlap_with_ids(&self.vis.by_item);
         }
         self.vis_has_pending_edge = Some(overlap);
         overlap
     }
 
-    fn defer_pending_object(&mut self, object: u32, z: u16) {
-        let prev = self.pending_object_z.insert(object, z);
-        if let Some(old_z) = prev
-            && old_z != z
-            && let Some(set) = self.pending_objects.get_mut(&old_z)
-        {
-            set.remove(&object);
-            if set.is_empty() {
-                self.pending_objects.remove(&old_z);
-            }
-        }
-        let inserted = self.pending_objects.entry(z).or_default().insert(object);
-        if inserted || prev != Some(z) {
+    fn defer_pending_object(&mut self, object: u32, bucket: PendingBucket) {
+        if self.pending_objects.insert(object, bucket) {
             self.bump_vis_pending_epoch();
         }
     }
 
     fn drop_pending_object(&mut self, object: u32) -> bool {
-        if let Some(old_z) = self.pending_object_z.remove(&object) {
-            if let Some(set) = self.pending_objects.get_mut(&old_z) {
-                set.remove(&object);
-                if set.is_empty() {
-                    self.pending_objects.remove(&old_z);
-                }
-            }
+        if self.pending_objects.remove(object) {
             self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
             return true;
         }
         false
     }
 
-    fn resolve_pending_objects_for_z(&mut self, vm: &Vm<'_>, z: u16) {
-        let Some(set) = self.pending_objects.remove(&z) else { return };
-        let mut ids: Vec<u32> = set.into_iter().collect();
-        for &id in &ids {
-            self.pending_object_z.remove(&id);
+    fn materialize_pending_ids(&mut self, vm: &Vm<'_>, mut ids: Vec<u32>) {
+        if ids.is_empty() {
+            return;
         }
         self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
+        #[cfg(test)]
+        {
+            self.test_pending_objects_resolved += ids.len();
+        }
         ids.sort_unstable();
         self.declare_vm_resources(vm);
         let mut retry = Vec::new();
@@ -6399,9 +6629,60 @@ impl Server {
         }
     }
 
+    fn resolve_pending_objects_for_z(&mut self, vm: &Vm<'_>, z: u16) {
+        let ids = self.pending_objects.take_z(z);
+        self.materialize_pending_ids(vm, ids);
+    }
+
+    fn resolve_pending_objects_for_view(
+        &mut self,
+        vm: &Vm<'_>,
+        (x, y, z): (u16, u16, u16),
+        view: Viewport,
+        pixel: [i16; 4],
+    ) {
+        if !self.pending_objects.has_z(z) {
+            return;
+        }
+        if self.capture_dir.is_some() {
+            self.resolve_pending_objects_for_z(vm, z);
+            return;
+        }
+        let Some((x0, y0, x1, y1)) = self.world.as_ref().map(|w| {
+            let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+            let tw = i32::from(w.tile_w.max(1));
+            let th = i32::from(w.tile_h.max(1));
+            let [px, py, pw, pz] = pixel;
+            let dx_px = i32::from(px) + i32::from(pw);
+            let dy_px = i32::from(py) + i32::from(pz);
+            let pad_l = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dx_px < 0 { ((-dx_px + tw - 1) / tw) as u16 } else { 0 });
+            let pad_r = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dx_px > 0 { ((dx_px + tw - 1) / tw) as u16 } else { 0 });
+            let pad_b = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dy_px < 0 { ((-dy_px + th - 1) / th) as u16 } else { 0 });
+            let pad_t = PENDING_VIEW_PAD_TILES
+                .saturating_add(if dy_px > 0 { ((dy_px + th - 1) / th) as u16 } else { 0 });
+            (
+                ox.saturating_sub(pad_l),
+                oy.saturating_sub(pad_b),
+                ox.saturating_add(rw).saturating_add(pad_r).min(w.width),
+                oy.saturating_add(rh).saturating_add(pad_t).min(w.height),
+            )
+        }) else {
+            return;
+        };
+        let ids = self.pending_objects.take_rect(z, x0, y0, x1, y1);
+        self.materialize_pending_ids(vm, ids);
+    }
+
     fn resolve_pending_object(&mut self, vm: &Vm<'_>, object: u32) {
         if !self.drop_pending_object(object) {
             return;
+        }
+        #[cfg(test)]
+        {
+            self.test_pending_objects_resolved += 1;
         }
         self.declare_vm_resources(vm);
         let missed = vm.icon_store.missed_ordinals();
@@ -6412,9 +6693,14 @@ impl Server {
         }
     }
 
-    fn collect_pending_vis_zs_from_queue(&self, mut queue: Vec<u32>) -> Vec<u16> {
-        let mut needed_zs = Vec::new();
+    fn collect_pending_vis_targets_from_queue(
+        &self,
+        mut queue: Vec<u32>,
+    ) -> (Vec<(u16, u16, u16)>, Vec<u32>) {
+        let mut needed_turfs: Vec<(u16, u16, u16)> = Vec::new();
+        let mut needed_movables: Vec<u32> = Vec::new();
         let world = self.world.as_ref();
+        let (ww, wh) = world.map_or((0, 0), |w| (w.width, w.height));
         let mut visited: HashSet<u32> = HashSet::new();
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
@@ -6423,17 +6709,28 @@ impl Server {
             let Some(holder) = self.vis.holders.get(&id) else {
                 continue;
             };
-            if let VisPlace::Turf(_, _, z) = holder.place
-                && self.pending_objects.contains_key(&z)
-                && !needed_zs.contains(&z)
+            if let VisPlace::Turf(x, y, z) = holder.place
+                && self.pending_objects.has_in_rect(
+                    z,
+                    x.saturating_sub(PENDING_VIEW_PAD_TILES),
+                    y.saturating_sub(PENDING_VIEW_PAD_TILES),
+                    x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
+                    y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
+                )
             {
-                needed_zs.push(z);
+                needed_turfs.push((x, y, z));
             }
             for item in &holder.items {
                 match *item {
                     VisEntry::Turf { x, y, z, .. } => {
-                        if self.pending_objects.contains_key(&z) && !needed_zs.contains(&z) {
-                            needed_zs.push(z);
+                        if self.pending_objects.has_in_rect(
+                            z,
+                            x.saturating_sub(PENDING_VIEW_PAD_TILES),
+                            y.saturating_sub(PENDING_VIEW_PAD_TILES),
+                            x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
+                            y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
+                        ) {
+                            needed_turfs.push((x, y, z));
                         }
                         if self.vis.turf_holder_zs.contains_key(&z) {
                             queue.extend(
@@ -6454,10 +6751,8 @@ impl Server {
                         }
                     }
                     VisEntry::Movable(child) => {
-                        if let Some(&z) = self.pending_object_z.get(&child)
-                            && !needed_zs.contains(&z)
-                        {
-                            needed_zs.push(z);
+                        if self.pending_objects.contains(child) {
+                            needed_movables.push(child);
                         }
                         if let Some(holders) = self.vis.by_movable.get(&child) {
                             queue.extend_from_slice(holders);
@@ -6467,7 +6762,42 @@ impl Server {
                 }
             }
         }
-        needed_zs
+        (needed_turfs, needed_movables)
+    }
+
+    fn materialize_pending_vis_targets(
+        &mut self,
+        vm: &Vm<'_>,
+        mut turfs: Vec<(u16, u16, u16)>,
+        mut movables: Vec<u32>,
+    ) -> bool {
+        let Some((ww, wh)) = self.world.as_ref().map(|w| (w.width, w.height)) else {
+            return false;
+        };
+        let mut ids = Vec::new();
+        turfs.sort_unstable();
+        turfs.dedup();
+        for (x, y, z) in turfs {
+            ids.extend(self.pending_objects.take_rect(
+                z,
+                x.saturating_sub(PENDING_VIEW_PAD_TILES),
+                y.saturating_sub(PENDING_VIEW_PAD_TILES),
+                x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
+                y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
+            ));
+        }
+        movables.sort_unstable();
+        movables.dedup();
+        for child in movables {
+            if self.pending_objects.remove(child) {
+                ids.push(child);
+            }
+        }
+        if ids.is_empty() {
+            return false;
+        }
+        self.materialize_pending_ids(vm, ids);
+        true
     }
 
     fn resolve_pending_vis_for_view(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
@@ -6523,13 +6853,9 @@ impl Server {
                     }
                 }
             }
-            let mut needed_zs = self.collect_pending_vis_zs_from_queue(queue);
-            if needed_zs.is_empty() {
+            let (turfs, movables) = self.collect_pending_vis_targets_from_queue(queue);
+            if !self.materialize_pending_vis_targets(vm, turfs, movables) {
                 break;
-            }
-            needed_zs.sort_unstable();
-            for z in needed_zs {
-                self.resolve_pending_objects_for_z(vm, z);
             }
             if !self.has_pending_vis_edge() {
                 break;
@@ -6545,23 +6871,23 @@ impl Server {
             let mut needed_zs = Vec::new();
             for holder in self.vis.holders.values() {
                 if let VisPlace::Turf(_, _, z) = holder.place
-                    && self.pending_objects.contains_key(&z)
+                    && self.pending_objects.has_z(z)
                     && !needed_zs.contains(&z)
                 {
                     needed_zs.push(z);
                 }
                 for item in &holder.items {
                     match *item {
-                        VisEntry::Turf { z, .. } if self.pending_objects.contains_key(&z) => {
+                        VisEntry::Turf { z, .. } if self.pending_objects.has_z(z) => {
                             if !needed_zs.contains(&z) {
                                 needed_zs.push(z);
                             }
                         }
                         VisEntry::Movable(id) => {
-                            if let Some(&z) = self.pending_object_z.get(&id)
-                                && !needed_zs.contains(&z)
+                            if let Some(bucket) = self.pending_objects.bucket_of(id)
+                                && !needed_zs.contains(&bucket.z())
                             {
-                                needed_zs.push(z);
+                                needed_zs.push(bucket.z());
                             }
                         }
                         _ => {}
@@ -6577,10 +6903,9 @@ impl Server {
         if !self.has_pending_vis_edge() {
             return;
         }
-        // Only resolve pending z-levels reachable from a viewer's visible cache,
-        // HUD/self/held movables, or a newly entered cache rect. Unviewed levels
-        // (e.g. a newly built stacked planet whose stairs add vis_contents) stay
-        // deferred until viewed, without scanning vis.by_movable worldwide.
+        // Only resolve pending chunks/movables reachable from a viewer's visible
+        // cache, HUD/self/held movables, or a newly entered cache rect. Unviewed
+        // levels and far-away chunks stay deferred until viewed.
         let mut iteration = 0usize;
         loop {
             let epoch = self.vis_pending_epoch;
@@ -6694,13 +7019,9 @@ impl Server {
                 c.pending_vis_hud_len = c.hud_by_object.len();
                 c.pending_vis_refresh_seen = c.sent_refresh;
             }
-            let mut needed_zs = self.collect_pending_vis_zs_from_queue(queue);
-            if needed_zs.is_empty() {
+            let (turfs, movables) = self.collect_pending_vis_targets_from_queue(queue);
+            if !self.materialize_pending_vis_targets(vm, turfs, movables) {
                 break;
-            }
-            needed_zs.sort_unstable();
-            for z in needed_zs {
-                self.resolve_pending_objects_for_z(vm, z);
             }
             if !self.has_pending_vis_edge() {
                 break;
@@ -6709,15 +7030,15 @@ impl Server {
         }
     }
 
-    fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport) {
-        self.resolve_pending_objects_for_z(vm, z);
+    fn resolve_tiles(&mut self, vm: &Vm<'_>, (x, y, z): (u16, u16, u16), view: Viewport, pixel: [i16; 4]) {
+        self.resolve_pending_objects_for_view(vm, (x, y, z), view, pixel);
         self.resolve_pending_vis_for_view(vm, (x, y, z), view);
         if !self.pending_tiles.any() { return; }
         let Some(world) = self.world.as_ref() else { return };
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         let (w, h) = (w.min(world.width.saturating_sub(ox)), h.min(world.height.saturating_sub(oy)));
         let mut cells = self.pending_tiles.drain_view(z, ox, oy, w, h);
-        let eye = world.draw_view(x, y, view);
+        let eye = world.draw_view_offset(x, y, view, pixel);
         for anchor in world.objects.remote_in_rect(eye, z) {
             cells.extend(self.pending_tiles.drain_view(z, anchor.x, anchor.y, 1, 1));
         }
@@ -7246,10 +7567,19 @@ impl Server {
     /// A visual var changed on a movable: rebuild its appearance and queue the
     /// record for the connections that see it.
     fn refresh_movable(&mut self, vm: &Vm<'_>, object: u32) {
-        if self.pending_object_z.contains_key(&object)
+        if let Some(bucket) = self.pending_objects.bucket_of(object)
             && !self.image_child_looks.current.contains_key(&object)
             && !self.clients.iter().any(|c| c.image_children.contains_key(&object))
         {
+            if let PendingBucket::Chunk(z, _, _) = bucket
+                && super::wire::is_potentially_wide(vm, object)
+            {
+                if self.z_has_viewer(z) {
+                    self.resolve_pending_object(vm, object);
+                } else {
+                    self.defer_pending_object(object, PendingBucket::WholeZ(z));
+                }
+            }
             return;
         }
         let config = Arc::clone(&self.config);
@@ -7354,9 +7684,16 @@ impl Server {
             return;
         };
         let already_placed = self.world.as_ref().is_some_and(|w| w.objects.get(object).is_some());
-        if !already_placed && !self.z_has_viewer(z) {
-            self.defer_pending_object(object, z);
-            return;
+        if !already_placed {
+            let bucket = self.pending_bucket_for(vm, object, x, y, z);
+            let viewed = match bucket {
+                PendingBucket::WholeZ(bz) => self.z_has_viewer(bz),
+                PendingBucket::Chunk(bz, _, _) => self.cell_has_viewer(x, y, bz),
+            };
+            if !viewed {
+                self.defer_pending_object(object, bucket);
+                return;
+            }
         }
         self.drop_pending_object(object);
         self.place_movable_at(vm, object, kind, x, y, z);
@@ -7500,18 +7837,23 @@ impl Server {
     /// teleport frames to that connection only. Everyone else sees the mob
     /// through `flush_object_deltas`.
     fn apply_teleport_mutation(&mut self, vm: &Vm<'_>, id: u32) {
+        if !self.has_self_mob(id) {
+            return;
+        }
         // Inside a container the view sync follows the outermost turf instead.
         let Some(pos) = vm_movable_wire_coords(vm, id) else { return };
         let mob_mapped = crate::net::wire::mob_has_map_appearance(vm, id);
         // A full-cache teleport marks its destination as already sent. Resolve
-        // lazy terrain and unviewed-z movables before either the serial send or its worker snapshot.
+        // lazy terrain and unviewed-chunk movables before either the serial send or its worker snapshot.
         if self.pending_tiles.any() || !self.pending_objects.is_empty() {
             for i in 0..self.clients.len() {
                 let c = &self.clients[i];
                 if c.sent_refresh && c.self_mob == Some(id)
                     && let Some(world) = self.world.as_ref()
                 {
-                    self.resolve_tiles(vm, pos, c.viewport_in(world));
+                    let view = c.viewport_in(world);
+                    let pixel = c.view.as_ref().map_or([0; 4], |v| v.eye_state.pixel);
+                    self.resolve_tiles(vm, pos, view, pixel);
                 }
             }
         }
@@ -9778,7 +10120,11 @@ impl Server {
         };
         if let Some(idx) = self.client_index_by_conn(connection) && let Some(world) = self.world.as_ref() {
             let view = self.clients[idx].viewport_in(world);
-            self.resolve_tiles(vm, (x, y, z), view);
+            let pixel = self.clients[idx]
+                .view
+                .as_ref()
+                .map_or([0; 4], |v| v.eye_state.pixel);
+            self.resolve_tiles(vm, (x, y, z), view, pixel);
         }
         self.apply_moved_to(connection, mob, (x, y, z), dir)
     }
@@ -9836,6 +10182,7 @@ impl Server {
             .and_then(|client| vm.field_by_name(Val::object(client), "eye"))
             .filter(|value| value.tag == 0x29)
             .map_or(mob, |value| value.data);
+        self.resolve_pending_object(vm, eye_atom);
         let eye = eye_state_for_vm(vm, eye_atom, view_mode).map(|mut eye| {
             eye.turf_eye = explicit_turf_eye(vm, mob, eye_atom);
             if let Some(client) = client_id {

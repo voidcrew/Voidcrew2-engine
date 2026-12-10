@@ -195,6 +195,59 @@ impl MapLink {
             })
     }
 
+    pub(super) fn may_view_cell(&self, x: u16, y: u16, z: u16, pad: u16) -> bool {
+        if !self.sent_refresh {
+            return true;
+        }
+        let (px_pad, py_pad) = self.view.as_ref().map_or((0, 0), |v| {
+            let [px, py, pw, pz] = v.eye_state.pixel;
+            let dx = (i32::from(px) + i32::from(pw)).unsigned_abs();
+            let dy = (i32::from(py) + i32::from(pz)).unsigned_abs();
+            (((dx + 15) / 16).min(256) as u16, ((dy + 15) / 16).min(256) as u16)
+        });
+        let pad_x = pad.saturating_add(px_pad);
+        let pad_y = pad.saturating_add(py_pad);
+        let in_rect = |ox: u16, oy: u16, cz: u16, w: u16, h: u16| -> bool {
+            cz == z
+                && x >= ox.saturating_sub(pad_x)
+                && x < ox.saturating_add(w).saturating_add(pad_x)
+                && y >= oy.saturating_sub(pad_y)
+                && y < oy.saturating_add(h).saturating_add(pad_y)
+        };
+        if let Some((ox, oy, cz, w, h)) = self.cache
+            && in_rect(ox, oy, cz, w, h)
+        {
+            return true;
+        }
+        if self.player_z == z {
+            let rx = self
+                .view
+                .as_ref()
+                .map_or(16u16, |v| v.win_w / 2 + v.margin.into_iter().max().unwrap_or(0) + 2)
+                .saturating_add(pad_x);
+            let ry = self
+                .view
+                .as_ref()
+                .map_or(16u16, |v| v.win_h / 2 + v.margin.into_iter().max().unwrap_or(0) + 2)
+                .saturating_add(pad_y);
+            if x.abs_diff(self.player_x) <= rx && y.abs_diff(self.player_y) <= ry {
+                return true;
+            }
+        }
+        if self.remote_anchors.contains_key(&(x, y, z)) {
+            return true;
+        }
+        if let Some(p) = &self.plan {
+            if p.original.remote_anchors.contains_key(&(x, y, z)) {
+                return true;
+            }
+            if p.possible_caches.iter().any(|&(ox, oy, cz, w, h)| in_rect(ox, oy, cz, w, h)) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(super) fn note_pending_cache(&mut self, world: &WireWorld, (x,y,z): (u16,u16,u16), view: Viewport) {
         if let Some(p) = &mut self.plan {
             let (ox,oy,w,h) = world.cache_rect(x,y,view);

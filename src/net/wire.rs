@@ -1790,6 +1790,45 @@ pub(super) fn pixel_offsets<'a>(source: &impl AppearanceSource<'a>, id: u32) -> 
         .map(|name| number_any(source, id, name).map_or(0, clamp_i16))
 }
 
+/// Fast conservative check for whether a deferred movable may extend beyond
+/// the +/-16-tile (512 px) spatial chunk halo used by `PendingObjects`.
+/// Objects returning `true` stay in the per-z `whole_z` bucket so remote
+/// visibility is never missed; normal world objects stay in their 16x16 chunk.
+pub(super) fn is_potentially_wide(vm: &Vm<'_>, id: u32) -> bool {
+    if let Some(flags) = number_any(vm, id, "appearance_flags")
+        && ((flags.clamp(0.0, 65535.0) as u32) & 0x100) != 0
+    {
+        return false; // TILE_BOUND never draws outside its own tile.
+    }
+    let [px, py, pw, pz] = pixel_offsets(vm, id);
+    if (i32::from(px) + i32::from(pw)).abs() > 256 || (i32::from(py) + i32::from(pz)).abs() > 256 {
+        return true;
+    }
+    if number_any(vm, id, "icon_w").is_some_and(|v| v.abs() > 256.0)
+        || number_any(vm, id, "icon_z").is_some_and(|v| v.abs() > 256.0)
+    {
+        return true;
+    }
+    if field_any(vm, id, "transform").is_some_and(|v| v.tag == 0x29) {
+        return true;
+    }
+    if !vm.vis_contents_of(id).is_empty() {
+        return true;
+    }
+    if let Some(mt) = field_any(vm, id, "maptext").filter(|v| v.tag == 0x06)
+        && !vm.string_of(mt.data).is_empty()
+    {
+        let w = number_any(vm, id, "maptext_width").unwrap_or(32.0).abs();
+        let h = number_any(vm, id, "maptext_height").unwrap_or(32.0).abs();
+        let x = number_any(vm, id, "maptext_x").unwrap_or(0.0).abs();
+        let y = number_any(vm, id, "maptext_y").unwrap_or(0.0).abs();
+        if w + x > 256.0 || h + y > 256.0 {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum PixelOffsets { Hud, Direct, Zero }
 
