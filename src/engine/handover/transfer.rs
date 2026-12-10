@@ -2580,10 +2580,11 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             .filter(|&&(plane, ..)| plane == 0)
             .map(|&(_, dx, dy, _)| (i32::from(dx), i32::from(dy)))
             .collect();
-        let bytes = pool::estimate_json_bytes(&doc);
+        let raw: Arc<[u8]> = serde_json::to_vec(&doc).map_err(|e| e.to_string())?.into();
+        let bytes = raw.len();
         let stored = pool::push_entry(PoolEntry {
             key: pkey,
-            doc: Arc::new(doc),
+            doc_json: raw,
             noop_offsets,
             bytes,
             build_ms,
@@ -3203,8 +3204,14 @@ impl Inst<'_, '_, '_> {
         }
         let heap = self.cx.frame.heap();
         let icon = row["icon"].as_bool() == Some(true);
+        let is_coord_turf = steps.len() == 1 && steps[0][0].as_str() == Some("t");
+        let is_ground_area = steps.len() == 1
+            && steps[0][0].as_str() == Some("n")
+            && steps[0][1].as_str() == Some("ground_area");
         match (&row["c"], at.tag) {
             (Value::Number(class), OBJ) if heap.class_of(at.data).map(u64::from) == class.as_u64() => at,
+            (Value::Number(_), OBJ) if is_coord_turf && is_tile(at.data) => at,
+            (Value::Number(_), OBJ) if is_ground_area && heap.kind_of(at.data) == 0x01 => at,
             (Value::Null, LIST) if !icon => at,
             (Value::Null, 0x0c) if icon => at,
             _ => Val::null(),
@@ -5572,7 +5579,8 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ],
             )));
         };
-        let doc = Arc::clone(&entry.doc);
+        let parsed: Value = serde_json::from_slice(&entry.doc_json).map_err(|e| e.to_string())?;
+        let doc = Arc::new(parsed);
         let stale = alloc_stale_tokens(cx, &doc);
         (true, doc, stale, Rc::new(RefCell::new(HashMap::new())), entry.noop_offsets.clone())
     } else {

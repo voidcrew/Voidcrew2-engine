@@ -2133,7 +2133,7 @@ mod tests {
         }
         assert!(pool::push_entry(pool::PoolEntry {
             key: "/dem|2".into(),
-            doc: std::sync::Arc::new(json!({"v": 3})),
+            doc_json: std::sync::Arc::from(&br#"{"v":3}"#[..]),
             noop_offsets: vec![(0, 0)],
             bytes: 4 * 1024 * 1024,
             build_ms: 12.0,
@@ -2148,7 +2148,7 @@ mod tests {
         for key in ["/bg_a|2", "/bg_b|2", "/bg_c|2"] {
             assert!(pool::push_entry(pool::PoolEntry {
                 key: key.into(),
-                doc: std::sync::Arc::new(json!({"v": 3})),
+                doc_json: std::sync::Arc::from(&br#"{"v":3}"#[..]),
                 noop_offsets: vec![],
                 bytes: 5 * 1024 * 1024,
                 build_ms: 5.0,

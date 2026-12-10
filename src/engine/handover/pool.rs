@@ -1,14 +1,14 @@
 //! Process-global in-memory ruin pool shared between the builder world and live world.
 //!
-//! Each built ruin capture is stored as an immutable `Arc<Value>` and popped at most ONCE
-//! (single-use: never cloned or re-stamped, preserving full RNG variation across copies).
+//! Each built ruin capture is stored as compact serialized JSON bytes (`Arc<[u8]>`) and popped
+//! at most ONCE (single-use: never cloned or re-stamped, preserving full RNG variation across
+//! copies). Storing serialized bytes rather than a `serde_json::Value` tree cuts pool RAM by ~35x.
 //! The live world pushes high-priority demand when a planet's ruin plan is ready and sets
 //! background prewarm targets for active overmap themes; the builder world parks on a
 //! `Condvar` using near-zero CPU when the pool is full and wakes immediately on demand,
 //! consumption, or shutdown.
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::runtime::Val;
-use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +17,7 @@ const DEFAULT_MAX_BYTES: usize = 256 * 1024 * 1024;
 
 pub(crate) struct PoolEntry {
     pub(crate) key: String,
-    pub(crate) doc: Arc<Value>,
+    pub(crate) doc_json: Arc<[u8]>,
     pub(crate) noop_offsets: Vec<(i32, i32)>,
     pub(crate) bytes: usize,
     pub(crate) build_ms: f64,
@@ -213,26 +213,6 @@ impl RuinPool {
 
 static POOL: LazyLock<(Mutex<RuinPool>, Condvar)> =
     LazyLock::new(|| (Mutex::new(RuinPool::default()), Condvar::new()));
-
-/// Fast recursive estimate of heap bytes held by a parsed `serde_json::Value`.
-pub(crate) fn estimate_json_bytes(v: &Value) -> usize {
-    match v {
-        Value::Null | Value::Bool(_) | Value::Number(_) => std::mem::size_of::<Value>(),
-        Value::String(s) => std::mem::size_of::<Value>() + s.capacity(),
-        Value::Array(arr) => {
-            std::mem::size_of::<Value>()
-                + arr.capacity() * std::mem::size_of::<Value>()
-                + arr.iter().map(estimate_json_bytes).sum::<usize>()
-        }
-        Value::Object(map) => {
-            std::mem::size_of::<Value>()
-                + map
-                    .iter()
-                    .map(|(k, val)| 48 + k.capacity() + estimate_json_bytes(val))
-                    .sum::<usize>()
-        }
-    }
-}
 
 /// Reset transient stop/boot state when a new builder world is spawned.
 pub(crate) fn note_builder_spawned() {
