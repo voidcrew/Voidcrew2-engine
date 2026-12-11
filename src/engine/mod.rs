@@ -28,6 +28,23 @@ pub(crate) mod vars;
 pub(crate) mod world_read;
 
 use bridge::BridgeEntry;
+use std::collections::HashSet;
+use std::sync::OnceLock;
+
+/// Shared comma-separated rollback switch matching DM's `RUSTDREAM_DISABLE`.
+/// Accepts `"all"` or individual lowercased feature names.
+pub(crate) fn rustdream_disabled(name: &str) -> bool {
+    static DISABLED: OnceLock<HashSet<String>> = OnceLock::new();
+    let set = DISABLED.get_or_init(|| {
+        std::env::var("RUSTDREAM_DISABLE")
+            .unwrap_or_default()
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect()
+    });
+    set.contains("all") || set.contains(&name.to_ascii_lowercase())
+}
 
 pub(crate) struct Engine {
     pub(crate) bands: level::bridge::Sessions,

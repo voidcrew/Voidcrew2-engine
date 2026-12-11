@@ -343,6 +343,7 @@ pub(crate) struct ScanState {
     pub(crate) last: Option<Value>,
     last_tick: Option<u64>,
     deferred: u64,
+    busy_deferred: u64,
     guard_totals: [u64; 2],
     /// Distinct string, appearance and pixloc values in class defaults.
     class_default_values: Option<std::rc::Rc<Vec<Val>>>,
@@ -377,6 +378,7 @@ struct Warm {
     list_rows: u64,
     slices: u64,
     page_cursor: usize,
+    page_pass_started: Option<u64>,
     page_passes: u64,
     page_batch: usize,
     page_tick: Option<u64>,
@@ -554,6 +556,18 @@ impl Vm<'_> {
             }
         };
         if !due || !self.value_scan_quiet() { return; }
+        let page_cache = !crate::engine::rustdream_disabled("value_gc_page_cache");
+        if page_cache
+            && !every_tick()
+            && self.world.tick_started_tick.get() == Some(now)
+            && self.world.tick_started.get().elapsed() >= std::time::Duration::from_millis(25)
+        {
+            let mut state = self.value_scan.borrow_mut();
+            if state.busy_deferred < 40 {
+                state.busy_deferred += 1;
+                return;
+            }
+        }
         match self.scan_values() {
             Ok(report) => {
                 if mode() != Mode::Off || by_unload {
@@ -563,6 +577,7 @@ impl Vm<'_> {
                 state.last_unloads = unloads;
                 state.last_tick = Some(now);
                 state.last_allocs = self.world.dyn_strings.borrow().allocations;
+                state.busy_deferred = 0;
                 state.last = Some(report);
             }
             Err(reason) => {
@@ -675,18 +690,33 @@ impl Vm<'_> {
         if list_walk() == ListWalk::SkipClean && !serial() && !object_stats() { self.warm_field_pages(); }
     }
 
-    /// Prepare one pass at startup, then only while an unload is draining.
-    /// A write after a page was prepared invalidates it. Any remaining dirty
-    /// pages are read directly at the original collection boundary.
+    /// Prepare one pass at startup, then keep newly grown or invalidated pages
+    /// warm in bounded slices (rolling passes gated by `WARM_PASS_GAP_TICKS`,
+    /// or continuously while an unload is draining). Any remaining dirty pages
+    /// are populated in place during the parallel scan.
     pub(super) fn warm_field_pages(&self) {
         let now = self.now.get();
+        let page_cache = !crate::engine::rustdream_disabled("value_gc_page_cache");
+        if page_cache
+            && self.world.tick_started_tick.get() == Some(now)
+            && self.world.tick_started.get().elapsed() >= std::time::Duration::from_millis(30)
+        {
+            return;
+        }
         let pending = self.world.ref_counts.borrow().unload_pending();
         let (cursor, batch, budget) = {
             let s = self.value_scan.borrow();
             let w = &s.warm;
             let budget = s.warm_us.unwrap_or_else(warm_slice_us);
+            let rolling_due = page_cache
+                && s.class_default_values.is_some()
+                && (w.page_cursor > 0
+                    || w.page_pass_started.is_none_or(|t| now >= t + WARM_PASS_GAP_TICKS));
             if budget == 0 || w.page_tick == Some(now) || s.last_tick == Some(now)
-                || !pending && (w.page_passes != 0 || s.class_default_values.is_none()) { return; }
+                || (!pending && !rolling_due && (w.page_passes != 0 || s.class_default_values.is_none()))
+            {
+                return;
+            }
             (w.page_cursor, if w.page_batch == 0 { 32 } else { w.page_batch }, budget)
         };
         if !self.value_scan_quiet() { return; }
@@ -713,6 +743,9 @@ impl Vm<'_> {
         let us = started.elapsed().as_micros() as u64;
         let mut state = self.value_scan.borrow_mut();
         let w = &mut state.warm;
+        if cursor == 0 {
+            w.page_pass_started = Some(now);
+        }
         w.page_tick = Some(now);
         w.page_cursor = next;
         w.page_passes += u64::from(next == 0);
@@ -1012,6 +1045,10 @@ impl Vm<'_> {
         // plain slots, unchanged marked slots, values in plain slots.
         let slot_stats: [[AtomicU64; 5]; 2] = Default::default();
         let cached_pages = walk == ListWalk::SkipClean && !stats;
+        let populate_pages = cached_pages && !crate::engine::rustdream_disabled("value_gc_page_cache");
+        if populate_pages {
+            self.heap().prepare_value_pages();
+        }
         let pages_used = AtomicU64::new(0);
         let pages_walked = AtomicU64::new(0);
         self.engine.jobs.with_frozen_world(self.world.shared(), |read, cx| {
@@ -1060,7 +1097,7 @@ impl Vm<'_> {
                     let tile_pages = tiles_range.clone().step_by(PAGE).map(|i| (true, (i - tiles_start) / PAGE));
                     for (tile, page) in object_pages.chain(tile_pages) {
                         if let Some((entry, schema)) = read.value_page(tile, page) {
-                            let guard = entry.lock().unwrap();
+                            let mut guard = entry.lock().unwrap();
                             if let Some((held, field_names, fields)) = guard.marked(statics, schema) {
                                 let mut marked = 0;
                                 for &(tag, data) in held { value(Val { tag, data }, &mut marked); }
@@ -1068,6 +1105,17 @@ impl Vm<'_> {
                                 values += fields;
                                 used_here += 1;
                                 continue;
+                            }
+                            if populate_pages {
+                                guard.prepare(statics, schema, |field| read.value_page_fields(tile, page, field));
+                                if let Some((held, field_names, fields)) = guard.marked(statics, schema) {
+                                    let mut marked = 0;
+                                    for &(tag, data) in held { value(Val { tag, data }, &mut marked); }
+                                    names += field_names;
+                                    values += fields;
+                                    walked_here += 1;
+                                    continue;
+                                }
                             }
                         }
                         read.value_page_fields(tile, page, |field, v| {
@@ -1907,5 +1955,37 @@ mod tests {
             assert_eq!(origin_name(origin_of(7), &[]), "<native: lighting holder>");
         }
         assert_eq!(origin_of(usize::MAX), u32::MAX);
+    }
+
+    #[test]
+    fn parallel_scan_populates_field_pages_for_subsequent_scans() {
+        with_vm(|vm| {
+            let held = made(vm, "field_page_cache: held");
+            let field = vm.alloc_name("name");
+            let obj = vm.alloc_object(0);
+            vm.heap().set(obj, field, Val { tag: 0x06, data: held });
+
+            // First scan with SkipClean walks and populates field pages in place.
+            let first = vm.scan_values().expect("first scan");
+            let walked_first = first["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0);
+            assert!(walked_first >= 1.0, "expected first scan to walk at least one page: {first}");
+
+            // Second scan without mutations must reuse every populated page without re-walking.
+            let second = vm.scan_values().expect("second scan");
+            let cached_second = second["phases"]["field_pages_cached"].as_f64().unwrap_or(0.0);
+            let walked_second = second["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0);
+            assert!(cached_second >= walked_first, "second scan should hit cached pages: {second}");
+            assert_eq!(walked_second, 0.0, "second scan should not re-walk unchanged pages: {second}");
+
+            // A field mutation invalidates only its page; the next scan re-walks and recaches it.
+            let updated = made(vm, "field_page_cache: updated");
+            vm.heap().set(obj, field, Val { tag: 0x06, data: updated });
+            let third = vm.scan_values().expect("third scan");
+            assert_eq!(third["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0), 1.0,
+                "mutation should invalidate exactly one page: {third}");
+            let fourth = vm.scan_values().expect("fourth scan");
+            assert_eq!(fourth["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0), 0.0,
+                "fourth scan should reuse recached page: {fourth}");
+        });
     }
 }
