@@ -673,6 +673,33 @@ mod tests {
                 "dead sublist must be pruned from journal.lists"
             );
 
+            // UnregisterSignal order on a non-assoc_only target_procs list (created with
+            // initial positional key, matching `list(sig = proc)`): emptying target_procs
+            // before removing movable from _signal_procs must also never dirty listener.
+            let movable2 = vm.heap().alloc(0, &[]);
+            let sig_key = Val::num(99.);
+            let mob2_sub = vm.lists().create(vec![sig_key], false);
+            vm.lists().set(mob2_sub, sig_key, Val::num(7.));
+            vm.lists().set(sig_procs, Val::object(movable2), Val { tag: 0x28, data: mob2_sub });
+            while !index.sync(vm).unwrap() {}
+            assert!(index.journal.changes.borrow().pending.is_empty());
+            assert!(index.journal.changes.borrow().lists.contains_key(&mob2_sub));
+
+            vm.lists().subtract_items(mob2_sub, &[sig_key]);
+            assert!(
+                index.journal.changes.borrow().pending.is_empty(),
+                "emptying non-assoc_only target_procs must not dirty singleton owner"
+            );
+            vm.lists().subtract_items(sig_procs, &[Val::object(movable2)]);
+            assert!(
+                index.journal.changes.borrow().pending.is_empty(),
+                "removing movable2 with empty target_procs must not dirty singleton owner"
+            );
+            assert!(
+                !index.journal.changes.borrow().lists.contains_key(&mob2_sub),
+                "dead non-assoc_only sublist must be pruned from journal.lists"
+            );
+
             // Removing a tile key must still dirty listener and update by_tile on sync.
             vm.lists().subtract_items(sig_procs, &[tile]);
             assert!(index.journal.changes.borrow().pending.contains(&Some(listener)));

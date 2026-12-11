@@ -934,7 +934,9 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 }
             });
             for (row_y, row_ids) in std::mem::take(&mut by_row) {
-                if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+                if rows_done > 0
+                    && budget.is_some_and(|lim| start.elapsed() >= lim || accepted.len() >= 4096)
+                {
                     done = false;
                     next_y = row_y;
                     break 'chunks;

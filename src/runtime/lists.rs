@@ -1593,6 +1593,35 @@ impl Lists<'_> {
         }
     }
 
+    /// Variant of `forget` returning `(removed_key, removed_assoc_val_or_null)` for
+    /// incremental cleanup-journal filtering on non-`assoc_only` lists.
+    fn forget_returning(&self, id: u32, removed: &[Val]) -> Vec<(Val, Val)> {
+        if removed.is_empty() {
+            return Vec::new();
+        }
+        let alist = self.is_alist(id);
+        let mut pairs = Vec::with_capacity(removed.len());
+        let mut rows = self.assoc.borrow_mut();
+        let assoc = rows.get_mut(id as usize).filter(|a| !a.is_empty());
+        if let Some(assoc) = assoc {
+            let mut counts = self.counts.borrow_mut();
+            for &key in removed {
+                if let Some(value) = assoc.remove(self.key(key)) {
+                    if alist { counts.remove(key); }
+                    counts.remove(value);
+                    pairs.push((key, value));
+                } else {
+                    pairs.push((key, Val::null()));
+                }
+            }
+        } else {
+            for &key in removed {
+                pairs.push((key, Val::null()));
+            }
+        }
+        pairs
+    }
+
     /// Remove an alist key with its value.
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
         vm_count!(list_remove);
@@ -1739,10 +1768,8 @@ impl Lists<'_> {
     /// Batch the ordinary-list last-occurrence removals without repeated shifts.
     pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
         if let Some(p) = self.region_profile { p.list(id, true, "list.subtract_items"); }
-        if !crate::engine::rustdream_disabled("cleanup_inc_sync")
-            && !self.is_alist(id)
-            && self.is_assoc_only(id)
-        {
+        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync") && !self.is_alist(id);
+        if inc_sync && self.is_assoc_only(id) {
             probe::list(id);
             self.taint_native_adj(id);
             RefCounts::guard_dirty_skip_cleanup(self.counts, id);
@@ -1752,7 +1779,13 @@ impl Lists<'_> {
             }
             return;
         }
-        self.touch(id);
+        if inc_sync {
+            probe::list(id);
+            self.taint_native_adj(id);
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+        } else {
+            self.touch(id);
+        }
         let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
         for &value in rhs {
             if let Some(key) = equality_key(value) {
@@ -1794,17 +1827,38 @@ impl Lists<'_> {
                 .borrow_mut()
                 .get_mut(id as usize)
                 .map(std::mem::take);
+            let mut removed_pairs = Vec::new();
             if let Some(assoc) = old_assoc
                 && !assoc.is_empty()
             {
                 let mut counts = self.counts.borrow_mut();
-                for (_, value) in assoc.iter() {
+                for (key, value) in assoc.iter() {
                     counts.remove(value);
+                    if inc_sync {
+                        removed_pairs.push((key, value));
+                    }
+                }
+            }
+            if inc_sync {
+                for &val in &removed {
+                    if val.tag == 0x28 || (val.tag == 0x29 && crate::engine::tiles::is_tile(val.data)) {
+                        removed_pairs.push((val, Val::null()));
+                    }
+                }
+                if !removed_pairs.is_empty() {
+                    self.maybe_dirty_cleanup_after_removal(id, &removed_pairs);
                 }
             }
         } else {
             self.pos_index_remove_slice(id, &removed);
-            self.forget(id, &removed);
+            if inc_sync {
+                let removed_pairs = self.forget_returning(id, &removed);
+                if !removed_pairs.is_empty() {
+                    self.maybe_dirty_cleanup_after_removal(id, &removed_pairs);
+                }
+            } else {
+                self.forget(id, &removed);
+            }
         }
     }
 

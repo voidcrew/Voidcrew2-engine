@@ -90,6 +90,9 @@ enum WireImageState {
 pub(crate) struct ClientImages {
     by_list: HashMap<u32, u32>,
     by_client: HashMap<u32, u32>,
+    /// Fast membership index per client `images` list (`list_id -> image_ids`) so
+    /// `client.images |=` / `-=` avoid O(N) list scans and `Vec` clones.
+    members: HashMap<u32, HashSet<u32>>,
     /// Before the first drawable burst, membership is hydrated from the live list.
     /// Keep the clock at which each current member was added, even if its ordered
     /// event was drained during an earlier pass. Discard this table on hydration.
@@ -163,9 +166,18 @@ impl<'a> Vm<'a> {
 
     /// Register `list` as `client`'s `images` list (client creation).
     pub(crate) fn register_client_images(&self, client: u32, list: u32) {
+        let mut initial = HashSet::new();
+        self.lists().with_positions(list, |items| {
+            for &v in items {
+                if v.tag == 0x29 {
+                    initial.insert(v.data);
+                }
+            }
+        });
         let mut images = self.client_images.borrow_mut();
         images.by_list.insert(list, client);
         images.by_client.insert(client, list);
+        images.members.insert(list, initial);
         images.initial_add_times.entry(client).or_default();
     }
 
@@ -180,6 +192,7 @@ impl<'a> Vm<'a> {
         images.initial_add_times.remove(&client);
         if let Some(list) = images.by_client.remove(&client) {
             images.by_list.remove(&list);
+            images.members.remove(&list);
         }
         images.events.retain(|event| {
             let gone = matches!(event,
@@ -311,11 +324,24 @@ impl<'a> Vm<'a> {
                 return Err("wrong type of value for list".into());
             }
             let lists = f.lists();
-            if !lists.contains(list, item) {
+            let already_present = if !crate::engine::rustdream_disabled("movable_bulk_fast") {
+                self.client_images
+                    .borrow()
+                    .members
+                    .get(&list)
+                    .is_some_and(|set| set.contains(&item.data))
+            } else {
+                lists.contains(list, item)
+            };
+            if !already_present {
                 lists.append(list, &[item], &[]);
                 let send_time = self.world.time.get();
-                if let Some(times) = self.client_images.borrow_mut().initial_add_times.get_mut(&client) {
-                    times.insert(item.data, send_time);
+                {
+                    let mut images = self.client_images.borrow_mut();
+                    images.members.entry(list).or_default().insert(item.data);
+                    if let Some(times) = images.initial_add_times.get_mut(&client) {
+                        times.insert(item.data, send_time);
+                    }
                 }
                 self.push_image_event(ImageEvent::Add {
                     client,
@@ -343,12 +369,41 @@ impl<'a> Vm<'a> {
 
     fn client_images_remove_one(&self, f: &Frame, list: u32, item: Val) -> bool {
         let Some(client) = self.client_image_list_owner(list) else { return false };
+        if item.tag != 0x29 {
+            return false;
+        }
+        let fast = !crate::engine::rustdream_disabled("movable_bulk_fast");
+        if fast
+            && !self
+                .client_images
+                .borrow()
+                .members
+                .get(&list)
+                .is_some_and(|set| set.contains(&item.data))
+        {
+            return false;
+        }
         let lists = f.lists();
-        let items = lists.items(list);
-        let Some(at) = items.iter().position(|v| *v == item) else { return false };
+        let at = if fast {
+            lists.with_positions(list, |items| items.iter().position(|v| *v == item))
+        } else {
+            lists.items(list).iter().position(|v| *v == item)
+        };
+        let Some(at) = at else {
+            if let Some(set) = self.client_images.borrow_mut().members.get_mut(&list) {
+                set.remove(&item.data);
+            }
+            return false;
+        };
         lists.cut(list, at..at + 1);
-        if let Some(times) = self.client_images.borrow_mut().initial_add_times.get_mut(&client) {
-            times.remove(&item.data);
+        {
+            let mut images = self.client_images.borrow_mut();
+            if let Some(set) = images.members.get_mut(&list) {
+                set.remove(&item.data);
+            }
+            if let Some(times) = images.initial_add_times.get_mut(&client) {
+                times.remove(&item.data);
+            }
         }
         self.push_image_event(ImageEvent::Remove {
             client,
@@ -450,19 +505,22 @@ impl<'a> Vm<'a> {
     /// rustyond reads a deleted loc as null already; this records the update
     /// for the images a client holds.
     pub(crate) fn image_loc_deleted(&self, f: &Frame, atom: u32) {
-        let lists: Vec<u32> = {
-            let images = self.client_images.borrow();
-            if images.by_list.is_empty() {
-                return;
-            }
-            images.by_list.keys().copied().collect()
-        };
+        if self.client_images.borrow().by_list.is_empty() {
+            return;
+        }
         let cached_loc = self.client_images.borrow().loc_var;
         let loc_id = cached_loc.unwrap_or_else(|| {
             let id = self.alloc_name("loc");
             self.client_images.borrow_mut().loc_var = Some(id);
             id
         });
+        if !crate::engine::rustdream_disabled("movable_bulk_fast")
+            && loc_id == self.world.loc_id_spatial
+            && !self.world.dir_set.has_attached_images(atom)
+        {
+            return;
+        }
+        let lists: Vec<u32> = self.client_images.borrow().by_list.keys().copied().collect();
         let mut seen = HashSet::new();
         for list in lists {
             for item in f.lists().items(list) {

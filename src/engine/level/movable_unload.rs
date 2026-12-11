@@ -26,6 +26,11 @@ const EXCLUDED_ROOTS: &[&str] = &[
 const SAFE_MOVABLE_SIGNAL_ELEMENTS: &[&str] = &[
     "/datum/element/floor_placeable",
     "/datum/element/contextual_screentip_tools",
+    "/datum/element/contextual_screentip_bare_hands",
+    "/datum/element/contextual_screentip_item_typechecks",
+    "/datum/element/contextual_screentip_mob_typechecks",
+    "/datum/element/contextual_screentip_sharpness",
+    "/datum/element/weapon_description",
     "/datum/element/decal",
     "/datum/element/rust",
     "/datum/element/openspace_item_click_handler",
@@ -1020,6 +1025,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
     let mut env: Option<BulkEnv> = None;
     let mut area_clean_cache: HashMap<u32, bool> = HashMap::new();
+    let mut deleted = 0usize;
     let mut skipped = 0usize;
     let mut done = true;
     let mut next_y = r.y + r.h;
@@ -1030,6 +1036,70 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut own = Vec::new();
     let mut safe_listeners: Vec<(u32, u32, u32)> = Vec::new();
     let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+    let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
+
+    let flush_batch = |slice_delete: &mut Vec<(u32, Option<u32>, Option<u32>)>,
+                       remove_from_sigprocs: &mut HashMap<(u32, u32, u32), Vec<Val>>,
+                       screen_items: Option<&HashSet<u32>>,
+                       deleted: &mut usize| {
+        if slice_delete.is_empty() {
+            return;
+        }
+        // Detach safe external singleton listeners BEFORE tombstoning the movables so
+        // `lists.key(Val::object(id))` still observes each object's live class rank.
+        if !remove_from_sigprocs.is_empty() {
+            let lists = vm.lists();
+            let mut listener_updates: Vec<(u32, u32, u32, Vec<(u32, Val)>)> = Vec::new();
+            for ((listener_id, lsp_field, lsp_id), obj_vals) in remove_from_sigprocs.drain() {
+                if !lists.is_live(lsp_id) {
+                    continue;
+                }
+                if inc_sync {
+                    let (ok, removed) = lists.scrub_signal_procs_keys(lsp_id, &obj_vals);
+                    if ok && !removed.is_empty() {
+                        listener_updates.push((listener_id, lsp_field, lsp_id, removed));
+                    }
+                } else if lists.is_alist(lsp_id) {
+                    for ov in obj_vals {
+                        lists.remove_key(lsp_id, ov);
+                    }
+                } else {
+                    lists.subtract_items(lsp_id, &obj_vals);
+                }
+            }
+            if !listener_updates.is_empty() {
+                let mut index = vm.engine.bands.cleanup.borrow_mut();
+                for (listener_id, lsp_field, lsp_id, removed) in &listener_updates {
+                    index.apply_scrubbed_listener_removals(
+                        vm,
+                        *listener_id,
+                        *lsp_field,
+                        *lsp_id,
+                        removed,
+                    );
+                }
+            }
+        }
+        *deleted += slice_delete.len();
+        for &(id, listen_field, sigproc_field) in slice_delete.iter() {
+            if let Some(f) = listen_field {
+                vm.heap().set(id, f, Val::null());
+            }
+            if let Some(f) = sigproc_field {
+                vm.heap().set(id, f, Val::null());
+            }
+            if screen_items.is_none_or(|set| set.contains(&id)) {
+                vm.remove_from_client_screens(cx.frame, id);
+            }
+            vm.retire_private_movable_views(id);
+            if fast_bulk {
+                vm.delete_simple_movable_bulk(cx.frame, id);
+            } else {
+                vm.delete_movable(cx.frame, id);
+            }
+        }
+        slice_delete.clear();
+    };
 
     let mut chunk_y = r.y;
     let end_y = r.y + r.h;
@@ -1207,56 +1277,25 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     }
                 }
             }
+            if fast_bulk && budget.is_some() && slice_delete.len() >= 256 {
+                flush_batch(
+                    &mut slice_delete,
+                    &mut remove_from_sigprocs,
+                    env_ref.screen_items.as_ref(),
+                    &mut deleted,
+                );
+            }
         }
         chunks_done += 1;
         chunk_y += chunk_h;
     }
-    let screen_items = env.and_then(|e| e.screen_items);
-    // Detach safe external singleton listeners BEFORE tombstoning the movables so
-    // `lists.key(Val::object(id))` still observes each object's live class rank.
-    if !remove_from_sigprocs.is_empty() {
-        let lists = vm.lists();
-        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
-        let mut listener_updates: Vec<(u32, u32, u32, Vec<(u32, Val)>)> = Vec::new();
-        for ((listener_id, lsp_field, lsp_id), obj_vals) in remove_from_sigprocs {
-            if !lists.is_live(lsp_id) {
-                continue;
-            }
-            if inc_sync {
-                let (ok, removed) = lists.scrub_signal_procs_keys(lsp_id, &obj_vals);
-                if ok && !removed.is_empty() {
-                    listener_updates.push((listener_id, lsp_field, lsp_id, removed));
-                }
-            } else if lists.is_alist(lsp_id) {
-                for ov in obj_vals {
-                    lists.remove_key(lsp_id, ov);
-                }
-            } else {
-                lists.subtract_items(lsp_id, &obj_vals);
-            }
-        }
-        if !listener_updates.is_empty() {
-            let mut index = vm.engine.bands.cleanup.borrow_mut();
-            for (listener_id, lsp_field, lsp_id, removed) in &listener_updates {
-                index.apply_scrubbed_listener_removals(vm, *listener_id, *lsp_field, *lsp_id, removed);
-            }
-        }
-    }
-
-    let deleted = slice_delete.len();
-    for &(id, listen_field, sigproc_field) in &slice_delete {
-        if let Some(f) = listen_field {
-            vm.heap().set(id, f, Val::null());
-        }
-        if let Some(f) = sigproc_field {
-            vm.heap().set(id, f, Val::null());
-        }
-        if screen_items.as_ref().is_none_or(|set| set.contains(&id)) {
-            vm.remove_from_client_screens(cx.frame, id);
-        }
-        vm.retire_private_movable_views(id);
-        vm.delete_movable(cx.frame, id);
-    }
+    let screen_items = env.as_ref().and_then(|e| e.screen_items.as_ref());
+    flush_batch(
+        &mut slice_delete,
+        &mut remove_from_sigprocs,
+        screen_items,
+        &mut deleted,
+    );
 
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
