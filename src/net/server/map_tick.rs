@@ -299,6 +299,7 @@ impl MapLink {
         for body in WireWorld::cell_refresh_bodies(&[(cell, appid, area)], binding.as_slice()) {
             self.send(S2C_CELL_REFRESH, &body);
         }
+        self.trace_named_cell(looks, cell, appid);
     }
 
     pub(super) fn publish_eye_scene(

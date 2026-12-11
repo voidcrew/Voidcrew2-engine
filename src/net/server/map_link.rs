@@ -347,6 +347,9 @@ impl MapLink {
             self.send(S2C_BOUNDS, &bounds);
         }
         self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
+        if self.trace.is_some() {
+            self.trace_named_cells(world, world.cache_gain(x, y, viewport, (u16::MAX, u16::MAX)), z);
+        }
         let mut bound = std::mem::take(&mut self.areas_bound);
         let area_grid = world.turf_grid_body_bound(x, y, z, viewport, &mut bound);
         self.areas_bound = bound;

@@ -1740,6 +1740,7 @@ impl MapLink {
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
         self.sync_remote_anchors(world, Some(&area_grid));
+        self.trace_named_cells(world, cells, z);
     }
 
     /// Keep the map cache around a moving eye, as DD's per-tick turf pass does:
@@ -1780,6 +1781,7 @@ impl MapLink {
         if crate::net::trace("map") {
             self.log(format!("cache follows eye to ({x},{y},{z}): {} new cells", cells.len()));
         }
+        self.trace_named_cells(world, cells, z);
     }
 
     /// For a test link marked refreshed without a world burst: record the bounds that
@@ -11066,6 +11068,7 @@ impl Server {
             C2S_IDLE_REPLY => { /* 0x90 answers our 0x8f */ }
             C2S_APPEARANCE_REQUEST | C2S_APPEARANCE_REQUEST_ONE => {
                 let ids = if typ == C2S_APPEARANCE_REQUEST_ONE { body.get(..4).unwrap_or(&[]) } else { body };
+                if let Some(trace) = &mut self.clients[idx].trace { trace.appearances_requested(ids.len() / 4); }
                 self.resend_appearances(idx, ids);
             }
             C2S_APPEARANCE_DROPPED => {
@@ -11075,6 +11078,7 @@ impl Server {
                 for appid in body.chunks_exact(4).take(limit).filter_map(le32) {
                     c.sent_appids.remove(&appid);
                 }
+                if let Some(trace) = &mut c.trace { trace.appearances_dropped(body, limit.min(body.len() / 4)); }
             }
             C2S_RESYNC_MOB => self.answer_poll(idx, Table::Mob, body.get(..4).unwrap_or(&[])),
             C2S_RESYNC_OBJ => self.answer_poll(idx, Table::Obj, body.get(..4).unwrap_or(&[])),
