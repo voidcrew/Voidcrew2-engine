@@ -1133,3 +1133,390 @@ fn unviewed_z_movables_defer_until_viewed_or_shaft_visible() {
         assert!(!server.pending_objects.contains(keep));
     });
 }
+
+#[test]
+fn bulk_declared_openings_send_identical_client_appearances_to_batched_path() {
+    use crate::engine::{
+        bridge as api,
+        jobs::JobSystem,
+        level::vertical::Vertical,
+        tiles::TileMap,
+    };
+    use crate::runtime::{
+        TestClassDefault, byondapi::ApiCall, with_custom_classes_and_procs_vm,
+    };
+    use std::rc::Rc;
+
+    #[derive(Debug, PartialEq)]
+    struct WireSummary {
+        dark_turf_icon_state: String,
+        dark_overlays: Vec<String>,
+        dark_underlays: Vec<(String, [u8; 4], Option<[f32; 20]>)>,
+        dark_lum: i8,
+        lit_turf_icon_state: String,
+        lit_overlays: Vec<String>,
+        lit_underlays: Vec<(String, [u8; 4], Option<[f32; 20]>)>,
+        lit_lum: i8,
+    }
+
+    let run_wire = |use_bulk: bool| -> WireSummary {
+        let mut out = None;
+        with_custom_classes_and_procs_vm(
+            &[
+                ("/turf/open", "/turf"),
+                ("/turf/open/reef_floor", "/turf/open"),
+                ("/turf/open/openspace", "/turf/open"),
+                ("/turf/open/openspace/tidal_water", "/turf/open/openspace"),
+                ("/area/test_lit", "/area"),
+                ("/datum/gas_mixture", "/datum"),
+                ("/datum/gas_mixture/immutable", "/datum/gas_mixture"),
+                ("/datum/gas_mixture/immutable/planetary", "/datum/gas_mixture/immutable"),
+                ("/datum/gas_mixture/immutable/planetary/shared_turf", "/datum/gas_mixture/immutable/planetary"),
+                ("/datum/controller", "/datum"),
+            ],
+            &[
+                ("/turf/open/reef_floor", "flags_1", TestClassDefault::Num(32.)),
+                ("/turf/open/reef_floor", "luminosity", TestClassDefault::Num(1.)),
+                ("/turf/open/openspace/tidal_water", "flags_1", TestClassDefault::Num(32.)),
+                ("/turf/open/openspace/tidal_water", "luminosity", TestClassDefault::Num(1.)),
+                ("/area/test_lit", "static_lighting", TestClassDefault::Num(1.)),
+                ("/area/test_lit", "area_has_base_lighting", TestClassDefault::Num(1.)),
+            ],
+            &[
+                ("/turf", "proc/rd_wants_light_receiver"),
+                ("/turf", "proc/skips_lighting_object"),
+                ("/turf", "proc/rd_dirty_overlay_cell"),
+            ],
+            |vm| {
+                vm.engine.jobs = JobSystem::new(0);
+                for name in [
+                    "lighting_object",
+                    "affected_turf",
+                    "current_underlay",
+                    "underlays",
+                    "overlays",
+                    "luminosity",
+                    "dynamic_lumcount",
+                    "flags_1",
+                    "invisibility",
+                    "space_lit",
+                    "rd_explicit_light_links",
+                    "turf_flags",
+                    "_status_traits",
+                    "light_range",
+                    "static_lighting",
+                    "ambient_lighting",
+                    "base_lighting_alpha",
+                    "area_has_base_lighting",
+                    "icon_state",
+                    "plane",
+                    "color",
+                ] {
+                    vm.alloc_name(name);
+                }
+                let class_id = |vm: &Vm, path: &str| {
+                    vm.class_paths.iter().position(|p| p == path).unwrap() as u32
+                };
+                let reef = class_id(vm, "/turf/open/reef_floor");
+                let water = class_id(vm, "/turf/open/openspace/tidal_water");
+                let area_cls = class_id(vm, "/area/test_lit");
+                let area = vm.heap().alloc(area_cls, &[]);
+                let gas_val = text(vm, "o2=21;n2=79;TEMP=293.15");
+                let shared_air = vm.heap().alloc(class_id(vm, "/datum/gas_mixture/immutable/planetary/shared_turf"), &[]);
+                let planet_air = vm.heap().alloc(class_id(vm, "/datum/gas_mixture/immutable/planetary"), &[]);
+                let ctrl_cls = class_id(vm, "/datum/controller");
+                let glob = vm.heap().alloc(ctrl_cls, &[]);
+                let ssair = vm.heap().alloc(ctrl_cls, &[]);
+                let shared_map = vm.lists().create(vec![], false);
+                vm.lists().set(shared_map, gas_val, Val::object(shared_air));
+                let planetary_map = vm.lists().create(vec![], false);
+                vm.lists().set(planetary_map, gas_val, Val::object(planet_air));
+                vm.heap().set(glob, vm.alloc_name("planetary_shared_turf_air"), Val { tag: 0x28, data: shared_map });
+                vm.heap().set(ssair, vm.alloc_name("planetary"), Val { tag: 0x28, data: planetary_map });
+                let proto = Proto {
+                    class: vm.world.default_turf,
+                    area,
+                };
+                {
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let tiles = Rc::new(TileMap::new(
+                        vm.type_field,
+                        vm.density_id,
+                        vm.opacity_id,
+                        vec![],
+                        world.ref_counts.clone(),
+                        world.next_object_creation.clone(),
+                    ));
+                    tiles.resize_xy(5, 5);
+                    tiles.grow_z(2, proto);
+                    world.tiles = Some(tiles.clone());
+                    world.bindings = tiles.bindings.clone();
+                    let grid = world.grid.get_mut();
+                    grid.dimensions = (5, 5, 2);
+                    grid.positions.tiles = Some(tiles.clone());
+                    grid.turfs.clear();
+                    world.contents.get_mut().tiles = Some(tiles);
+                }
+                for (name, id) in [("GLOB", glob), ("SSair", ssair)] {
+                    let name_id = vm.alloc_name(name);
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let slot = {
+                        let mut globals = world.globals.borrow_mut();
+                        let slot = globals.len();
+                        globals.push(Val::object(id));
+                        slot
+                    };
+                    world.global_vars.entries.push((name_id, slot, 0));
+                    world.global_vars.entries.sort_by_key(|e| e.0);
+                }
+                let _binding = vm.exec.bind_world(&vm.world);
+                let frame = vm.standalone_frame(WORLD, 0);
+                let tiles = vm.world.tiles.as_ref().unwrap();
+                tiles.vertical.register(reef, Vertical::Solid).unwrap();
+                tiles.vertical.register(water, Vertical::Open).unwrap();
+                tiles.see_through.register(water, true);
+
+                let call = |name: &str, args: &[Val]| {
+                    match api::try_call(vm, &frame, 0, text(vm, "rustdream"), text(vm, &format!("byond:{name}")), args)
+                        .unwrap()
+                        .unwrap()
+                    {
+                        ApiCall::Value(v) => v,
+                        _ => panic!("parked {name}"),
+                    }
+                };
+                let make_assoc = |pairs: &[(&str, Val)]| -> Val {
+                    let id = vm.lists().create(vec![], false);
+                    for &(k, v) in pairs {
+                        vm.lists().set(id, text(vm, k), v);
+                    }
+                    Val { tag: 0x28, data: id }
+                };
+                for (cid, state) in [(reef, "reef"), (water, "water_base")] {
+                    let claim = make_assoc(&[
+                        ("evidence", text(vm, "reviewed")),
+                        ("icon_states", list(vm, vec![text(vm, state)])),
+                    ]);
+                    assert_eq!(call("rd_class_certify", &[Val { tag: 0x0a, data: cid }, claim]), Val::num(1.));
+                }
+
+                let flags_1 = vm.alloc_name("flags_1");
+                let lum_f = vm.alloc_name("luminosity");
+                let state_f = vm.alloc_name("icon_state");
+                let gas_f = vm.alloc_name("initial_gas_mix");
+                let air_f = vm.alloc_name("air");
+                let reg_img = |cid: u32, mut vals: Vec<(u32, Val)>| -> u16 {
+                    vals.push((gas_f, gas_val));
+                    vals.push((air_f, Val::object(shared_air)));
+                    vals.sort_by_key(|p| p.0);
+                    tiles.register_image(cid, vals, HashMap::new(), 3).unwrap()
+                };
+                let img_reef = reg_img(
+                    reef,
+                    vec![(flags_1, Val::num(32.)), (lum_f, Val::num(1.)), (state_f, text(vm, "reef"))],
+                );
+                let ov_cls = class_id(vm, "/mutable_appearance");
+                let ov = vm.heap().alloc(ov_cls, &[(state_f, text(vm, "water_tint"))]);
+                let ov_app = vm.read_appearance(&frame, Val::object(ov));
+                let img_water = reg_img(
+                    water,
+                    vec![
+                        (flags_1, Val::num(32.)),
+                        (lum_f, Val::num(1.)),
+                        (state_f, text(vm, "water_base")),
+                        (vm.special_list_ids()[0], list(vm, vec![ov_app])),
+                    ],
+                );
+
+                let make_level = |cid: u32, img: u16, base: &str| -> Val {
+                    let turfs = list(vm, vec![Val { tag: 0x0a, data: cid }; 25]);
+                    let spec = make_assoc(&[
+                        ("dense", Val::num(0.)),
+                        ("opaque", Val::num(0.)),
+                        ("gas", gas_val),
+                        ("image", Val::num(f32::from(img))),
+                        ("base_icon_state", text(vm, base)),
+                    ]);
+                    let classes = vm.lists().create(vec![], false);
+                    vm.lists().set(classes, Val { tag: 0x0a, data: cid }, spec);
+                    make_assoc(&[
+                        ("turfs", turfs),
+                        ("classes", Val { tag: 0x28, data: classes }),
+                        ("default_area", Val { tag: 0x0b, data: area_cls }),
+                    ])
+                };
+                let req = make_assoc(&[
+                    ("width", Val::num(5.)),
+                    ("height", Val::num(5.)),
+                    ("band", Val::num(0.)),
+                    ("seed", Val::num(7.)),
+                    ("deadline", Val::null()),
+                    ("levels", list(vm, vec![make_level(water, img_water, "water_base"), make_level(reef, img_reef, "reef")])),
+                ]);
+                let job = call("rd_planet_table_submit", &[req]);
+                assert!(
+                    job.tag == 0x2a && job.as_f32() > 0.,
+                    "table submit failed: {:?} ({})",
+                    job,
+                    if job.tag == 6 { vm.string_of(job.data) } else { String::new() }
+                );
+                vm.engine.jobs.pump(vm);
+                assert_eq!(call("rd_job_wait", &[job]), Val::num(2.));
+
+                let mut server = Server::bind(ServerConfig {
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    ..Default::default()
+                })
+                .unwrap();
+                let mut scene = crate::net::wire::capture_world_for_tests();
+                scene.resize_grid(5, 5, 2);
+                scene.appids.reserve_boot(0..16);
+                server.set_world(scene);
+                vm.world.journal_enabled.set(true);
+
+                let areas_list = list(vm, vec![Val::object(area)]);
+                for (depth, z) in [(2., 1.), (1., 2.)] {
+                    let h = call("rd_level_commit_begin", &[job, Val::num(depth), Val::num(z), Val::num(1.), Val::num(1.), areas_list]);
+                    loop {
+                        let s = call("rd_level_band", &[h, Val::num(5.), Val::num(2000.), Val::num(1.)]);
+                        if vm.lists().get(s.data, text(vm, "done")).is_some_and(|v| v.truthy()) {
+                            break;
+                        }
+                    }
+                    let _ = call("rd_level_finish", &[h]);
+                }
+                call("rd_light_stack", &[1., 1., 0., 2.].map(Val::num));
+                call("rd_light_stack", &[2., 1., 1., 0.].map(Val::num));
+
+                let holder_cls = class_id(vm, "/datum/lighting_object");
+                let holder = Val { tag: 0x20, data: holder_cls };
+                let mask = Val::object(vm.heap().alloc(ov_cls, &[(vm.alloc_name("plane"), Val::num(-102.))]));
+                let areas_map_id = vm.lists().create(vec![], false);
+                vm.lists().set(areas_map_id, Val::object(area), Val::num(1.));
+                let areas_map = Val { tag: 0x28, data: areas_map_id };
+
+                for (depth, z) in [(2., 1i32), (1., 2)] {
+                    if use_bulk {
+                        let step = call(
+                            "rd_light_install_level",
+                            &[
+                                job,
+                                Val::num(depth),
+                                Val::num(z as f32),
+                                Val::num(1.),
+                                Val::num(1.),
+                                Val::num(5.),
+                                Val::num(5.),
+                                holder,
+                                mask,
+                                areas_map,
+                                Val::num(3.),
+                                Val::num(0.),
+                                Val::num(1.),
+                            ],
+                        );
+                        assert_eq!(vm.lists().get(step.data, text(vm, "done")), Some(Val::num(1.)));
+                    } else {
+                        let mut batch = Vec::with_capacity(25);
+                        for y in 1..=5 {
+                            for x in 1..=5 {
+                                batch.push(Val::object(vm.turf_at(x, y, z).unwrap()));
+                            }
+                        }
+                        let res = call(
+                            "rd_light_terrain_batch",
+                            &[
+                                Val::num(z as f32),
+                                Val::num(1.),
+                                Val::num(1.),
+                                Val::num(5.),
+                                Val::num(5.),
+                                holder,
+                                mask,
+                                list(vm, batch),
+                                areas_map,
+                                Val::num(3.),
+                                Val::num(1.),
+                            ],
+                        );
+                        assert!(res.tag == 0x28);
+                    }
+                }
+                crate::flush_map_mutations(&mut server, vm, &[]);
+
+                // Connect a client viewing z=2 (0-based cz=1), centered at (2, 2) => 1-based (3, 3, 2).
+                let (mut c, _) = loopback_client();
+                c.conn_id = 88;
+                c.key = Some(4242);
+                c.phase = Phase::Active;
+                c.sent_refresh = true;
+                c.player_z = 1;
+                server.clients.push(c);
+                let vp = Viewport::from_view(5, 5);
+                server.resolve_tiles(vm, (2, 2, 1), vp, [0; 4]);
+                {
+                    let world = server.world.as_ref().unwrap();
+                    server.clients[0].send_full_cache(world, 2, 2, 1, vp);
+                }
+
+                let inspect_cell = |server: &Server| -> (String, Vec<String>, Vec<(String, [u8; 4], Option<[f32; 20]>)>, i8) {
+                    let world = server.world.as_ref().unwrap();
+                    let appid = world.turf_appid(2, 2, 1);
+                    let body = world.appearances.get(&appid).unwrap();
+                    let rec = AppearanceRecord::decode(body, wide_verb_ids()).unwrap();
+                    let ovs: Vec<String> = rec
+                        .overlays
+                        .iter()
+                        .map(|&id| AppearanceRecord::decode(world.appearances.get(&id).unwrap(), wide_verb_ids()).unwrap().icon_state)
+                        .collect();
+                    let uns: Vec<(String, [u8; 4], Option<[f32; 20]>)> = rec
+                        .underlays
+                        .iter()
+                        .map(|&id| {
+                            let u = AppearanceRecord::decode(world.appearances.get(&id).unwrap(), wide_verb_ids()).unwrap();
+                            (u.icon_state, u.vars.color, u.vars.color_matrix)
+                        })
+                        .collect();
+                    (rec.icon_state, ovs, uns, rec.vars.luminosity)
+                };
+
+                let (dark_st, dark_ov, dark_un, dark_lum) = inspect_cell(&server);
+                assert_eq!(dark_st, "water_base");
+                assert_eq!(dark_ov, vec!["water_tint"]);
+                assert_eq!(dark_un.len(), 1);
+                assert_eq!(dark_un[0].0, "lighting_dark");
+
+                // Add a light emitter directly below on z=1, advance tick, drain lighting, flush mutations.
+                let below_lamp = Val::object(vm.turf_at(3, 3, 1).unwrap());
+                call("rd_light_set", &[below_lamp, Val::num(4.), Val::num(1.5), text(vm, "#44ccff")]);
+                vm.advance_tick();
+                loop {
+                    let rows = call("rd_light_drain", &[Val::num(256.), Val::num(1.)]);
+                    if vm.lists().len(rows.data) == 0 {
+                        break;
+                    }
+                }
+                crate::flush_map_mutations(&mut server, vm, &[]);
+                let (lit_st, lit_ov, lit_un, lit_lum) = inspect_cell(&server);
+                assert_eq!(lit_st, "water_base");
+                assert_eq!(lit_ov, vec!["water_tint"]);
+                assert_eq!(lit_un.len(), 1);
+                assert_ne!(lit_un[0].0, "lighting_dark", "vertical light from z=1 must light declared opening on z=2");
+
+                out = Some(WireSummary {
+                    dark_turf_icon_state: dark_st,
+                    dark_overlays: dark_ov,
+                    dark_underlays: dark_un,
+                    dark_lum,
+                    lit_turf_icon_state: lit_st,
+                    lit_overlays: lit_ov,
+                    lit_underlays: lit_un,
+                    lit_lum,
+                });
+            },
+        );
+        out.unwrap()
+    };
+
+    assert_eq!(run_wire(false), run_wire(true));
+}
