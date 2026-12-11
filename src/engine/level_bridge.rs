@@ -35,7 +35,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_planet_object_types", 1, crate::engine::planet::bridge::v2::object_types),
         BridgeEntry { max_args: 7, ..entry("rd_planet_populate_objects", 6, movable_populate::populate_objects) },
         entry("rd_region_movable_candidates", 5, movable_unload::candidates),
-        BridgeEntry { max_args: 6, ..entry("rd_region_bulk_delete_movables", 5, movable_unload::bulk_delete) },
+        BridgeEntry { max_args: 7, ..entry("rd_region_bulk_delete_movables", 5, movable_unload::bulk_delete) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),

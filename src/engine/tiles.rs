@@ -3241,6 +3241,36 @@ impl TileMap {
             }
         }
     }
+    /// Collect only tiles in `rect` whose unbound field list contains at least
+    /// one `(field, val)` pair matching `pred`. Avoids touching hundreds of
+    /// thousands of tiles that only carry overlays, baseturfs, or air fields.
+    pub(crate) fn unbound_fields_matching(
+        &self,
+        rect: Rect,
+        mut pred: impl FnMut(u32, Val) -> bool,
+        out: &mut Vec<u32>,
+    ) {
+        out.clear();
+        let levels = self.levels.borrow();
+        if let Some(level) = levels.get(usize::from(rect.z) - 1) {
+            if usize::from(rect.w) * usize::from(rect.h) <= level.fields.capacity() {
+                for id in rect.ids() {
+                    if let Some(fields) = level.fields.get(&id)
+                        && fields.iter().any(|&(f, v)| pred(f, v))
+                    {
+                        out.push(id);
+                    }
+                }
+            } else {
+                for (&id, fields) in level.fields.iter() {
+                    if rect.contains(id) && fields.iter().any(|&(f, v)| pred(f, v)) {
+                        out.push(id);
+                    }
+                }
+                out.sort_unstable();
+            }
+        }
+    }
     pub(crate) fn touched_in(&self, z: u16, x: u16, y: u16, w: u16, h: u16, out: &mut Vec<u32>) {
         out.clear();
         let levels = self.levels.borrow();

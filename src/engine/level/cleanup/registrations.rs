@@ -209,7 +209,15 @@ impl TileCensus {
                     });
                     if !has_default {
                         self.pending.pop_front();
-                        tiles.unbound_fields_in(rect, &mut self.sparse);
+                        if !crate::engine::rustdream_disabled("cleanup_inc_sync") {
+                            tiles.unbound_fields_matching(
+                                rect,
+                                |f, v| roots.contains_key(&f) && v.truthy(),
+                                &mut self.sparse,
+                            );
+                        } else {
+                            tiles.unbound_fields_in(rect, &mut self.sparse);
+                        }
                         if let Some(id) = self.sparse.pop() {
                             return Some(id);
                         }
@@ -968,6 +976,39 @@ mod tests {
             while !index.sync(vm).unwrap() {}
             assert!(index.by_tile[&tile_id_val].contains(&(Some(singleton), f_sp, LISTENER)));
             assert!(!index.by_tile[&tile_id_val].iter().any(|(o, _, _)| *o == Some(dying)));
+        });
+    }
+
+    #[test]
+    fn tile_census_sync_skips_tiles_without_root_fields() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let f_other = vm.alloc_name("baseturfs");
+            let f_ll = vm.alloc_name("_listen_lookup");
+            let tile_noise = tile_id(2, 2, 1);
+            let tile_root = tile_id(3, 3, 1);
+            let tile_zero = tile_id(4, 4, 1);
+
+            vm.heap().set(tile_noise, f_other, Val::num(7.));
+            vm.heap().set(tile_zero, f_ll, Val::null());
+            let ll = vm.lists().create(vec![], false);
+            let listener = vm.heap().alloc(0, &[]);
+            vm.lists().set(ll, Val::num(1.), Val::object(listener));
+            vm.heap().set(tile_root, f_ll, Val { tag: 0x28, data: ll });
+
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(
+                index.by_owner.contains_key(&Some(tile_root)),
+                "tile with truthy root field must be indexed"
+            );
+            assert!(
+                !index.by_owner.contains_key(&Some(tile_noise)),
+                "tile with only non-root fields must be skipped"
+            );
+            assert!(
+                !index.by_owner.contains_key(&Some(tile_zero)),
+                "tile with null root field must be skipped"
+            );
         });
     }
 }

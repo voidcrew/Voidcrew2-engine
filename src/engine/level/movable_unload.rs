@@ -14,6 +14,14 @@ const SAFE_DESTROY_BASES: &[&str] = &[
     "/obj/item",
 ];
 
+/// Cleanable Destroy() bases whose only side effects are station-level blackbox
+/// tallying (`is_station_level(z)`) and optional neighbor smoothing (rejected by
+/// `smoothing_flags & 19 != 0`). Only eligible when DM confirms `!is_station_level(z)`.
+const SAFE_PLANET_CLEANABLE_DESTROY_BASES: &[&str] = &[
+    "/obj/effect/decal/cleanable",
+    "/obj/effect/decal/cleanable/dirt",
+];
+
 const EXCLUDED_ROOTS: &[&str] = &[
     "/obj/machinery",
     "/obj/effect/abstract",
@@ -170,6 +178,15 @@ struct MovableSchema {
     signal_procs: Vec<u32>,
     safe_signal_elements: HashSet<u32>,
     safe_turf_exit_elements: HashSet<u32>,
+    expand_cleanable: bool,
+    beauty_class: Option<u32>,
+    beauty_val: Vec<u32>,
+    beauty_counter: Vec<u32>,
+    area_outdoors: Vec<u32>,
+    area_totalbeauty: Vec<u32>,
+    important_recursive_contents: Vec<u32>,
+    area_sensitive_ids: Vec<u32>,
+    beauty_applied_ids: Vec<u32>,
     element_detach_ids: Vec<u32>,
     decal_detached_ids: Vec<u32>,
     datum_flags: Vec<u32>,
@@ -244,6 +261,17 @@ impl MovableSchema {
                 }
             }
         }
+        let expand_cleanable = !crate::engine::rustdream_disabled("movable_bulk_fast")
+            && !crate::engine::rustdream_disabled("movable_bulk_expand");
+        let beauty_class = if expand_cleanable {
+            vm.class_paths
+                .iter()
+                .position(|p| p == "/datum/element/beauty")
+                .filter(|&c| vm.destructor(c).is_none())
+                .map(|c| c as u32)
+        } else {
+            None
+        };
         Self {
             excluded_classes,
             armor_classes,
@@ -253,6 +281,15 @@ impl MovableSchema {
             signal_procs: names(vm, "_signal_procs"),
             safe_signal_elements,
             safe_turf_exit_elements,
+            expand_cleanable,
+            beauty_class,
+            beauty_val: names(vm, "beauty"),
+            beauty_counter: names(vm, "beauty_counter"),
+            area_outdoors: names(vm, "outdoors"),
+            area_totalbeauty: names(vm, "totalbeauty"),
+            important_recursive_contents: names(vm, "important_recursive_contents"),
+            area_sensitive_ids: vm.string_ids("recursive_contents_area_sensitive"),
+            beauty_applied_ids: vm.string_ids("beauty_applied"),
             element_detach_ids: vm.string_ids("element_detach"),
             decal_detached_ids: vm.string_ids("turf_decal_detached"),
             datum_flags: names(vm, "datum_flags"),
@@ -287,7 +324,7 @@ impl MovableSchema {
         }
     }
 
-    fn class_contract_ok(&self, vm: &Vm, class: u32) -> Result<(), String> {
+    fn class_contract_ok(&self, vm: &Vm, class: u32) -> Result<bool, String> {
         let c = class as usize;
         let kind = vm.world.class_tags.get(c).copied().unwrap_or(0);
         if kind != 0x09 {
@@ -301,11 +338,15 @@ impl MovableSchema {
         }
         if let Some((owner, _)) = vm.class_method_with_owner(c, "Destroy") {
             let path = vm.class_paths.get(owner).map(String::as_str).unwrap_or("");
-            if !SAFE_DESTROY_BASES.contains(&path) {
-                return Err(format!("Destroy() overridden on {path}"));
+            if SAFE_DESTROY_BASES.contains(&path) {
+                return Ok(false);
             }
+            if self.expand_cleanable && SAFE_PLANET_CLEANABLE_DESTROY_BASES.contains(&path) {
+                return Ok(true);
+            }
+            return Err(format!("Destroy() overridden on {path}"));
         }
-        Ok(())
+        Ok(false)
     }
 
     fn class_defaults_eligible(&self, vm: &Vm, class: u32) -> bool {
@@ -451,9 +492,10 @@ impl MovableSchema {
         })
     }
 
-    /// Validate that `_listen_lookup` contains only self-signals (`listener == id`)
-    /// or registrations from audited signal-only singleton elements.
-    /// Returns `(ok, self_listen_refs)`.
+    /// Validate that `_listen_lookup` contains only self-signals (`listener == id`),
+    /// audited signal-only singleton elements, or `/datum/element/beauty` singletons
+    /// whose `beauty_counter` entry is accounted for.
+    #[allow(clippy::too_many_arguments)]
     fn extract_safe_signal_listeners(
         &self,
         vm: &Vm,
@@ -462,9 +504,11 @@ impl MovableSchema {
         lv: Val,
         counts: &crate::runtime::refcount::RefCounts,
         out_listeners: &mut Vec<(u32, u32, u32)>,
+        out_beauty: &mut Vec<(u32, u32, f32)>,
         self_listen_refs: &mut u32,
     ) -> bool {
         out_listeners.clear();
+        out_beauty.clear();
         *self_listen_refs = 0;
         if self.safe_signal_elements.is_empty() {
             return false;
@@ -479,9 +523,12 @@ impl MovableSchema {
             return false;
         }
         for sig_key in sig_keys {
-            if is_text_val(vm, sig_key, &self.element_detach_ids, "element_detach")
-                || is_text_val(vm, sig_key, &self.decal_detached_ids, "turf_decal_detached")
-            {
+            if is_text_val(vm, sig_key, &self.decal_detached_ids, "turf_decal_detached") {
+                return false;
+            }
+            let is_elem_detach =
+                is_text_val(vm, sig_key, &self.element_detach_ids, "element_detach");
+            if is_elem_detach && self.beauty_class.is_none() {
                 return false;
             }
             let Some(lval) = lists.get(lid, sig_key) else {
@@ -505,13 +552,21 @@ impl MovableSchema {
             }
             for listener_id in listener_ids {
                 if listener_id == id {
+                    if is_elem_detach {
+                        return false;
+                    }
                     *self_listen_refs += 1;
                     continue;
                 }
                 let Some(lclass) = vm.heap().class_of(listener_id) else {
                     return false;
                 };
-                if !self.safe_signal_elements.contains(&lclass) {
+                let is_beauty = self.beauty_class == Some(lclass);
+                if is_elem_detach {
+                    if !is_beauty {
+                        return false;
+                    }
+                } else if !is_beauty && !self.safe_signal_elements.contains(&lclass) {
                     return false;
                 }
                 let Some((lsp_field, spv)) = self.signal_procs.iter().find_map(|&f| {
@@ -538,6 +593,25 @@ impl MovableSchema {
                 if !all_in_lookup {
                     return false;
                 }
+                if is_beauty && !out_beauty.iter().any(|&(bid, _, _)| bid == listener_id) {
+                    let Some(bcv) = self.get_any(vm, listener_id, &self.beauty_counter) else {
+                        return false;
+                    };
+                    if bcv.tag != 0x28 || !lists.is_live(bcv.data) || lists.is_alist(bcv.data) {
+                        return false;
+                    }
+                    let Some(cnt_val) = lists.get(bcv.data, Val::object(id)) else {
+                        return false;
+                    };
+                    if cnt_val.tag != 0x2a || !cnt_val.as_f32().is_finite() {
+                        return false;
+                    }
+                    let bval = self
+                        .get_any(vm, listener_id, &self.beauty_val)
+                        .filter(|v| v.tag == 0x2a && v.as_f32().is_finite())
+                        .map_or(0.0, Val::as_f32);
+                    out_beauty.push((listener_id, bcv.data, bval * cnt_val.as_f32()));
+                }
                 let entry = (listener_id, lsp_field, lsp_id);
                 if !out_listeners.contains(&entry) {
                     out_listeners.push(entry);
@@ -546,6 +620,60 @@ impl MovableSchema {
         }
         let _ = listen_field;
         !out_listeners.is_empty() || *self_listen_refs > 0
+    }
+
+    /// Validate that `important_recursive_contents` contains ONLY self area-sensitivity
+    /// (`list("recursive_contents_area_sensitive" = list(id))`) with private lists.
+    fn extract_safe_self_irc(
+        &self,
+        vm: &Vm,
+        id: u32,
+        iv: Val,
+        counts: &crate::runtime::refcount::RefCounts,
+    ) -> bool {
+        if self.beauty_class.is_none() {
+            return false;
+        }
+        let lists = vm.lists();
+        if iv.tag != 0x28
+            || !lists.is_live(iv.data)
+            || lists.is_alist(iv.data)
+            || counts.list(iv.data) != 1
+        {
+            return false;
+        }
+        let keys = lists.items(iv.data);
+        if keys.len() != 1
+            || !is_text_val(
+                vm,
+                keys[0],
+                &self.area_sensitive_ids,
+                "recursive_contents_area_sensitive",
+            )
+        {
+            return false;
+        }
+        let Some(inner) = lists.get(iv.data, keys[0]) else {
+            return false;
+        };
+        if inner.tag != 0x28
+            || !lists.is_live(inner.data)
+            || lists.is_alist(inner.data)
+            || counts.list(inner.data) != 1
+        {
+            return false;
+        }
+        lists.with_positions(inner.data, |items| {
+            items.len() == 1 && items[0] == Val::object(id)
+        })
+    }
+
+    fn has_beauty_applied_trait(&self, vm: &Vm, st_list: u32) -> bool {
+        let lists = vm.lists();
+        lists.with_positions(st_list, |keys| {
+            keys.iter()
+                .any(|&k| is_text_val(vm, k, &self.beauty_applied_ids, "beauty_applied"))
+        })
     }
 
     /// Validate that `_signal_procs` contains ONLY self-registrations (`target == id`)
@@ -595,14 +723,21 @@ impl MovableSchema {
         filter_owners: &HashSet<u32>,
         own: &mut Vec<(u32, Val)>,
         safe_listeners: &mut Vec<(u32, u32, u32)>,
+        safe_beauty: &mut Vec<(u32, u32, f32)>,
         listen_field_out: &mut Option<u32>,
         sigproc_field_out: &mut Option<u32>,
+        irc_field_out: &mut Option<u32>,
+        beauty_applied_out: &mut bool,
     ) -> bool {
         safe_listeners.clear();
+        safe_beauty.clear();
         *listen_field_out = None;
         *sigproc_field_out = None;
+        *irc_field_out = None;
+        *beauty_applied_out = false;
         let mut self_listen_refs = 0u32;
         let mut self_sigproc_refs = 0u32;
+        let mut self_irc_refs = 0u32;
         let obj_refs = counts.object(id);
         let allow_signal_detach = !self.safe_signal_elements.is_empty();
         if obj_refs == 0 || (!allow_signal_detach && obj_refs != 1) {
@@ -696,6 +831,7 @@ impl MovableSchema {
                             v,
                             counts,
                             safe_listeners,
+                            safe_beauty,
                             &mut self_listen_refs,
                         )
                     {
@@ -709,6 +845,15 @@ impl MovableSchema {
                     {
                         *sigproc_field_out = Some(f);
                         self_sigproc_refs = 1;
+                        continue;
+                    }
+                    if allow_signal_detach
+                        && self.important_recursive_contents.contains(&f)
+                        && irc_field_out.is_none()
+                        && self.extract_safe_self_irc(vm, id, v, counts)
+                    {
+                        *irc_field_out = Some(f);
+                        self_irc_refs = 1;
                         continue;
                     }
                     return false;
@@ -757,6 +902,9 @@ impl MovableSchema {
                         if !safe_status_traits(vm, v.data) {
                             return false;
                         }
+                        if self.has_beauty_applied_trait(vm, v.data) {
+                            *beauty_applied_out = true;
+                        }
                     } else if self.smoothing_groups.contains(&f) || self.can_smooth_with.contains(&f)
                     {
                         if !lists.all_entries(v.data, |e| !matches!(e.tag, 0x28 | 0x29)) {
@@ -777,9 +925,14 @@ impl MovableSchema {
             return false;
         }
         // Sole reference check: 1 from tile.contents + 1 from each audited singleton
-        // element's `_signal_procs` + internal self-signal refs in `_listen_lookup`
-        // and `_signal_procs`.
-        let expected_refs = 1 + safe_listeners.len() as u32 + self_listen_refs + self_sigproc_refs;
+        // element's `_signal_procs` + 1 from each beauty element's `beauty_counter`
+        // + internal self-refs in `_listen_lookup`, `_signal_procs`, and `important_recursive_contents`.
+        let expected_refs = 1
+            + safe_listeners.len() as u32
+            + safe_beauty.len() as u32
+            + self_listen_refs
+            + self_sigproc_refs
+            + self_irc_refs;
         if obj_refs != expected_refs {
             return false;
         }
@@ -790,6 +943,7 @@ impl MovableSchema {
 #[derive(Default)]
 pub(crate) struct Registry {
     certified: HashSet<u32>,
+    planet_only: HashSet<u32>,
     rejected: HashSet<u32>,
     schema: Option<MovableSchema>,
 }
@@ -830,7 +984,7 @@ fn lookup_key(vm: &Vm, list_id: u32, name: &str) -> Option<Val> {
 }
 
 pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), String> {
-    validate_probe_report_inner(vm, report, is_ctor, false)
+    validate_probe_report_inner(vm, report, is_ctor, false, false)
 }
 
 fn validate_probe_report_inner(
@@ -838,6 +992,7 @@ fn validate_probe_report_inner(
     report: Val,
     is_ctor: bool,
     allow_safe_signals: bool,
+    allow_beauty: bool,
 ) -> Result<(), String> {
     let kind = if is_ctor { "ctor" } else { "dtor" };
     if report.tag != 0x28 || !vm.lists().is_live(report.data) {
@@ -903,6 +1058,13 @@ fn validate_probe_report_inner(
             {
                 continue;
             }
+            if allow_beauty
+                && ((target == "/datum/element/beauty"
+                    && matches!(member.as_str(), "_signal_procs" | "beauty_counter"))
+                    || (target == "/list" && site == "/datum/element/beauty/Attach"))
+            {
+                continue;
+            }
         }
         if !is_ctor {
             if target == "/list"
@@ -924,6 +1086,13 @@ fn validate_probe_report_inner(
                                 | "/datum/proc/_clear_signal_refs"
                                 | "/proc/rd_clear_signal_refs"
                         )))
+            {
+                continue;
+            }
+            if allow_beauty
+                && ((target == "/datum/element/beauty"
+                    && matches!(member.as_str(), "_signal_procs" | "beauty_counter"))
+                    || (target == "/list" && site == "/datum/element/beauty/Detach"))
             {
                 continue;
             }
@@ -962,7 +1131,7 @@ pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let schema = reg.ensure_schema(vm);
         schema.class_contract_ok(vm, class)
     };
-    let verdict: Result<(), String> = contract_res.and_then(|()| {
+    let verdict: Result<bool, String> = contract_res.and_then(|planet_only| {
         let evidence = lookup_key(vm, claim.data, "evidence")
             .and_then(|v| list_text(vm, v))
             .unwrap_or_default();
@@ -973,18 +1142,27 @@ pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let dtor = lookup_key(vm, claim.data, "dtor_probe").unwrap_or_else(Val::null);
         let allow_safe_signals = !crate::engine::rustdream_disabled("movable_bulk_fast")
             && lookup_key(vm, claim.data, "allow_safe_signals").is_some_and(|v| v.truthy());
-        validate_probe_report_inner(vm, ctor, true, allow_safe_signals)?;
-        validate_probe_report_inner(vm, dtor, false, allow_safe_signals)?;
-        Ok(())
+        let allow_beauty = allow_safe_signals
+            && !crate::engine::rustdream_disabled("movable_bulk_expand")
+            && lookup_key(vm, claim.data, "allow_beauty").is_some_and(|v| v.truthy());
+        validate_probe_report_inner(vm, ctor, true, allow_safe_signals, allow_beauty)?;
+        validate_probe_report_inner(vm, dtor, false, allow_safe_signals, allow_beauty)?;
+        Ok(planet_only)
     });
     match verdict {
-        Ok(()) => {
+        Ok(planet_only) => {
             reg.rejected.remove(&class);
             reg.certified.insert(class);
+            if planet_only {
+                reg.planet_only.insert(class);
+            } else {
+                reg.planet_only.remove(&class);
+            }
             Ok(BridgeOut::Value(Val::num(1.)))
         }
         Err(reason) => {
             reg.certified.remove(&class);
+            reg.planet_only.remove(&class);
             reg.rejected.insert(class);
             Ok(BridgeOut::Value(api::make_text(cx, &reason)))
         }
@@ -1033,7 +1211,7 @@ pub(super) fn candidates(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(api::make_list(cx, &out)))
 }
 
-/// `rd_region_bulk_delete_movables(z, x, y, w, h[, budget_us])`
+/// `rd_region_bulk_delete_movables(z, x, y, w, h[, budget_us[, allow_cleanable]])`
 /// Natively deletes certified, unmodified, sole-referenced `/obj` instances in
 /// `rect` in bounded row-monotonic slices without touching `SSgarbage`.
 pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
@@ -1045,6 +1223,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     } else {
         None
     };
+    let allow_cleanable = args.get(6).is_some_and(|v| v.truthy());
     let start = Instant::now();
     let vm = cx.vm;
     let map = tiles(cx)?;
@@ -1083,15 +1262,22 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut next_y = r.y + r.h;
     let mut rows_done = 0usize;
     let mut chunks_done = 0usize;
-    let mut slice_delete: Vec<(u32, Option<u32>, Option<u32>)> = Vec::new();
+    let mut slice_delete: Vec<(u32, Option<u32>, Option<u32>, Option<u32>)> = Vec::new();
     let mut remove_from_sigprocs: HashMap<(u32, u32, u32), Vec<Val>> = HashMap::new();
+    let mut remove_from_beauty_counter: HashMap<u32, Vec<Val>> = HashMap::new();
+    let mut area_beauty_delta: HashMap<u32, f32> = HashMap::new();
+    let mut area_outdoors_cache: HashMap<u32, bool> = HashMap::new();
     let mut own = Vec::new();
     let mut safe_listeners: Vec<(u32, u32, u32)> = Vec::new();
+    let mut safe_beauty: Vec<(u32, u32, f32)> = Vec::new();
     let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
+    let totalbeauty_fields = names(vm, "totalbeauty");
 
-    let flush_batch = |slice_delete: &mut Vec<(u32, Option<u32>, Option<u32>)>,
+    let flush_batch = |slice_delete: &mut Vec<(u32, Option<u32>, Option<u32>, Option<u32>)>,
                        remove_from_sigprocs: &mut HashMap<(u32, u32, u32), Vec<Val>>,
+                       remove_from_beauty_counter: &mut HashMap<u32, Vec<Val>>,
+                       area_beauty_delta: &mut HashMap<u32, f32>,
                        screen_items: Option<&HashSet<u32>>,
                        deleted: &mut usize| {
         if slice_delete.is_empty() {
@@ -1132,12 +1318,41 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 }
             }
         }
+        if !remove_from_beauty_counter.is_empty() {
+            let lists = vm.lists();
+            for (bc_id, obj_vals) in remove_from_beauty_counter.drain() {
+                if lists.is_live(bc_id) {
+                    lists.subtract_items(bc_id, &obj_vals);
+                }
+            }
+        }
+        if !area_beauty_delta.is_empty() {
+            for (area_id, delta) in area_beauty_delta.drain() {
+                if delta == 0.0 {
+                    continue;
+                }
+                if let Some((f, cur)) = totalbeauty_fields
+                    .iter()
+                    .find_map(|&f| vm.heap().get(area_id, f).map(|v| (f, v)))
+                {
+                    let old = if cur.tag == 0x2a && cur.as_f32().is_finite() {
+                        cur.as_f32()
+                    } else {
+                        0.0
+                    };
+                    vm.heap().set(area_id, f, Val::num(old - delta));
+                }
+            }
+        }
         *deleted += slice_delete.len();
-        for &(id, listen_field, sigproc_field) in slice_delete.iter() {
+        for &(id, listen_field, sigproc_field, irc_field) in slice_delete.iter() {
             if let Some(f) = listen_field {
                 vm.heap().set(id, f, Val::null());
             }
             if let Some(f) = sigproc_field {
+                vm.heap().set(id, f, Val::null());
+            }
+            if let Some(f) = irc_field {
                 vm.heap().set(id, f, Val::null());
             }
             if screen_items.is_none_or(|set| set.contains(&id)) {
@@ -1257,7 +1472,10 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             {
                 let mut reg = vm.engine.bands.movables.borrow_mut();
                 let Registry {
-                    certified, schema, ..
+                    certified,
+                    planet_only,
+                    schema,
+                    ..
                 } = &mut *reg;
                 let schema = schema.get_or_insert_with(|| MovableSchema::new(vm));
                 for tile_id in row_tiles {
@@ -1270,13 +1488,14 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         .class_of(tile_id)
                         .is_some_and(|tc| schema.turf_exited_safe(vm, tc))
                         && !schema.has_turf_exit_listener(vm, tile_id);
+                    let area_id = map.area_of(tile_id);
                     let area_ok = if turf_ok {
-                        match map.area_of(tile_id) {
-                            Some(area_id) => *area_clean_cache.entry(area_id).or_insert_with(|| {
+                        match area_id {
+                            Some(aid) => *area_clean_cache.entry(aid).or_insert_with(|| {
                                 vm.heap()
-                                    .class_of(area_id)
+                                    .class_of(aid)
                                     .is_some_and(|ac| schema.area_exited_safe(vm, ac))
-                                    && !schema.has_area_exit_listener(vm, area_id)
+                                    && !schema.has_area_exit_listener(vm, aid)
                             }),
                             None => false,
                         }
@@ -1287,17 +1506,22 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         skipped += members.len();
                         continue;
                     }
+                    let aid = area_id.unwrap();
                     for id in members {
                         let Some(class) = vm.heap().class_of(id) else {
                             skipped += 1;
                             continue;
                         };
-                        if !certified.contains(&class) {
+                        if !certified.contains(&class)
+                            || (!allow_cleanable && planet_only.contains(&class))
+                        {
                             skipped += 1;
                             continue;
                         }
                         let mut listen_field = None;
                         let mut sigproc_field = None;
+                        let mut irc_field = None;
+                        let mut beauty_applied = false;
                         let eligible = {
                             let counts = vm.world.ref_counts.borrow();
                             schema.instance_eligible(
@@ -1311,8 +1535,11 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 &env_ref.filter_owners,
                                 &mut own,
                                 &mut safe_listeners,
+                                &mut safe_beauty,
                                 &mut listen_field,
                                 &mut sigproc_field,
+                                &mut irc_field,
+                                &mut beauty_applied,
                             )
                         };
                         if !eligible || vm.vars_view_holds(id, &env_ref.roots) {
@@ -1325,7 +1552,23 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 .or_default()
                                 .push(Val::object(id));
                         }
-                        slice_delete.push((id, listen_field, sigproc_field));
+                        if !safe_beauty.is_empty() {
+                            let outdoors = *area_outdoors_cache.entry(aid).or_insert_with(|| {
+                                schema
+                                    .get_any(vm, aid, &schema.area_outdoors)
+                                    .is_some_and(|v| v.truthy())
+                            });
+                            for &(_, bc_id, delta) in &safe_beauty {
+                                remove_from_beauty_counter
+                                    .entry(bc_id)
+                                    .or_default()
+                                    .push(Val::object(id));
+                                if !outdoors && beauty_applied && delta != 0.0 {
+                                    *area_beauty_delta.entry(aid).or_insert(0.0) += delta;
+                                }
+                            }
+                        }
+                        slice_delete.push((id, listen_field, sigproc_field, irc_field));
                     }
                 }
             }
@@ -1333,6 +1576,8 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 flush_batch(
                     &mut slice_delete,
                     &mut remove_from_sigprocs,
+                    &mut remove_from_beauty_counter,
+                    &mut area_beauty_delta,
                     env_ref.screen_items.as_ref(),
                     &mut deleted,
                 );
@@ -1345,6 +1590,8 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     flush_batch(
         &mut slice_delete,
         &mut remove_from_sigprocs,
+        &mut remove_from_beauty_counter,
+        &mut area_beauty_delta,
         screen_items,
         &mut deleted,
     );
@@ -1358,4 +1605,54 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             ("next_y", Val::num(next_y as f32)),
         ],
     )))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn beauty_probe_whitelist_requires_opt_in() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let make_report = |entries: &[(&str, &str, &str, i32)]| {
+                let mut rows = Vec::with_capacity(entries.len());
+                for &(target, member, site, line) in entries {
+                    let row = vm.lists().create(
+                        vec![
+                            Val { tag: 0x06, data: vm.alloc_name(target) },
+                            Val { tag: 0x06, data: vm.alloc_name(member) },
+                            Val { tag: 0x06, data: vm.alloc_name(site) },
+                            Val::num(line as f32),
+                        ],
+                        false,
+                    );
+                    rows.push(Val { tag: 0x28, data: row });
+                }
+                let other = vm.lists().create(rows, false);
+                let report = vm.lists().create(vec![], false);
+                vm.lists().set(
+                    report,
+                    Val { tag: 0x06, data: vm.alloc_name("other") },
+                    Val { tag: 0x28, data: other },
+                );
+                Val { tag: 0x28, data: report }
+            };
+
+            let ctor_beauty = make_report(&[
+                ("/datum/element/beauty", "_signal_procs", "/datum/proc/RegisterSignal", 33),
+                ("/list", "list", "/datum/proc/RegisterSignal", 33),
+                ("/list", "list", "/datum/element/beauty/Attach", 37),
+            ]);
+            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, false).is_err());
+            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, true).is_ok());
+
+            let dtor_beauty = make_report(&[
+                ("/datum/element/beauty", "_signal_procs", "/datum/proc/UnregisterSignal", 42),
+                ("/list", "list", "/datum/element/beauty/Detach", 102),
+                ("/list", "list", "/proc/rd_clear_signal_refs", 161),
+            ]);
+            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, false).is_err());
+            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, true).is_ok());
+        });
+    }
 }
