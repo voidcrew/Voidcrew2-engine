@@ -5191,6 +5191,9 @@ impl Server {
             self.vis_has_pending_edge = None;
         }
         self.resolve_pending_vis_zs_inner(vm, None, false);
+        if !self.changed_objects.is_empty() {
+            self.flush_vm_object_deltas(vm);
+        }
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
@@ -9907,6 +9910,13 @@ impl Server {
         from: Option<u32>,
         to: Option<u32>,
     ) {
+        if self
+            .dm_vis
+            .get(&id)
+            .is_some_and(|h| h.items.iter().any(|it| matches!(it, VisEntry::Turf { .. })))
+        {
+            self.native_see_through.dm_vis_dirty = true;
+        }
         self.place_movable(vm, id);
         // The input path already sent this connection the movement frames.
         if self.key_moved_mobs.remove(&id) {

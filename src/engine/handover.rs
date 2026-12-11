@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod pool;
 mod rules;
+#[cfg(test)]
+pub(crate) mod transfer;
+#[cfg(not(test))]
 mod transfer;
 
 pub(super) const OBJ: u8 = 0x29;
@@ -52,6 +55,7 @@ pub(crate) struct Marks {
 }
 
 pub(super) struct PreTurfState {
+    pub(super) turf_class: u32,
     pub(super) overlays_len: usize,
     pub(super) managed_overlays: Val,
     pub(super) baseturfs: Val,
@@ -62,7 +66,6 @@ pub(super) struct PreTurfState {
     pub(super) light_power: Val,
     pub(super) light_color: Val,
     pub(super) turf_flags: u32,
-    pub(super) excited: bool,
     pub(super) explosive_resistance: f32,
     pub(super) listen_pairs: HashSet<(String, u32)>,
 }
@@ -83,12 +86,39 @@ pub(crate) struct Handover {
 }
 
 impl Handover {
-    /// Visit every live heap/list reference held inside active sliced install sessions so
-    /// tick-boundary garbage collection never reclaims detached objects across yields.
+    /// Visit every live heap/list/string/appearance reference held inside active sliced install
+    /// sessions, cached captures, and builder pre-turf snapshots so tick-boundary GC and string
+    /// reclaim never collect live handover references across yields.
     pub(crate) fn try_visit_roots(&self, visit: &mut impl FnMut(Val)) -> Option<()> {
         let sessions = self.sessions.try_borrow().ok()?;
         for session in sessions.values() {
             session.visit_roots(visit);
+        }
+        if let Ok(cached) = self.cached_capture.try_borrow()
+            && let Some(cap) = cached.as_ref()
+            && let Ok(pure) = cap.pure_lists.try_borrow()
+        {
+            for &lid in pure.values() {
+                if lid != u32::MAX {
+                    visit(Val { tag: 0x28, data: lid });
+                }
+            }
+        }
+        if let Ok(pre) = self.pre_turf_state.try_borrow() {
+            for st in pre.values() {
+                for v in [
+                    st.managed_overlays,
+                    st.baseturfs,
+                    st.light_on,
+                    st.light_range,
+                    st.light_power,
+                    st.light_color,
+                ] {
+                    if v.tag != 0 {
+                        visit(v);
+                    }
+                }
+            }
         }
         Some(())
     }
@@ -464,11 +494,11 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                         prot.insert(v.data);
                     }
                     if sig_field_ids.contains(&fid) {
-                        for (_, sub) in lists.values_of(v.data) {
+                        lists.for_each_assoc(v.data, |_, sub| {
                             if sub.tag == LIST && sub.data >= marks.lists {
                                 prot.insert(sub.data);
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -500,16 +530,17 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     }
                 }
                 Node::List(l, class, field) => {
-                    let items = lists.with_positions(l, <[Val]>::to_vec);
-                    w.list_items += items.len() as u64;
-                    for v in items {
-                        edge(&mut w, &mut work, class, field, v, true);
-                    }
-                    for (k, v) in lists.values_of(l) {
+                    lists.with_positions(l, |items| {
+                        w.list_items += items.len() as u64;
+                        for &v in items {
+                            edge(&mut w, &mut work, class, field, v, true);
+                        }
+                    });
+                    lists.for_each_assoc(l, |k, v| {
                         w.list_items += 1;
                         edge(&mut w, &mut work, class, field, k, true);
                         edge(&mut w, &mut work, class, field, v, true);
-                    }
+                    });
                 }
             }
         }
@@ -553,10 +584,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     && v.data >= marks.lists
                     && !opts.singleton_lists.contains(&v.data)
                     && lists.is_live(v.data)
-                    && {
-                        lists.with_positions(v.data, |items| items.iter().any(|&item| owned_value(&w, item)))
-                            || lists.values_of(v.data).into_iter().any(|(k, x)| owned_value(&w, k) || owned_value(&w, x))
-                    }
+                    && lists.any_entry(v.data, |item| owned_value(&w, item))
             });
             if points_in {
                 w.owned.insert(id);
@@ -596,15 +624,14 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                 }
             });
             if !foreign {
-                for (k, x) in lists.values_of(l) {
+                lists.for_each_assoc(l, |k, x| {
                     if owned_value(&w, k) || owned_value(&w, x) {
                         points_in = true;
                     }
                     if has_foreign_obj(&w, k) || has_foreign_obj(&w, x) {
                         foreign = true;
-                        break;
                     }
-                }
+                });
             }
             if points_in && !foreign {
                 w.owned_lists.insert(l);
@@ -968,7 +995,7 @@ fn census(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     )))
 }
 
-fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let marks = Marks {
         objects: cx.frame.heap().arena_len(),
         obj_created: cx.frame.world.next_object_creation.get(),
@@ -1005,7 +1032,6 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let light_power_id = cx.vm.string_ids("light_power").first().copied();
             let light_color_id = cx.vm.string_ids("light_color").first().copied();
             let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-            let excited_id = cx.vm.string_ids("excited").first().copied();
             let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
             let listen_ids = cx.vm.string_ids("_listen_lookup");
             for rect in &area.0 {
@@ -1022,7 +1048,7 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             .and_then(|fid| heap.own(tid, fid))
                             .unwrap_or_else(Val::null);
                         let baseturfs = baseturfs_id
-                            .and_then(|fid| heap.own(tid, fid))
+                            .and_then(|fid| heap.get(tid, fid))
                             .unwrap_or_else(Val::null);
                         let dynamic_lumcount = dyn_lum_id
                             .and_then(|fid| heap.own(tid, fid))
@@ -1049,9 +1075,6 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             .and_then(|fid| heap.get(tid, fid))
                             .filter(|v| v.tag == 0x2a)
                             .map_or(0, |v| v.as_f32() as u32);
-                        let excited = excited_id
-                            .and_then(|fid| heap.get(tid, fid))
-                            .is_some_and(|v| v.truthy());
                         let explosive_resistance = exp_res_id
                             .and_then(|fid| heap.get(tid, fid))
                             .filter(|v| v.tag == 0x2a)
@@ -1083,6 +1106,7 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         pre_turfs.insert(
                             tid,
                             PreTurfState {
+                                turf_class: heap.class_of(tid).unwrap_or(NONE),
                                 overlays_len,
                                 managed_overlays,
                                 baseturfs,
@@ -1093,7 +1117,6 @@ fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 light_power,
                                 light_color,
                                 turf_flags,
-                                excited,
                                 explosive_resistance,
                                 listen_pairs,
                             },
@@ -1222,7 +1245,7 @@ fn offset_counters(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
 /// `rd_ho_set_rules(spec)`: parse and cache the handover rule set, positional allowlist,
 /// time fields, and skip fields once per world so repeated prepares/installs skip reparsing.
-fn set_rules(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn set_rules(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let spec = api::spec_fields(
         cx,
         args[0],
@@ -1259,7 +1282,9 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { name: "rd_ho_install", system: "handover", min_args: 1, max_args: 1, call: transfer::install },
         BridgeEntry { name: "rd_ho_pool_configure", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_configure },
         BridgeEntry { name: "rd_ho_pool_set_targets", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_set_targets },
-        BridgeEntry { name: "rd_ho_pool_request", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_request },
+        BridgeEntry { name: "rd_ho_pool_request", system: "handover", min_args: 1, max_args: 3, call: pool::bridge_request },
+        BridgeEntry { name: "rd_ho_pool_consume", system: "handover", min_args: 2, max_args: 2, call: pool::bridge_consume },
+        BridgeEntry { name: "rd_ho_pool_cancel_owner", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_cancel_owner },
         BridgeEntry { name: "rd_ho_pool_next", system: "handover", min_args: 0, max_args: 1, call: pool::bridge_next },
         BridgeEntry { name: "rd_ho_pool_cancel_inflight", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_cancel_inflight },
         BridgeEntry { name: "rd_ho_pool_has", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_has },
@@ -1271,7 +1296,7 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { name: "rd_ho_session_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_step },
         BridgeEntry { name: "rd_ho_session_commit", system: "handover", min_args: 1, max_args: 1, call: transfer::session_commit },
         BridgeEntry { name: "rd_ho_session_commit_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_commit_step },
-        BridgeEntry { name: "rd_ho_session_abort", system: "handover", min_args: 1, max_args: 1, call: transfer::session_abort },
+        BridgeEntry { name: "rd_ho_session_abort", system: "handover", min_args: 1, max_args: 2, call: transfer::session_abort },
         BridgeEntry { name: "rd_ho_globals_snapshot", system: "handover", min_args: 0, max_args: 0, call: globals_snapshot },
         BridgeEntry { name: "rd_ho_globals_diff", system: "handover", min_args: 1, max_args: 1, call: globals_diff },
         BridgeEntry { name: "rd_ho_offset_counters", system: "handover", min_args: 1, max_args: 1, call: offset_counters },
@@ -1870,7 +1895,10 @@ mod tests {
             assert_eq!(rep["ok"], true, "install rep: {rep}");
             assert_eq!(vm.heap().own(t5, dyn_lum_id).unwrap().as_f32(), 0.5);
             assert_eq!(vm.heap().own(t5, turf_flags_id).unwrap().as_f32(), 112.0);
-            assert_eq!(vm.heap().own(t5, excited_id).unwrap().as_f32(), 1.0);
+            assert!(
+                vm.heap().own(t5, excited_id).is_none(),
+                "excited must not be copied in noop_deltas without an excited_group"
+            );
             let inst_obj = vm.world.contents.borrow().get(t5)[0];
             let expected_ref = vm.ref_text(Val::object(inst_obj));
             let t5_traits = vm.heap().own(t5, traits_id).unwrap();
@@ -2102,12 +2130,9 @@ mod tests {
         });
     }
 
-    static TEST_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn pool_single_use_demand_eviction_and_stop() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         pool::configure(Some(10 * 1024 * 1024));
         pool::set_targets(vec![
             pool::BgTarget {
@@ -2126,7 +2151,7 @@ mod tests {
             },
         ]);
         // Demand takes priority over background targets.
-        let pushed = pool::request_demand(vec![("/dem|2".into(), "/dem".into(), "ice".into(), 2, 1)]);
+        let pushed = pool::request_demand(vec![("/dem|2".into(), "/dem".into(), "ice".into(), 2, 1)], None, 0);
         assert_eq!(pushed, 1);
         match pool::next_work(0) {
             pool::NextWork::Build { item, is_demand } => {
@@ -2172,8 +2197,7 @@ mod tests {
 
     #[test]
     fn sliced_session_gc_safety_abort_and_commit_with_unload() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         with_test_vm(|vm| {
             let ground_area = setup_tile_world(vm, 12, 12, 2);
             let default_turf = vm.world.default_turf;
@@ -2366,8 +2390,7 @@ mod tests {
 
     #[test]
     fn async_parse_and_sliced_commit_respect_gc_and_return_unused() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         with_test_vm(|vm| {
             let ground_area = setup_tile_world(vm, 10, 10, 2);
             let default_turf = vm.world.default_turf;
@@ -2533,5 +2556,365 @@ mod tests {
             assert!(!vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
             pool::reset_for_test();
         });
+    }
+
+    #[test]
+    fn pre_commit_abort_queued_cancel_vis_cleanup_and_pos_index() {
+        let _guard = pool::test_lock();
+        with_test_vm(|vm| {
+            // 1. lists.replace_items must invalidate PosIndex so contains() stays accurate.
+            let big_list = vm.lists().create((0..40).map(|n| Val::num(n as f32)).collect(), false);
+            assert!(vm.lists().contains(big_list, Val::num(25.0)));
+            vm.lists().replace_items(big_list, vec![Val::num(99.0), Val::num(100.0)]);
+            assert!(!vm.lists().contains(big_list, Val::num(25.0)));
+            assert!(vm.lists().contains(big_list, Val::num(99.0)));
+
+            let ground_area = setup_tile_world(vm, 12, 12, 2);
+            let default_area = vm.world.default_area;
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            let rules_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("strict", api::make_num(1.0)),
+                    ("rules", api::make_list(&cx, &[])),
+                    ("allow_positional", api::make_list(&cx, &[])),
+                    ("time_fields", api::make_list(&cx, &[])),
+                ],
+            );
+            set_rules(&cx, &[rules_spec]).unwrap();
+
+            // Build a 2x1 ruin at (2,2,1)..(3,2,1) with a movable that holds a vis_contents child.
+            let rect_b = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+            let t0 = tile_id(2, 2, 1);
+            let t1 = tile_id(3, 2, 1);
+            let ruin_area = vm.heap().alloc(default_area, &[]);
+            set_loc(&f, t0, Val::object(ruin_area));
+            set_loc(&f, t1, Val::object(ruin_area));
+            let holder_obj = vm.heap().alloc(4, &[]);
+            let vis_child = vm.heap().alloc(4, &[]);
+            set_loc(&f, holder_obj, Val::object(t0));
+            set_loc(&f, vis_child, Val::object(t1));
+            let vc_field = vm.special_list_ids()[4];
+            let vc_list = vm.lists().create(vec![Val::object(vis_child)], false);
+            let mut mf = vm.standalone_frame(Val::object(holder_obj), 0);
+            mf.set_cache(Val::object(holder_obj));
+            vm.assign(&mut mf, crate::runtime::Var::Field(vc_field), Val { tag: LIST, data: vc_list }, 0).unwrap();
+
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_b),
+                    ("pool_key", api::make_text(&cx, "vis_abort_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let _ = transfer::capture(&cx, &[cap_spec]).unwrap();
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 1);
+
+            // 2. Cancelling a queued async parse BEFORE pump must return the entry to the pool.
+            let job_q = match pool::bridge_take_async(&cx, &[api::make_text(&cx, "vis_abort_ruin|2")]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 0);
+            let _ = pool::bridge_return_parsed(&cx, &[job_q]).unwrap();
+            vm.now.set(1);
+            vm.engine.jobs.pump(vm);
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 1, "queued cancel must return entry to pool");
+
+            // 3. Put stale vis_contents on live target turf (5,5,2) to verify vis_forget on replace.
+            let target_t0 = tile_id(5, 5, 2);
+            let stale_vis_child = vm.heap().alloc(4, &[]);
+            let stale_vc_list = vm.lists().create(vec![Val::object(stale_vis_child)], false);
+            let mut tf = vm.standalone_frame(Val::object(target_t0), 0);
+            tf.set_cache(Val::object(target_t0));
+            vm.assign(&mut tf, crate::runtime::Var::Field(vc_field), Val { tag: LIST, data: stale_vc_list }, 0).unwrap();
+            assert!(!vm.vis_contents_of(target_t0).is_empty());
+
+            // 4. Pre-commit abort returns the capture to pool cleanly.
+            let rect_i = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(5.0), api::make_num(5.0), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            let begin_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("pool_key", api::make_text(&cx, "vis_abort_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let bres = match transfer::session_begin(&cx, &[begin_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            let h1 = vm.lists().get(bres.data, api::make_text(&cx, "handle")).unwrap();
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 0);
+            let _ = transfer::session_step(&cx, &[h1, api::make_num(0.5)]).unwrap();
+            let ab = match transfer::session_abort(&cx, &[h1]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(ab, Val::num(1.0));
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 1, "pre-commit abort must return pool entry");
+
+            // 5. DetachedFields must NOT mutate world.contents.vis before commit, mid-commit abort
+            // must be refused, and commit must vis_forget stale turf vis_contents and attach new vis.
+            let bres2 = match transfer::session_begin(&cx, &[begin_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            let h2 = vm.lists().get(bres2.data, api::make_text(&cx, "handle")).unwrap();
+            let vis_count_before = vm.vis_holders().len();
+            loop {
+                let sres = match transfer::session_step(&cx, &[h2, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                assert_eq!(
+                    vm.vis_holders().len(),
+                    vis_count_before,
+                    "DetachedFields must not publish detached vis_contents before commit"
+                );
+                if vm.lists().get(sres.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break;
+                }
+            }
+            // Run sliced commit steps; if commit yields mid-way, session_abort must refuse.
+            loop {
+                let cres = match transfer::session_commit_step(&cx, &[h2, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                if vm.lists().get(cres.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break;
+                }
+                assert!(
+                    transfer::session_abort(&cx, &[h2]).is_err(),
+                    "session_abort must fail after commit has started"
+                );
+            }
+            assert!(
+                vm.vis_contents_of(target_t0).is_empty(),
+                "replaced turf must forget stale vis_contents"
+            );
+            let inst_holder = vm.world.contents.borrow().get(target_t0)[0];
+            assert_eq!(
+                vm.vis_contents_of(inst_holder).len(),
+                1,
+                "deferred vis_contents on installed movable must attach during commit"
+            );
+            pool::reset_for_test();
+        });
+    }
+
+    #[test]
+    fn lighting_span_coalescing_and_sliced_post_turf_commit() {
+        let tiles = vec![
+            tile_id(4, 2, 1),
+            tile_id(2, 2, 1),
+            tile_id(3, 2, 1),
+            tile_id(7, 2, 1),
+            tile_id(2, 2, 1), // duplicate
+            tile_id(1, 3, 1),
+            tile_id(2, 3, 1),
+            tile_id(1, 1, 2),
+        ];
+        let spans = crate::engine::lighting::bridge::handover_coalesce_spans(&tiles);
+        assert_eq!(spans, vec![(1, 2, 2, 4), (1, 2, 7, 7), (1, 3, 1, 2), (2, 1, 1, 1)]);
+    }
+
+    #[test]
+    fn baseturfs_rebase_matches_load_on_top_open_closed_helper_and_override() {
+        let extra = [
+            ("/turf/open/misc/asteroid/sand/beach", "/turf"),
+            ("/turf/open/water/beach", "/turf"),
+            ("/turf/closed/mineral/volcanic", "/turf"),
+            ("/turf/open/misc/asteroid/basalt", "/turf"),
+            ("/turf/open/floor/plating", "/turf"),
+            ("/turf/open/space", "/turf"),
+            ("/turf/open/lava/smooth", "/turf"),
+        ];
+        crate::runtime::with_custom_classes_vm(&extra, &[], |vm| {
+            let class_of = |vm: &crate::runtime::Vm<'_>, path: &str| -> u32 {
+                vm.class_paths.iter().position(|p| p == path).unwrap() as u32
+            };
+            let pad_sand = class_of(vm, "/turf/open/misc/asteroid/sand/beach");
+            let live_water = class_of(vm, "/turf/open/water/beach");
+            let live_rock = class_of(vm, "/turf/closed/mineral/volcanic");
+            let live_basalt = class_of(vm, "/turf/open/misc/asteroid/basalt");
+            let ruin_plating = class_of(vm, "/turf/open/floor/plating");
+            let space_turf = class_of(vm, "/turf/open/space");
+            let helper_lava = class_of(vm, "/turf/open/lava/smooth");
+
+            let string_lists_id = vm.lists().create(Vec::new(), false);
+            add_global(vm, "string_lists", Val { tag: LIST, data: string_lists_id });
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            let globals = vm.engine.handover.globals_map(&cx);
+            let pad_prefix = vec![pad_sand, pad_sand];
+            let mk_list = |classes: &[u32]| -> Val {
+                let vals: Vec<Val> = classes.iter().map(|&c| Val { tag: 0x0a, data: c }).collect();
+                Val { tag: LIST, data: vm.lists().create(vals, false) }
+            };
+            let read_classes = |v: Val| -> Vec<u32> {
+                vm.lists().with_positions(v.data, |items| {
+                    assert!(items.iter().all(|x| x.tag == 0x0a), "rebased baseturfs must keep turf tag 0x0a");
+                    items.iter().map(|x| x.data).collect()
+                })
+            };
+
+            // 1. Open live turf: [live_bt, live_type] replaces [pad_sand, pad_sand].
+            let cap_open = mk_list(&[pad_sand, pad_sand, ruin_plating]);
+            let res_open = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                Val { tag: 0x0a, data: live_basalt },
+                cap_open,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(read_classes(res_open), vec![live_basalt, live_water, ruin_plating]);
+            // Second call returns the exact same interned GLOB.string_lists entry!
+            let res_open2 = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                Val { tag: 0x0a, data: live_basalt },
+                cap_open,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(res_open, res_open2, "rebased baseturfs must intern via GLOB.string_lists");
+
+            // 2. Closed live turf: does NOT append live_rock, keeps only [live_basalt, ruin_plating].
+            let res_closed = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_rock),
+                Val { tag: 0x0a, data: live_basalt },
+                cap_open,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(read_classes(res_closed), vec![live_basalt, ruin_plating]);
+
+            // 3. baseturf_helper bottom insert: strips blacklisted space from live prefix and keeps helper bottom.
+            let cap_helper = mk_list(&[helper_lava, pad_sand, pad_sand, ruin_plating]);
+            let res_helper = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                mk_list(&[space_turf, live_basalt]),
+                cap_helper,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(read_classes(res_helper), vec![helper_lava, live_basalt, live_water, ruin_plating]);
+
+            // 4. Explicit .dmm override (no pad_prefix present): kept verbatim.
+            let cap_override = mk_list(&[helper_lava, ruin_plating]);
+            let res_override = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                Val { tag: 0x0a, data: live_basalt },
+                cap_override,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(res_override, cap_override);
+        });
+    }
+
+    #[test]
+    fn additive_multi_owner_demand_priority_eviction_pinning_and_cancel() {
+        let _guard = pool::test_lock();
+        let mk_entry = |key: &str, bytes: usize| pool::PoolEntry {
+            key: key.to_owned(),
+            doc_json: std::sync::Arc::from(vec![b'x'; bytes].into_boxed_slice()),
+            noop_offsets: Vec::new(),
+            bytes,
+            build_ms: 1.0,
+            capture_ms: 1.0,
+        };
+        let req = |key: &str, n: usize| {
+            (key.to_owned(), format!("/datum/map_template/ruin/{key}"), "beach".to_owned(), 2, n)
+        };
+
+        // 3 concurrent planets each request 2 copies of "bar" (prio 0) and 2 copies of "def_bar" (prio 1),
+        // plus one distinct near ruin each so round-robin + priority ordering is exercised.
+        pool::request_demand(vec![req("bar", 2), req("near_a", 1)], Some("p1|near".into()), 0);
+        pool::request_demand(vec![req("bar", 2), req("near_b", 1)], Some("p2|near".into()), 0);
+        pool::request_demand(vec![req("bar", 2), req("near_c", 1)], Some("p3|near".into()), 0);
+        pool::request_demand(vec![req("bar", 3), req("def_a", 1)], Some("p1|def".into()), 1);
+
+        // Priority 0 must build all 6 copies of "bar" + 3 distinct near ruins before ANY prio-1 item.
+        let mut prio0_keys: HashMap<String, usize> = HashMap::new();
+        for _ in 0..9 {
+            match pool::next_work(0) {
+                pool::NextWork::Build { item, is_demand } => {
+                    assert!(is_demand);
+                    assert_ne!(item.key, "def_a", "priority 1 must wait for priority 0");
+                    *prio0_keys.entry(item.key.clone()).or_default() += 1;
+                    assert!(pool::push_entry(mk_entry(&item.key, 1024)));
+                }
+                _ => panic!("expected priority-0 demand work"),
+            }
+        }
+        assert_eq!(prio0_keys.get("bar").copied(), Some(6), "3 owners x 2 copies must be additive");
+        assert_eq!(prio0_keys.get("near_a").copied(), Some(1));
+        assert_eq!(prio0_keys.get("near_b").copied(), Some(1));
+        assert_eq!(prio0_keys.get("near_c").copied(), Some(1));
+
+        // Next work must now move to priority 1 ("bar" #7..#9 and "def_a").
+        let mut prio1_seen_def_a = false;
+        for _ in 0..4 {
+            match pool::next_work(0) {
+                pool::NextWork::Build { item, is_demand } => {
+                    assert!(is_demand);
+                    if item.key == "def_a" {
+                        prio1_seen_def_a = true;
+                    }
+                    assert!(pool::push_entry(mk_entry(&item.key, 1024)));
+                }
+                _ => panic!("expected priority-1 demand work"),
+            }
+        }
+        assert!(prio1_seen_def_a);
+        assert_eq!(pool::count_for("bar"), 9);
+        assert!(matches!(pool::next_work(0), pool::NextWork::Idle));
+
+        // Eviction pinning: push a cold un-demanded 6 MiB entry under an 8 MiB cap, then push a
+        // demanded 4 MiB entry; the cold entry must be evicted instead of pinned demanded keys.
+        pool::configure(Some(8 * 1024 * 1024));
+        assert!(pool::push_entry(mk_entry("cold_junk", 6 * 1024 * 1024)));
+        assert_eq!(pool::count_for("cold_junk"), 1);
+        assert!(pool::push_entry(mk_entry("hot_incoming", 4 * 1024 * 1024)));
+        assert_eq!(pool::count_for("cold_junk"), 0, "unpinned cold entry must be evicted first");
+        assert_eq!(pool::count_for("bar"), 9, "pinned demanded entries must survive eviction");
+
+        // Consume and cancel release ownership cleanly.
+        assert!(pool::consume_demand("p1|near", "bar"));
+        assert!(pool::consume_demand("p1|near", "bar"));
+        assert!(!pool::consume_demand("p1|near", "bar"));
+        assert_eq!(pool::cancel_owner("p1|def"), 4);
+        assert_eq!(pool::cancel_owner("p1|def"), 0);
+        let st = pool::stats();
+        assert_eq!(st.active_owners, 3);
+        pool::reset_for_test();
     }
 }
