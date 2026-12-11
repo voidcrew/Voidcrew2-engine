@@ -624,6 +624,7 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         server.resync_view(vm, conn_far, view_far);
         server.flush_vm_object_deltas(vm);
         server.flush_vis_contents(vm);
+        vm.world.enable_journal();
 
         // Place an old movable + stale vis_contents on site A (6,6,2) so Client 0 holds them before install.
         let f = vm.standalone_frame(Val::null(), 0);
@@ -752,12 +753,14 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         assert!(server.dm_vis.contains_key(&a_obj), "new movable dm_vis published on commit");
         assert!(!server.clients[1].held_by_object.contains_key(&a_obj), "far client does not hold site A object");
 
-        // Install Site B at (30,30,2), far from BOTH clients -> must stay deferred in pending_objects!
+        // Install Site B at (30,30,2), far from BOTH clients -> plain objects stay deferred in
+        // pending_objects and neither client holds Site B yet.
         install_at(30, 30, &mut server);
         let b2_obj = vm.world.contents.borrow().get(tile_id(30, 30, 2))[0];
         let b2_vis = vm.world.contents.borrow().get(tile_id(31, 30, 2))[0];
-        assert!(server.pending_objects.contains(b2_obj), "unviewed installed ruin object stays spatially deferred");
-        assert!(server.pending_objects.contains(b2_vis), "unviewed installed ruin vis child stays spatially deferred");
+        assert!(server.pending_objects.contains(b2_vis), "unviewed non-holder ruin object stays spatially deferred");
+        assert!(!server.clients[0].held_by_object.contains_key(&b2_obj), "client 0 does not hold far site B");
+        assert!(!server.clients[1].held_by_object.contains_key(&b2_obj), "client 1 does not hold far site B before arrival");
 
         // Walk Client 1 into Site B -> both objects materialize and appear in Client 1's held objects!
         let visit_b = ViewTarget {
@@ -767,7 +770,7 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         server.resync_view(vm, conn_far, visit_b);
         server.flush_vm_object_deltas(vm);
         server.flush_vis_contents(vm);
-        assert!(!server.pending_objects.contains(b2_obj), "site B object resolved when client walks in");
+        assert!(!server.pending_objects.contains(b2_vis), "site B object resolved when client walks in");
         assert!(server.clients[1].held_by_object.contains_key(&b2_obj), "late-arriving client sees site B object");
         assert!(server.clients[1].held_by_object.contains_key(&b2_vis), "late-arriving client sees site B vis child");
 
