@@ -34,6 +34,7 @@ fn with_tiles(test: impl FnOnce(&mut Vm<'_>, &TileMap, Proto)) {
             world.next_object_creation.clone(),
         );
         map.listener_fields.push(listener);
+        map.adj_fields.push(air);
         let tiles=Rc::new(map);
         tiles.resize_xy(WIDTH, HEIGHT);
         tiles.grow_z(1, proto);

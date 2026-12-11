@@ -653,6 +653,7 @@ pub(crate) struct Lists<'a> {
     pub(crate) assoc_only: &'a PhaseCell<IdBits>,
     pub(crate) native_adj: &'a PhaseCell<IdBits>,
     pub(crate) native_adj_tainted_z: &'a PhaseCell<IdBits>,
+    pub(crate) native_adj_tainted_tiles: &'a PhaseCell<HashMap<u16, HashSet<u32>>>,
     pub(crate) native_adj_all_tainted: &'a std::cell::Cell<bool>,
     /// Lazy multiplicity index for large non-`assoc_only` lists.
     pub(crate) pos_index: &'a PhaseCell<HashMap<u32, PosIndex>>,
@@ -1253,13 +1254,21 @@ impl Lists<'_> {
             return;
         }
         self.native_adj.borrow_mut().remove(id);
-        let z = self.items.try_borrow().ok().and_then(|rows| {
+        let first_tile = self.items.try_borrow().ok().and_then(|rows| {
             let first = rows.get(id as usize)?.first().copied()?;
-            (first.tag == 0x29 && crate::engine::tiles::is_tile(first.data))
-                .then(|| crate::engine::tiles::tile_xyz(first.data).2)
+            (first.tag == 0x29 && crate::engine::tiles::is_tile(first.data)).then_some(first.data)
         });
-        if let Some(z) = z {
+        if let Some(tile) = first_tile {
+            let (fx, fy, z) = crate::engine::tiles::tile_xyz(tile);
             self.native_adj_tainted_z.borrow_mut().insert(u32::from(z));
+            let mut map = self.native_adj_tainted_tiles.borrow_mut();
+            let set = map.entry(z).or_default();
+            // Native horizontal adj lists hold cardinal same-Z neighbors of their
+            // owner tile, so the owner is one of the <=4 cardinal neighbors of `first`.
+            if fx > 1 { set.insert(crate::engine::tiles::tile_id(fx - 1, fy, z)); }
+            if fx < 1024 { set.insert(crate::engine::tiles::tile_id(fx + 1, fy, z)); }
+            if fy > 1 { set.insert(crate::engine::tiles::tile_id(fx, fy - 1, z)); }
+            if fy < 1024 { set.insert(crate::engine::tiles::tile_id(fx, fy + 1, z)); }
         } else {
             self.native_adj_all_tainted.set(true);
         }
@@ -1268,6 +1277,16 @@ impl Lists<'_> {
     pub(crate) fn native_adj_clean_z(&self, z: u16) -> bool {
         !self.native_adj_all_tainted.get()
             && !self.native_adj_tainted_z.borrow().contains(u32::from(z))
+    }
+
+    pub(crate) fn native_adj_tainted_tiles_in(&self, rect: crate::engine::level::Rect, out: &mut Vec<u32>) {
+        let map = self.native_adj_tainted_tiles.borrow();
+        let Some(set) = map.get(&rect.z) else { return };
+        for &id in set {
+            if rect.contains(id) {
+                out.push(id);
+            }
+        }
     }
 
     /// Batch-allocate horizontal `atmos_adjacent_turfs` lists (`1..=4` distinct tile
@@ -2132,6 +2151,7 @@ impl WorldState {
             assoc_only: &self.assoc_only,
             native_adj: &self.native_adj,
             native_adj_tainted_z: &self.native_adj_tainted_z,
+            native_adj_tainted_tiles: &self.native_adj_tainted_tiles,
             native_adj_all_tainted: &self.native_adj_all_tainted,
             pos_index: &self.pos_index,
             args_lists: &self.args_lists,

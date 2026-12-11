@@ -1318,5 +1318,33 @@ fn bulk_commit_with_bound_adj_matches_scalar_and_unlinks_cross_z() {
         level::release(vm, 1, 1, 1, 35, 35, proto).unwrap();
         let after = vm.heap().get(t_z2, adj_field).unwrap();
         assert!(!vm.lists().contains(after.data, Val::object(t_z1)));
+
+        // Also test a freshly assigned custom vertical adj list on z=2 after
+        // unrelated non-adj fields tainted level_only_horizontal_adj.
+        let t2_b = tile_id(5, 5, 2);
+        let t1_b = tile_id(5, 5, 1);
+        let unrelated = vm.alloc_name("planet_river");
+        vm.heap().set(tile_id(10, 10, 2), unrelated, Val::num(1.));
+        let custom_list = Val { tag: 0x28, data: vm.lists().create(Vec::new(), false) };
+        vm.lists().set(custom_list.data, Val::object(t1_b), Val::num(1.));
+        vm.heap().set(t2_b, adj_field, custom_list);
+        assert_eq!(
+            call(vm, "rd_region_released", &[
+                Val::num(1.), Val::num(1.), Val::num(1.), Val::num(35.), Val::num(35.),
+                Val { tag: 10, data: proto.class }, Val::object(proto.area),
+            ]).unwrap(),
+            Val::num(0.),
+            "sparse vertical_adj_index must detect custom vertical adj link on z+1"
+        );
+        level::release(vm, 1, 1, 1, 35, 35, proto).unwrap();
+        assert!(!vm.lists().contains(custom_list.data, Val::object(t1_b)));
+        assert_eq!(
+            call(vm, "rd_region_released", &[
+                Val::num(1.), Val::num(1.), Val::num(1.), Val::num(35.), Val::num(35.),
+                Val { tag: 10, data: proto.class }, Val::object(proto.area),
+            ]).unwrap(),
+            Val::num(1.),
+            "sparse vertical_adj_index must certify clean once vertical link is unlinked"
+        );
     });
 }

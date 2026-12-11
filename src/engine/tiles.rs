@@ -218,6 +218,7 @@ struct Level {
     chunk_movables: HashMap<u16, u32>,
     live_tiles: u32,
     only_native_horizontal_fields: bool,
+    custom_adj_tiles: std::collections::HashSet<u32>,
 }
 
 impl Level {
@@ -278,6 +279,7 @@ impl Level {
             chunk_movables: HashMap::new(),
             live_tiles: if proto.class != DELETED_CLASS { cells } else { 0 },
             only_native_horizontal_fields: true,
+            custom_adj_tiles: std::collections::HashSet::new(),
         }
     }
 
@@ -627,6 +629,7 @@ pub(crate) struct TileMap {
     pub(crate) certified: super::level::certify::Registry,
     pub(crate) bindings: Rc<Bindings>,
     pub(crate) listener_fields: Vec<u32>,
+    pub(crate) adj_fields: Vec<u32>,
     pub(crate) band_watch: Rc<crate::engine::level::bands::Watch>,
     images: PhaseCell<Vec<ImageRow>>,
     has_installed_looks: Counter<bool>,
@@ -678,6 +681,7 @@ impl TileMap {
             borrowed: Default::default(),
             bindings: Rc::default(),
             listener_fields: Vec::new(),
+            adj_fields: Vec::new(),
             width: Counter::new(0),
             height: Counter::new(0),
             levels: PhaseCell::default(),
@@ -1085,6 +1089,7 @@ impl TileMap {
         if !level.listeners.is_empty() {
             for &f in &self.listener_fields {level.listeners.remove(&(id,f));}
         }
+        level.custom_adj_tiles.remove(&id);
         self.counts.borrow_mut().clear_vars_memo(id);
         let old = level.cell(id);
         let old_class = level.class(id);
@@ -1275,6 +1280,17 @@ impl TileMap {
         level.only_native_horizontal_fields && lists_clean
     }
 
+    pub(crate) fn custom_adj_tiles_in(&self, rect: Rect, out: &mut Vec<u32>) {
+        let Some(zi) = rect.z.checked_sub(1).map(usize::from) else { return };
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(zi) else { return };
+        for &id in &level.custom_adj_tiles {
+            if rect.contains(id) {
+                out.push(id);
+            }
+        }
+    }
+
     pub(crate) fn has_no_own_fields(&self, id: u32) -> bool {
         let Some(zi) = self.level(id) else { return true };
         let levels = self.levels.borrow();
@@ -1301,7 +1317,10 @@ impl TileMap {
         }
         let col = first_member.column;
         for m in fields.iter().flatten() {
-            if self.field_flag(m.field) != 0 || self.listener_fields.contains(&m.field) {
+            if self.field_flag(m.field) != 0
+                || self.listener_fields.contains(&m.field)
+                || self.adj_fields.contains(&m.field)
+            {
                 return false;
             }
         }
@@ -1615,6 +1634,13 @@ impl TileMap {
         if self.listener_fields.contains(&field) {
             if v.tag == 0x28 {level.listeners.insert((id,field));} else {level.listeners.remove(&(id,field));}
         }
+        if self.adj_fields.contains(&field) {
+            if v.tag == 0x28 {
+                level.custom_adj_tiles.insert(id);
+            } else {
+                level.custom_adj_tiles.remove(&id);
+            }
+        }
         let flag = self.field_flag(field);
         let mut cell = level.cell(id);
         let flags = (cell.flags & !flag) | F_OWN | if v.truthy() { flag } else { 0 };
@@ -1635,6 +1661,7 @@ impl TileMap {
         let old = m.and_then(|m| self.bindings.take(id, m))
             .or_else(|| level.fields.get_mut(&id)?.remove_detached(field))?;
         if self.listener_fields.contains(&field) {level.listeners.remove(&(id,field));}
+        if self.adj_fields.contains(&field) {level.custom_adj_tiles.remove(&id);}
         self.replace_reference(id, Some(old), None);
         let mut cell = level.cell(id);
         if level.fields.get(&id).is_some_and(|f| f.len() == 0) {
@@ -2085,6 +2112,9 @@ impl TileMap {
                 if !level.listeners.is_empty() {
                     let removed=Self::listeners(level,rect).collect::<Vec<_>>();
                     for key in removed {level.listeners.remove(&key);}
+                }
+                if !level.custom_adj_tiles.is_empty() {
+                    level.custom_adj_tiles.retain(|&id| !rect.contains(id));
                 }
                 clear_keys(&mut level.creation,rect,n);
                 clear_keys(&mut level.arrivals,rect,n);
