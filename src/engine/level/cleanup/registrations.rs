@@ -283,7 +283,7 @@ impl Index {
         }
         let owner = Some(listener_id);
         let can_apply_in_place = listener_id < self.objects
-            && self.scan.as_ref().and_then(|s| s.owner) != Some(owner)
+            && self.scan.as_ref().and_then(|s| s.owner) != owner
             && self.by_owner.contains_key(&owner)
             && {
                 let journal = self.journal.changes.borrow();

@@ -962,7 +962,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let Ok(roots) = vm.active_and_transient_roots(cx.frame) else {
         return done_empty(cx, r.y + r.h);
     };
-    let range_members_guard = vm.world.range_members.borrow();
+    let range_members: HashSet<u32> = vm.world.range_members.borrow().iter().copied().collect();
     let walk_refs: HashSet<u32> = {
         let walks = vm.lifecycle.walks.borrow();
         let mut set = HashSet::with_capacity(walks.len() * 2);
@@ -1067,7 +1067,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             id,
                             &counts,
                             &roots,
-                            &range_members_guard,
+                            &range_members,
                             &walk_refs,
                             &filter_owners,
                             &mut own,
@@ -1090,8 +1090,6 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
         }
     }
-    drop(range_members_guard);
-
     // Detach safe external singleton listeners BEFORE tombstoning the movables so
     // `lists.key(Val::object(id))` still observes each object's live class rank.
     if !remove_from_sigprocs.is_empty() {

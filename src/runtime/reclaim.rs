@@ -1959,10 +1959,16 @@ mod tests {
 
     #[test]
     fn parallel_scan_populates_field_pages_for_subsequent_scans() {
-        with_vm(|vm| {
+        with_test_vm(|vm| {
+            let made = |vm: &Vm<'_>, s: &str| {
+                vm.exec.cur_proc.set(0);
+                let id = vm.alloc_string(s.into());
+                vm.exec.cur_proc.set(usize::MAX);
+                id
+            };
             let held = made(vm, "field_page_cache: held");
             let field = vm.alloc_name("name");
-            let obj = vm.alloc_object(0);
+            let obj = vm.heap().alloc(0, &[]);
             vm.heap().set(obj, field, Val { tag: 0x06, data: held });
 
             // First scan with SkipClean walks and populates field pages in place.

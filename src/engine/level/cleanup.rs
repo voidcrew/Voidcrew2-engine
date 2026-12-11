@@ -102,7 +102,7 @@ struct EvalCx<'a> {
     items: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Positions>>,
     assoc: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Assoc>>,
     alists: std::cell::Ref<'a, HashSet<u32>>,
-    native_adj: std::cell::Ref<'a, crate::runtime::id_pages::IdBits>,
+    native_adj: std::cell::Ref<'a, crate::IdBits>,
     counts: std::cell::Ref<'a, crate::runtime::refcount::RefCounts>,
     scratch: Vec<(u32, Val)>,
     suppressed_holders: Vec<u32>,

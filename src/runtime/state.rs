@@ -345,7 +345,7 @@ pub(crate) struct WorldState {
     /// `boundary_air` scans cannot skip mutated neighbor levels.
     pub(crate) native_adj: PhaseCell<super::id_pages::IdBits>,
     pub(crate) native_adj_tainted_z: PhaseCell<super::id_pages::IdBits>,
-    pub(crate) native_adj_tainted_tiles: PhaseCell<HashMap<u16, HashSet<u32>>>,
+    pub(crate) native_adj_tainted_tiles: PhaseCell<HashMap<u16, std::collections::HashSet<u32>>>,
     pub(crate) native_adj_all_tainted: Cell<bool>,
     /// Lazy multiplicity index for large non-`assoc_only` lists so associative writes
     /// and membership queries stay O(1) even after mixed writes or hard-delete scrubs.
