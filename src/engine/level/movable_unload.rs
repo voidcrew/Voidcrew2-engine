@@ -263,14 +263,14 @@ impl MovableSchema {
         }
         let expand_cleanable = !crate::engine::rustdream_disabled("movable_bulk_fast")
             && !crate::engine::rustdream_disabled("movable_bulk_expand");
-        if expand_cleanable
-            && let Some(c) = vm
-                .class_paths
-                .iter()
-                .position(|p| p == "/datum/element/connect_loc")
-            && vm.destructor(c).is_none()
-        {
-            safe_signal_elements.insert(c as u32);
+        if expand_cleanable {
+            for &path in &["/datum/element/connect_loc", "/datum/element/swabable"] {
+                if let Some(c) = vm.class_paths.iter().position(|p| p == path)
+                    && vm.destructor(c).is_none()
+                {
+                    safe_signal_elements.insert(c as u32);
+                }
+            }
         }
         let beauty_class = if expand_cleanable {
             vm.class_paths
@@ -1062,7 +1062,7 @@ fn lookup_key(vm: &Vm, list_id: u32, name: &str) -> Option<Val> {
 }
 
 pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), String> {
-    validate_probe_report_inner(vm, report, is_ctor, false, false, false)
+    validate_probe_report_inner(vm, report, is_ctor, false, false, false, false)
 }
 
 fn validate_probe_report_inner(
@@ -1072,6 +1072,7 @@ fn validate_probe_report_inner(
     allow_safe_signals: bool,
     allow_beauty: bool,
     allow_connect_loc: bool,
+    allow_expand_elements: bool,
 ) -> Result<(), String> {
     let kind = if is_ctor { "ctor" } else { "dtor" };
     if report.tag != 0x28 || !vm.lists().is_live(report.data) {
@@ -1151,6 +1152,21 @@ fn validate_probe_report_inner(
             {
                 continue;
             }
+            if allow_expand_elements
+                && ((target == "/datum/element/contextual_screentip_tools"
+                    && member == "tool_behaviors")
+                    || (target == "/datum/element/swabable"
+                        && matches!(
+                            member.as_str(),
+                            "_signal_procs"
+                                | "cell_line_define"
+                                | "virus_define"
+                                | "cell_line_amount"
+                                | "virus_chance"
+                        )))
+            {
+                continue;
+            }
         }
         if !is_ctor {
             if target == "/list"
@@ -1190,6 +1206,12 @@ fn validate_probe_report_inner(
             if allow_connect_loc
                 && ((target == "/datum/element/connect_loc" && member == "_signal_procs")
                     || (target.starts_with("/turf/") && member == "_listen_lookup"))
+            {
+                continue;
+            }
+            if allow_expand_elements
+                && target == "/datum/element/swabable"
+                && member == "_signal_procs"
             {
                 continue;
             }
@@ -1239,14 +1261,30 @@ pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let dtor = lookup_key(vm, claim.data, "dtor_probe").unwrap_or_else(Val::null);
         let allow_safe_signals = !crate::engine::rustdream_disabled("movable_bulk_fast")
             && lookup_key(vm, claim.data, "allow_safe_signals").is_some_and(|v| v.truthy());
-        let allow_beauty = allow_safe_signals
-            && !crate::engine::rustdream_disabled("movable_bulk_expand")
+        let allow_expand_elements = allow_safe_signals
+            && !crate::engine::rustdream_disabled("movable_bulk_expand");
+        let allow_beauty = allow_expand_elements
             && lookup_key(vm, claim.data, "allow_beauty").is_some_and(|v| v.truthy());
-        let allow_connect_loc = allow_safe_signals
-            && !crate::engine::rustdream_disabled("movable_bulk_expand")
+        let allow_connect_loc = allow_expand_elements
             && lookup_key(vm, claim.data, "allow_connect_loc").is_some_and(|v| v.truthy());
-        validate_probe_report_inner(vm, ctor, true, allow_safe_signals, allow_beauty, allow_connect_loc)?;
-        validate_probe_report_inner(vm, dtor, false, allow_safe_signals, allow_beauty, allow_connect_loc)?;
+        validate_probe_report_inner(
+            vm,
+            ctor,
+            true,
+            allow_safe_signals,
+            allow_beauty,
+            allow_connect_loc,
+            allow_expand_elements,
+        )?;
+        validate_probe_report_inner(
+            vm,
+            dtor,
+            false,
+            allow_safe_signals,
+            allow_beauty,
+            allow_connect_loc,
+            allow_expand_elements,
+        )?;
         Ok(planet_only)
     });
     match verdict {
@@ -1801,8 +1839,8 @@ mod tests {
                 ("/list", "list", "/datum/proc/RegisterSignal", 33),
                 ("/list", "list", "/datum/element/beauty/Attach", 37),
             ]);
-            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, false, false).is_err());
-            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, true, false).is_ok());
+            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, false, false, false).is_err());
+            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, true, false, true).is_ok());
 
             let dtor_beauty = make_report(&[
                 ("/datum/element/beauty", "_signal_procs", "/datum/proc/UnregisterSignal", 42),
@@ -1810,8 +1848,8 @@ mod tests {
                 ("/list", "list", "/atom/movable/proc/lose_area_sensitivity", 1063),
                 ("/list", "list", "/proc/rd_clear_signal_refs", 161),
             ]);
-            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, false, false).is_err());
-            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, true, false).is_ok());
+            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, false, false, false).is_err());
+            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, true, false, true).is_ok());
 
             let ctor_connect = make_report(&[
                 ("/datum/element/connect_loc", "connections", "/datum/element/connect_loc/Attach", 15),
@@ -1819,16 +1857,33 @@ mod tests {
                 ("/turf/open/floor/iron", "_listen_lookup", "/datum/proc/RegisterSignal", 36),
                 ("/list", "list", "/datum/proc/RegisterSignal", 36),
             ]);
-            assert!(validate_probe_report_inner(vm, ctor_connect, true, true, true, false).is_err());
-            assert!(validate_probe_report_inner(vm, ctor_connect, true, true, true, true).is_ok());
+            assert!(validate_probe_report_inner(vm, ctor_connect, true, true, true, false, true).is_err());
+            assert!(validate_probe_report_inner(vm, ctor_connect, true, true, true, true, true).is_ok());
 
             let dtor_connect = make_report(&[
                 ("/datum/element/connect_loc", "_signal_procs", "/datum/proc/UnregisterSignal", 27),
                 ("/turf/open/floor/iron", "_listen_lookup", "/datum/proc/_clear_signal_refs", 112),
                 ("/list", "list", "/datum/proc/_clear_signal_refs", 112),
             ]);
-            assert!(validate_probe_report_inner(vm, dtor_connect, false, true, true, false).is_err());
-            assert!(validate_probe_report_inner(vm, dtor_connect, false, true, true, true).is_ok());
+            assert!(validate_probe_report_inner(vm, dtor_connect, false, true, true, false, true).is_err());
+            assert!(validate_probe_report_inner(vm, dtor_connect, false, true, true, true, true).is_ok());
+
+            let ctor_swab_tools = make_report(&[
+                ("/datum/element/contextual_screentip_tools", "tool_behaviors", "/datum/element/contextual_screentip_tools/Attach", 16),
+                ("/datum/element/swabable", "cell_line_define", "/datum/element/swabable/Attach", 26),
+                ("/datum/element/swabable", "virus_define", "/datum/element/swabable/Attach", 27),
+                ("/datum/element/swabable", "cell_line_amount", "/datum/element/swabable/Attach", 28),
+                ("/datum/element/swabable", "virus_chance", "/datum/element/swabable/Attach", 29),
+                ("/datum/element/swabable", "_signal_procs", "/datum/proc/RegisterSignal", 33),
+            ]);
+            assert!(validate_probe_report_inner(vm, ctor_swab_tools, true, true, false, false, false).is_err());
+            assert!(validate_probe_report_inner(vm, ctor_swab_tools, true, true, false, false, true).is_ok());
+
+            let dtor_swab = make_report(&[
+                ("/datum/element/swabable", "_signal_procs", "/datum/proc/UnregisterSignal", 36),
+            ]);
+            assert!(validate_probe_report_inner(vm, dtor_swab, false, true, false, false, false).is_err());
+            assert!(validate_probe_report_inner(vm, dtor_swab, false, true, false, false, true).is_ok());
         });
     }
 }
