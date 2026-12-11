@@ -1259,12 +1259,15 @@ fn build_coa(
     let gname = s0.get(1)?.as_str()?;
     let gslot = s0.get(2)?.as_u64()? as usize;
 
-    // 0. Lazy DM-constructed global singleton tables (orion_events, standard_outfit_options).
+    // 0. Lazy DM-constructed global singleton tables (orion_events, standard_outfit_options, RPD recipes).
     if gname == "orion_events" && (steps.len() == 1 || steps.len() == 2) {
         return Some(json!({"kind": "orion_events"}));
     }
     if gname == "standard_outfit_options" && (steps.len() == 1 || steps.len() == 2) {
         return Some(json!({"kind": "chameleon_outfits"}));
+    }
+    if matches!(gname, "first_atmos" | "first_disposal" | "first_transit") && steps.len() == 1 {
+        return Some(json!({"kind": "rpd_pipe_recipes"}));
     }
 
     // 1. Direct static global pure-constant list or image (e.g. proc-local var/static/list/..., atvcover)
@@ -3958,6 +3961,16 @@ fn validate_and_resolve(
                     }
                     if !allow_dm_coa_pending && rules.strict {
                         summary.refuse("missing_chameleon_outfits");
+                    }
+                    coa_handled.insert(i);
+                }
+                Some("rpd_pipe_recipes") => {
+                    summary.missing_rpd_pipe_recipes = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_rpd_pipe_recipes");
                     }
                     coa_handled.insert(i);
                 }

@@ -245,6 +245,7 @@ pub(super) struct ValidationSummary {
     pub(super) missing_fantasy_affixes: bool,
     pub(super) missing_orion_events: bool,
     pub(super) missing_chameleon_outfits: bool,
+    pub(super) missing_rpd_pipe_recipes: bool,
     pub(super) missing_radio_frequencies: BTreeSet<String>,
     pub(super) missing_human_npc_singletons: BTreeSet<String>,
     pub(super) missing_elements: Vec<Value>,
@@ -271,6 +272,7 @@ impl ValidationSummary {
             || self.missing_fantasy_affixes
             || self.missing_orion_events
             || self.missing_chameleon_outfits
+            || self.missing_rpd_pipe_recipes
             || !self.missing_radio_frequencies.is_empty()
             || !self.missing_human_npc_singletons.is_empty()
             || !self.missing_elements.is_empty()
@@ -300,6 +302,7 @@ impl ValidationSummary {
                 "fantasy_affixes": self.missing_fantasy_affixes,
                 "orion_events": self.missing_orion_events,
                 "chameleon_outfits": self.missing_chameleon_outfits,
+                "rpd_pipe_recipes": self.missing_rpd_pipe_recipes,
                 "radio_frequencies": self.missing_radio_frequencies.iter().cloned().collect::<Vec<_>>(),
                 "human_npc_singletons": self.missing_human_npc_singletons.iter().cloned().collect::<Vec<_>>(),
                 "elements": self.missing_elements,
@@ -358,6 +361,7 @@ impl ValidationSummary {
                 ("fantasy_affixes", api::make_num(if self.missing_fantasy_affixes { 1.0 } else { 0.0 })),
                 ("orion_events", api::make_num(if self.missing_orion_events { 1.0 } else { 0.0 })),
                 ("chameleon_outfits", api::make_num(if self.missing_chameleon_outfits { 1.0 } else { 0.0 })),
+                ("rpd_pipe_recipes", api::make_num(if self.missing_rpd_pipe_recipes { 1.0 } else { 0.0 })),
                 ("radio_frequencies", api::make_list(cx, &radio_frequencies)),
                 ("human_npc_singletons", api::make_list(cx, &human_npc_singletons)),
                 ("elements", api::make_list(cx, &elements)),
