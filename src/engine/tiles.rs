@@ -737,11 +737,17 @@ impl TileMap {
             level.reserve_births(1, 1, self.width.get(), self.height.get(), self);
             levels.push(level);
         }
+        if self.see_through.active() {
+            self.see_through.bump();
+        }
     }
     // Callers unlink removed cells (and their counted edges and movables) first.
     pub(crate) fn truncate_z(&self, depth: u16) {
         self.band_watch.resize();
         self.levels.borrow_mut().truncate(depth as usize);
+        if self.see_through.active() {
+            self.see_through.bump();
+        }
     }
 
     pub(crate) fn truncate_z_defer(&self, depth: u16, jobs: &crate::engine::jobs::JobSystem) {
@@ -752,6 +758,9 @@ impl TileMap {
             levels.drain(keep..).collect()
         };
         if !dropped.is_empty() {
+            if self.see_through.active() {
+                self.see_through.bump();
+            }
             jobs.defer_drop(dropped);
         }
     }
@@ -812,6 +821,9 @@ impl TileMap {
                 }
             }
         }
+        if self.see_through.active() {
+            self.see_through.bump();
+        }
     }
     pub(crate) fn compact_chunks(&self) {
         for level in self.levels.borrow_mut().iter_mut() {
@@ -825,6 +837,218 @@ impl TileMap {
             return false;
         };
         level.classes.ids.iter().chain(level.classes.overflow.values()).any(|&c| matches(c))
+    }
+
+    /// Cheap negative test: does 0-based level `z0` have any registered
+    /// native see-through class in its palette?
+    pub(crate) fn level_may_have_see_through(&self, z0: u16) -> bool {
+        if !self.see_through.active() {
+            return false;
+        }
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(usize::from(z0)) else {
+            return false;
+        };
+        let st = self.see_through.classes_ref();
+        let is_st = |c: u32| st.get(c as usize).copied().unwrap_or(false);
+        level.classes.ids.iter().any(|&c| is_st(c))
+            || (!level.classes.overflow.is_empty()
+                && level.classes.overflow.values().any(|&c| is_st(c)))
+    }
+
+    /// Compute the 0-based bounding box `(min_px, min_py, max_px_excl, max_py_excl)`
+    /// of cells inside `[ox, x_end) x [oy, y_end)` on 0-based level `z0` that are
+    /// projected down by native see-through (either directly see-through or
+    /// 8-adjacent to a see-through tile on `z0`, including a 1-tile ring outside
+    /// `[ox, x_end) x [oy, y_end)` for border holders).
+    /// Uniform 16x16 chunks are handled in O(1) and dense 16x16 chunks are
+    /// cached as 16-row `u16` bitmasks keyed on `(z0, cx, cy)` (invalidated by
+    /// `see_through.generation()`). Returns `(projected_bounds, tiles_scanned)`.
+    pub(crate) fn see_through_projected_bounds(
+        &self,
+        z0: u16,
+        ox: u16,
+        oy: u16,
+        x_end: u16,
+        y_end: u16,
+        width: u16,
+        height: u16,
+        dense_chunk_masks: &mut std::collections::HashMap<(u16, u16, u16), Option<[u16; 16]>>,
+    ) -> (Option<(u16, u16, u16, u16)>, usize) {
+        if !self.see_through.active() || ox >= x_end || oy >= y_end || width == 0 || height == 0 {
+            return (None, 0);
+        }
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(usize::from(z0)) else {
+            return (None, 0);
+        };
+        let st = self.see_through.classes_ref();
+        let is_st_class = |c: u32| st.get(c as usize).copied().unwrap_or(false);
+        let scan_x0 = ox.saturating_sub(1);
+        let scan_y0 = oy.saturating_sub(1);
+        let scan_x1 = x_end.saturating_add(1).min(width);
+        let scan_y1 = y_end.saturating_add(1).min(height);
+        if scan_x0 >= scan_x1 || scan_y0 >= scan_y1 {
+            return (None, 0);
+        }
+        let mut min_x = u16::MAX;
+        let mut min_y = u16::MAX;
+        let mut max_x_excl = 0u16;
+        let mut max_y_excl = 0u16;
+        let mut add_rect = |lx0: u16, ly0: u16, lx1: u16, ly1: u16| {
+            let px0 = lx0.saturating_sub(1).max(ox);
+            let py0 = ly0.saturating_sub(1).max(oy);
+            let px1 = lx1.saturating_add(1).min(x_end);
+            let py1 = ly1.saturating_add(1).min(y_end);
+            if px0 < px1 && py0 < py1 {
+                min_x = min_x.min(px0);
+                min_y = min_y.min(py0);
+                max_x_excl = max_x_excl.max(px1);
+                max_y_excl = max_y_excl.max(py1);
+            }
+        };
+        let mut scanned = 0usize;
+        let cx0 = scan_x0 >> 4;
+        let cy0 = scan_y0 >> 4;
+        let cx1 = (scan_x1 - 1) >> 4;
+        let cy1 = (scan_y1 - 1) >> 4;
+        let uniform_class = level.uniform.class;
+        for cy in cy0..=cy1 {
+            let chunk_y0 = cy << 4;
+            let chunk_y1 = ((cy + 1) << 4).min(height);
+            let ry0 = chunk_y0.max(scan_y0);
+            let ry1 = chunk_y1.min(scan_y1);
+            for cx in cx0..=cx1 {
+                let chunk_x0 = cx << 4;
+                let chunk_x1 = ((cx + 1) << 4).min(width);
+                let rx0 = chunk_x0.max(scan_x0);
+                let rx1 = chunk_x1.min(scan_x1);
+                let key = cy * 64 + cx;
+                match level.chunks.get(key) {
+                    None => {
+                        if uniform_class != u16::MAX {
+                            if is_st_class(level.classes.ids[usize::from(uniform_class)]) {
+                                add_rect(rx0, ry0, rx1, ry1);
+                            }
+                        } else {
+                            for y in ry0..ry1 {
+                                for x in rx0..rx1 {
+                                    scanned += 1;
+                                    let c = level.classes.decode(tile_id(x + 1, y + 1, z0 + 1), u16::MAX);
+                                    if is_st_class(c) {
+                                        add_rect(x, y, x + 1, y + 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Chunk::Uniform(cell)) => {
+                        if cell.class != u16::MAX {
+                            if is_st_class(level.classes.ids[usize::from(cell.class)]) {
+                                add_rect(rx0, ry0, rx1, ry1);
+                            }
+                        } else {
+                            for y in ry0..ry1 {
+                                for x in rx0..rx1 {
+                                    scanned += 1;
+                                    let c = level.classes.decode(tile_id(x + 1, y + 1, z0 + 1), u16::MAX);
+                                    if is_st_class(c) {
+                                        add_rect(x, y, x + 1, y + 1);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Some(Chunk::Dense(cells)) => {
+                        let mask = if let Some(&cached) = dense_chunk_masks.get(&(z0, cx, cy)) {
+                            cached
+                        } else {
+                            let mut rows = [0u16; 16];
+                            let mut any = false;
+                            for y in chunk_y0..chunk_y1 {
+                                let ly = usize::from(y & 15);
+                                let row_off = ly << 4;
+                                let mut bits = 0u16;
+                                for x in chunk_x0..chunk_x1 {
+                                    scanned += 1;
+                                    let lx = usize::from(x & 15);
+                                    let cls_idx = cells[row_off | lx].class;
+                                    let c = if cls_idx == u16::MAX {
+                                        level.classes.decode(tile_id(x + 1, y + 1, z0 + 1), u16::MAX)
+                                    } else {
+                                        level.classes.ids[usize::from(cls_idx)]
+                                    };
+                                    if is_st_class(c) {
+                                        bits |= 1u16 << lx;
+                                    }
+                                }
+                                if bits != 0 {
+                                    rows[ly] = bits;
+                                    any = true;
+                                }
+                            }
+                            let val = any.then_some(rows);
+                            dense_chunk_masks.insert((z0, cx, cy), val);
+                            val
+                        };
+                        if let Some(rows) = mask {
+                            let span = rx1 - rx0;
+                            let x_mask = (((1u32 << span) - 1) << (rx0 & 15)) as u16;
+                            for y in ry0..ry1 {
+                                let bits = rows[usize::from(y & 15)] & x_mask;
+                                if bits != 0 {
+                                    let lx0 = chunk_x0 + bits.trailing_zeros() as u16;
+                                    let lx1 = chunk_x0 + (16 - bits.leading_zeros() as u16);
+                                    add_rect(lx0, y, lx1, y + 1);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let bounds = (min_x < max_x_excl && min_y < max_y_excl)
+            .then_some((min_x, min_y, max_x_excl, max_y_excl));
+        (bounds, scanned)
+    }
+
+    /// Cheap cached chunk test: does 16x16 chunk `(cx, cy)` on 0-based level `z0`
+    /// (including its 1-tile neighbor ring for border projection) contain any
+    /// registered native see-through tile?
+    pub(crate) fn chunk_has_see_through_with_ring(
+        &self,
+        z0: u16,
+        cx: u16,
+        cy: u16,
+        width: u16,
+        height: u16,
+        dense_chunk_masks: &mut std::collections::HashMap<(u16, u16, u16), Option<[u16; 16]>>,
+        chunk_has_st_ring: &mut std::collections::HashMap<(u16, u16, u16), bool>,
+    ) -> (bool, usize) {
+        if let Some(&cached) = chunk_has_st_ring.get(&(z0, cx, cy)) {
+            return (cached, 0);
+        }
+        let chunk_x0 = cx << 4;
+        let chunk_y0 = cy << 4;
+        if chunk_x0 >= width || chunk_y0 >= height {
+            chunk_has_st_ring.insert((z0, cx, cy), false);
+            return (false, 0);
+        }
+        let chunk_x1 = ((cx + 1) << 4).min(width);
+        let chunk_y1 = ((cy + 1) << 4).min(height);
+        let (bounds, scanned) = self.see_through_projected_bounds(
+            z0,
+            chunk_x0,
+            chunk_y0,
+            chunk_x1,
+            chunk_y1,
+            width,
+            height,
+            dense_chunk_masks,
+        );
+        let has = bounds.is_some();
+        chunk_has_st_ring.insert((z0, cx, cy), has);
+        (has, scanned)
     }
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         let class = self.levels.borrow().get(self.level(id)?)?.class(id);
@@ -880,7 +1104,10 @@ impl TileMap {
             ..Cell::default()
         };
         level.write(id, cell);
-        if self.see_through.active() {
+        if self.see_through.active()
+            && old_class != class
+            && (self.see_through.is_class(old_class) || self.see_through.is_class(class))
+        {
             self.see_through.bump();
         }
     }
@@ -1743,6 +1970,9 @@ impl TileMap {
         };
         if let Some(jobs) = jobs {
             jobs.defer_drop(old);
+        }
+        if self.see_through.active() {
+            self.see_through.bump();
         }
     }
     pub(crate) fn level_bytes(&self, z: u16) -> usize {

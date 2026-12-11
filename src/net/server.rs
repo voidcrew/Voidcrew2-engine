@@ -829,6 +829,8 @@ struct Client {
     pending_vis_held_len: usize,
     pending_vis_hud_len: usize,
     pending_vis_refresh_seen: bool,
+    pending_st_checked_epoch: u64,
+    pending_st_cache_seen: Option<(u16, u16, u16, u16, u16)>,
     /// Per-screen-object digests matching the stored `hud` snapshot (cleared
     /// when `hud` is replaced directly or after a build with missed ordinals).
     hud_object_digests: HashMap<u32, u64>,
@@ -1215,7 +1217,7 @@ impl Client {
         let show_popup_menus = config.world_flags & NO_POPUP_MENUS == 0;
         let show_verb_panel = config.world_flags & NO_VERB_PANEL == 0;
         let control_freak = config.control_freak;
-        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, pending_vis_checked_epoch: 0, pending_vis_cache_seen: None, pending_vis_self_seen: None, pending_vis_held_len: 0, pending_vis_hud_len: 0, pending_vis_refresh_seen: false, hud_object_digests: HashMap::new(), identity_meta: None, identity_digest: None, map: MapLink::new(addr, conn_id) }
+        Self { stream, door_pass: None, door_check_deadline: None, reader: C2sFrameReader::new(), topic_io: TopicIo::Reading, intake: Default::default(), transfers: HashMap::new(), waiting_offers: VecDeque::new(), hud_members: Default::default(), desktop_appid: None, constructor_perspective: None, constructor_verbs: Vec::new(), desktop_appid_cache: VecDeque::new(), pending_empty_worldstate: false, sent_client_dir: None, identity_members: Vec::new(), sent_contents: Default::default(), show_popup_menus, show_verb_panel, control_freak, admitted_login: None, pending_vis_checked_epoch: 0, pending_vis_cache_seen: None, pending_vis_self_seen: None, pending_vis_held_len: 0, pending_vis_hud_len: 0, pending_vis_refresh_seen: false, pending_st_checked_epoch: 0, pending_st_cache_seen: None, hud_object_digests: HashMap::new(), identity_meta: None, identity_digest: None, map: MapLink::new(addr, conn_id) }
     }
 
     fn send_skin(&mut self, config: &ServerConfig, hub: &str) {
@@ -2367,22 +2369,84 @@ impl MapLink {
     fn visible_holders(&self, state: &VisState, root_world: Option<&WireWorld>) -> Vec<u32> {
         let mut ids = Vec::new();
         if let Some((ox, oy, z, w, h)) = self.cache
-            && (state.turf_holder_zs.contains_key(&z) || !state.native_borders.is_empty())
             && w > 0
             && h > 0
         {
-            let last_x = ox.saturating_add(w - 1);
-            if !state.turfs.is_empty() {
-                for y in oy..=oy.saturating_add(h - 1) {
-                    ids.extend(state.turfs.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
-                        .map(|&(_, _, _, id)| id));
+            let has_turfs = state.turf_holder_zs.contains_key(&z);
+            let has_borders = state.native_border_zs.contains_key(&z);
+            if has_turfs || has_borders {
+                let last_x = ox.saturating_add(w - 1);
+                if has_turfs {
+                    for y in oy..=oy.saturating_add(h - 1) {
+                        ids.extend(state.turfs.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
+                            .map(|&(_, _, _, id)| id));
+                    }
+                }
+                if has_borders {
+                    for y in oy..=oy.saturating_add(h - 1) {
+                        ids.extend(state.native_borders.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
+                            .map(|&(_, _, _, id)| id));
+                    }
                 }
             }
-            if !state.native_borders.is_empty() {
-                for y in oy..=oy.saturating_add(h - 1) {
-                    ids.extend(state.native_borders.range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
-                        .map(|&(_, _, _, id)| id));
+        }
+        if state.by_movable.is_empty() { return ids; }
+        if let Some(object) = self.self_mob
+            && let Some(holders) = state.by_movable.get(&object)
+        {
+            ids.extend_from_slice(holders);
+        }
+        if state.by_movable.len() < self.hud_by_object.len() {
+            for (object, holders) in &state.by_movable {
+                if self.hud_by_object.contains_key(object) {
+                    ids.extend_from_slice(holders);
                 }
+            }
+        } else {
+            for &object in self.hud_by_object.keys() {
+                if let Some(holders) = state.by_movable.get(&object) {
+                    ids.extend_from_slice(holders);
+                }
+            }
+        }
+        if state.by_movable.len() < self.held_by_object.len() {
+            for (&object, holders) in &state.by_movable {
+                if self.held_by_object.contains_key(&object)
+                    && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.map_root_visible(w, o)))
+                {
+                    ids.extend_from_slice(holders);
+                }
+            }
+        } else {
+            for &object in self.held_by_object.keys() {
+                if let Some(holders) = state.by_movable.get(&object)
+                    && root_world.is_none_or(|w| w.objects.get(object).is_some_and(|o| self.map_root_visible(w, o)))
+                {
+                    ids.extend_from_slice(holders);
+                }
+            }
+        }
+        ids
+    }
+
+    /// Like `visible_holders`, but only returns non-pure-native (DM) vis holders:
+    /// pure native see-through turfs and borders are already materialized at chunk
+    /// granularity by `resolve_pending_native_see_through`.
+    fn visible_dm_vis_holders(&self, state: &VisState, root_world: Option<&WireWorld>) -> Vec<u32> {
+        let mut ids = Vec::new();
+        if let Some((ox, oy, z, w, h)) = self.cache
+            && w > 0
+            && h > 0
+            && state.dm_turf_holder_zs.contains_key(&z)
+        {
+            let last_x = ox.saturating_add(w - 1);
+            for y in oy..=oy.saturating_add(h - 1) {
+                ids.extend(
+                    state
+                        .dm_turfs
+                        .range((z, y, ox, 0)..=(z, y, last_x, u32::MAX))
+                        .map(|&(_, _, _, id)| id),
+                );
             }
         }
         if state.by_movable.is_empty() { return ids; }
@@ -2446,8 +2510,10 @@ impl MapLink {
                         {
                             // A projected cell can itself be transparent. Its
                             // contents occupy their normal world coordinates.
-                            pending.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
-                            if !state.native_borders.is_empty() {
+                            if state.turf_holder_zs.contains_key(&z) {
+                                pending.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                            }
+                            if state.native_border_zs.contains_key(&z) {
                                 pending.extend(state.native_borders.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
                             }
                             for object in world.objects.in_rect(x, y, 1, 1, z) {
@@ -2482,8 +2548,10 @@ impl MapLink {
             let mut ids: BTreeSet<_> = self.visible_holders(state, None).into_iter()
                 .chain(self.vis_sent.keys().copied()).collect();
             for &(x, y, z) in self.vis_remote.keys() {
-                ids.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
-                if !state.native_borders.is_empty() {
+                if state.turf_holder_zs.contains_key(&z) {
+                    ids.extend(state.turfs.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
+                }
+                if state.native_border_zs.contains_key(&z) {
                     ids.extend(state.native_borders.range((z,y,x,0)..=(z,y,x,u32::MAX)).map(|p| p.3));
                 }
             }
@@ -3091,6 +3159,13 @@ pub struct Server {
     /// movable changes; gates per-client and per-view pending-vis resolution.
     vis_pending_epoch: u64,
     vis_revision_seen: u64,
+    /// Monotonic counters incremented only when a new pending object is deferred
+    /// (never on removals), gating `NativeSeeThroughState::resolved_views`.
+    pending_insert_epoch: u64,
+    pending_insert_epoch_by_z: Vec<u64>,
+    /// Per-z counters incremented when a `vis.by_movable` object moves onto or
+    /// is placed on `z`, so players walking on `z=7` do not invalidate `z=6,5`.
+    dm_vis_movable_epoch_by_z: Vec<u64>,
     /// Cached answer to whether any `vis` holder references a pending z-level or
     /// pending movable (`None` = recompute lazily).
     vis_has_pending_edge: Option<bool>,
@@ -3106,6 +3181,10 @@ pub struct Server {
     pub(crate) test_identity_rebuilds: usize,
     #[cfg(test)]
     pub(crate) test_pending_objects_resolved: usize,
+    #[cfg(test)]
+    pub(crate) test_native_st_tile_scans: usize,
+    #[cfg(test)]
+    pub(crate) test_native_st_materialized: usize,
     /// What each movable's `particles` currently is on the wire (`flush_particles`).
     particles: Arc<ParticleDefs>,
     /// The VM's particle write count `particles` was built at.
@@ -3174,6 +3253,14 @@ impl PendingObjects {
 
     fn has_z(&self, z: u16) -> bool {
         self.z_counts.contains_key(&z)
+    }
+
+    fn has_whole_z(&self, z: u16) -> bool {
+        self.whole_z.contains_key(&z)
+    }
+
+    fn has_chunk(&self, z: u16, cx: u16, cy: u16) -> bool {
+        self.chunks.contains_key(&(z, cx, cy))
     }
 
     fn zs(&self) -> impl Iterator<Item = u16> + '_ {
@@ -3403,6 +3490,56 @@ struct NativeSeeThroughState {
     last_views: Vec<(u16, u16, u16, u16, u16)>,
     last_z_links: Vec<(u16, Option<u16>)>,
     dm_vis_dirty: bool,
+    chunk_cache_gen: u64,
+    chunk_cache_dims: (u16, u16, u16),
+    level_may_have_st: Vec<bool>,
+    dense_chunk_masks: HashMap<(u16, u16, u16), Option<[u16; 16]>>,
+    chunk_has_st_ring: HashMap<(u16, u16, u16), bool>,
+    scratch_rects_in: Vec<(u16, u16, u16, u16, u16)>,
+    scratch_rects: Vec<(u16, u16, u16, u16, u16, u16)>,
+    scratch_visited: HashSet<(u16, u16, u16, u16, u16)>,
+    scratch_projected: Vec<(u16, u16, u16, u16, u16)>,
+    scratch_dm_vis: Vec<(u16, u16, u16, u16, u16)>,
+    resolve_epoch: u64,
+    resolved_views: HashSet<(u16, u16, u16, u16, u16)>,
+    resolved_key_gen: u64,
+    resolved_key_dims: (u16, u16, u16),
+    resolved_key_below: Vec<Option<u16>>,
+    resolved_key_pending_z: Vec<(u16, u64)>,
+    resolved_key_check_dm_vis: bool,
+    resolved_key_dm_rev: u64,
+    resolved_key_pending_global: u64,
+    resolved_key_movable_z: Vec<(u16, u64)>,
+    below_movable_cache_valid: bool,
+    below_movable_cache_rev: u64,
+    below_movable_cache_z: Vec<(u16, u64, u64)>,
+    below_movable_holders: Vec<u32>,
+    fast_valid: bool,
+    fast_below_from_lights_only: bool,
+    fast_any_below_link: bool,
+    fast_any_pending_below: bool,
+    fast_dm_rev: u64,
+    fast_pending_global: u64,
+    fast_movable_z: Vec<(u16, u64)>,
+    debug_stats: StPendingDebugStats,
+}
+
+#[derive(Default)]
+struct StPendingDebugStats {
+    calls: u64,
+    fast_hits: u64,
+    fast_view_hits: u64,
+    slow_calls: u64,
+    check_dm_vis_true: u64,
+    key_misses: u64,
+    inner_calls: u64,
+    may_need_true: u64,
+    materialized: u64,
+}
+
+fn debug_st_pending_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("RUSTYOND_DEBUG_ST_PENDING").is_some())
 }
 
 impl NativeSeeThroughState {
@@ -3420,9 +3557,22 @@ impl NativeSeeThroughState {
         self.active_borders.get(pos).map(|b| &b.record)
     }
 
+    fn bump_resolve_epoch(&mut self) {
+        self.resolve_epoch = self.resolve_epoch.wrapping_add(1).max(1);
+        self.resolved_views.clear();
+        self.resolved_key_dims = (0, 0, 0);
+        self.below_movable_cache_valid = false;
+        self.fast_valid = false;
+    }
+
     fn invalidate(&mut self) {
         self.last_dims = (0, 0, 0);
         self.dm_vis_dirty = true;
+        self.chunk_cache_dims = (0, 0, 0);
+        self.level_may_have_st.clear();
+        self.dense_chunk_masks.clear();
+        self.chunk_has_st_ring.clear();
+        self.bump_resolve_epoch();
     }
 }
 
@@ -3436,10 +3586,22 @@ struct VisState {
     /// Ordered (z, y, x, synthetic_id) for wire-only native see-through border holders.
     native_borders: std::collections::BTreeSet<(u16, u16, u16, u32)>,
     native_border_ids: HashSet<u32>,
+    /// Reference counts of `native_borders` per z-level.
+    native_border_zs: HashMap<u16, u32>,
     /// Reference counts of `VisPlace::Turf(_, _, z)` per z-level.
     turf_holder_zs: HashMap<u16, u32>,
     /// Reference counts of `VisEntry::Turf { z, .. }` per target z-level.
     turf_entry_zs: HashMap<u16, u32>,
+    /// Holders created solely by native see-through (pure native turfs and synthetic
+    /// borders). Their pending-object materialization is owned by
+    /// `resolve_pending_native_see_through` rather than the DM vis graph walk.
+    pure_native: HashSet<u32>,
+    /// Subset of `turfs` that have DM `vis_contents` (not `pure_native`).
+    dm_turfs: std::collections::BTreeSet<(u16, u16, u16, u32)>,
+    /// Reference counts of non-`pure_native` `VisPlace::Turf(_, _, z)` per z-level.
+    dm_turf_holder_zs: HashMap<u16, u32>,
+    /// Reference counts of non-`pure_native` `VisEntry::Turf { z, .. }` per target z-level.
+    dm_turf_entry_zs: HashMap<u16, u32>,
     by_movable: HashMap<u32, Vec<u32>>,
     /// Movable item -> the holders that name it.
     by_item: HashMap<u32, Vec<u32>>,
@@ -3447,26 +3609,38 @@ struct VisState {
     changed: Vec<u32>,
     /// Monotonic counter bumped whenever `holders` actually changes.
     revision: u64,
+    /// Monotonic counter bumped only when a non-`pure_native` DM vis holder changes.
+    dm_revision: u64,
+    /// Monotonic counter bumped when `by_movable` membership changes.
+    by_movable_revision: u64,
 }
 
 impl VisState {
+    fn set_native_turf(&mut self, id: u32, holder: VisHolder, is_pure_native: bool) {
+        self.set_changed_inner(id, Some(holder), is_pure_native);
+    }
+
     fn set_native_border(&mut self, id: u32, pos: (u16, u16, u16), below: VisEntry) {
         let holder = VisHolder {
             place: VisPlace::Movable(id),
             items: vec![below],
         };
-        if self.holders.get(&id) != Some(&holder) {
-            self.set(id, Some(holder));
+        if self.holders.get(&id) != Some(&holder) || !self.pure_native.contains(&id) {
+            self.set_changed_inner(id, Some(holder), true);
         }
-        self.native_borders.insert((pos.2, pos.1, pos.0, id));
+        if self.native_borders.insert((pos.2, pos.1, pos.0, id)) {
+            *self.native_border_zs.entry(pos.2).or_insert(0) += 1;
+        }
         self.native_border_ids.insert(id);
     }
 
     fn remove_native_border(&mut self, id: u32, pos: (u16, u16, u16)) {
-        self.native_borders.remove(&(pos.2, pos.1, pos.0, id));
+        if self.native_borders.remove(&(pos.2, pos.1, pos.0, id)) {
+            Self::dec_z(&mut self.native_border_zs, pos.2);
+        }
         self.native_border_ids.remove(&id);
         if self.holders.contains_key(&id) {
-            self.set(id, None);
+            self.set_changed_inner(id, None, false);
         }
     }
 
@@ -3496,30 +3670,46 @@ impl VisState {
 
     /// Record `holder`'s new contents; `None` (or an empty list) drops it.
     fn set(&mut self, id: u32, holder: Option<VisHolder>) {
-        self.set_changed(id, holder);
+        self.set_changed_inner(id, holder, false);
     }
 
-    fn set_changed(&mut self, id: u32, holder: Option<VisHolder>) -> bool {
+    fn set_changed_inner(&mut self, id: u32, holder: Option<VisHolder>, is_pure_native: bool) -> bool {
         let holder = holder.filter(|h| !h.items.is_empty());
+        let pure_native = holder.is_some() && is_pure_native;
         self.changed.push(id);
-        if self.holders.get(&id) == holder.as_ref() { return false; }
+        if self.holders.get(&id) == holder.as_ref() && self.pure_native.contains(&id) == pure_native {
+            return false;
+        }
+        let was_pure_native = self.pure_native.remove(&id);
+        let had_old = self.holders.contains_key(&id);
+        let has_new = holder.is_some();
         if let Some(old) = self.holders.remove(&id) {
             match old.place {
                 VisPlace::Turf(x, y, z) => {
                     self.turfs.remove(&(z, y, x, id));
                     Self::dec_z(&mut self.turf_holder_zs, z);
+                    if !was_pure_native {
+                        self.dm_turfs.remove(&(z, y, x, id));
+                        Self::dec_z(&mut self.dm_turf_holder_zs, z);
+                    }
                 }
-                VisPlace::Movable(object) => {
+                VisPlace::Movable(object) if object < NATIVE_BORDER_BASE => {
                     if let Some(holders) = self.by_movable.get_mut(&object) {
                         holders.retain(|&h| h != id);
                         if holders.is_empty() { self.by_movable.remove(&object); }
+                        self.by_movable_revision = self.by_movable_revision.wrapping_add(1);
                     }
                 }
-                VisPlace::Other => {}
+                VisPlace::Movable(_) | VisPlace::Other => {}
             }
             for entry in old.items {
                 match entry {
-                    VisEntry::Turf { z, .. } => Self::dec_z(&mut self.turf_entry_zs, z),
+                    VisEntry::Turf { z, .. } => {
+                        Self::dec_z(&mut self.turf_entry_zs, z);
+                        if !was_pure_native {
+                            Self::dec_z(&mut self.dm_turf_entry_zs, z);
+                        }
+                    }
                     VisEntry::Movable(item) => {
                         if let Some(list) = self.by_item.get_mut(&item) {
                             list.retain(|&h| h != id);
@@ -3533,17 +3723,32 @@ impl VisState {
             }
         }
         if let Some(holder) = holder {
+            if pure_native {
+                self.pure_native.insert(id);
+            }
             match holder.place {
                 VisPlace::Turf(x, y, z) => {
                     self.turfs.insert((z, y, x, id));
                     *self.turf_holder_zs.entry(z).or_insert(0) += 1;
+                    if !pure_native {
+                        self.dm_turfs.insert((z, y, x, id));
+                        *self.dm_turf_holder_zs.entry(z).or_insert(0) += 1;
+                    }
                 }
-                VisPlace::Movable(object) => self.by_movable.entry(object).or_default().push(id),
-                VisPlace::Other => {}
+                VisPlace::Movable(object) if object < NATIVE_BORDER_BASE => {
+                    self.by_movable.entry(object).or_default().push(id);
+                    self.by_movable_revision = self.by_movable_revision.wrapping_add(1);
+                }
+                VisPlace::Movable(_) | VisPlace::Other => {}
             }
             for entry in &holder.items {
                 match *entry {
-                    VisEntry::Turf { z, .. } => *self.turf_entry_zs.entry(z).or_insert(0) += 1,
+                    VisEntry::Turf { z, .. } => {
+                        *self.turf_entry_zs.entry(z).or_insert(0) += 1;
+                        if !pure_native {
+                            *self.dm_turf_entry_zs.entry(z).or_insert(0) += 1;
+                        }
+                    }
                     VisEntry::Movable(item) => {
                         let list = self.by_item.entry(item).or_default();
                         if !list.contains(&id) {
@@ -3556,6 +3761,9 @@ impl VisState {
             self.holders.insert(id, holder);
         }
         self.revision = self.revision.wrapping_add(1);
+        if (had_old && !was_pure_native) || (has_new && !pure_native) {
+            self.dm_revision = self.dm_revision.wrapping_add(1);
+        }
         true
     }
 }
@@ -4412,6 +4620,9 @@ impl Server {
             vis_dirty: HashSet::new(),
             vis_pending_epoch: 1,
             vis_revision_seen: 0,
+            pending_insert_epoch: 0,
+            pending_insert_epoch_by_z: Vec::new(),
+            dm_vis_movable_epoch_by_z: Vec::new(),
             vis_has_pending_edge: Some(false),
             resolved_vis_views: HashSet::new(),
             resolved_vis_views_epoch: 0,
@@ -4425,6 +4636,10 @@ impl Server {
             test_identity_rebuilds: 0,
             #[cfg(test)]
             test_pending_objects_resolved: 0,
+            #[cfg(test)]
+            test_native_st_tile_scans: 0,
+            #[cfg(test)]
+            test_native_st_materialized: 0,
             particles: Default::default(),
             particles_seen: None,
             particles_live: false,
@@ -4581,26 +4796,36 @@ impl Server {
         self.native_see_through.last_views.clear();
         self.native_see_through.last_z_links.clear();
         self.native_see_through.dm_vis_dirty = false;
+        self.native_see_through.chunk_cache_dims = (0, 0, 0);
+        self.native_see_through.level_may_have_st.clear();
+        self.native_see_through.dense_chunk_masks.clear();
+        self.native_see_through.bump_resolve_epoch();
     }
 
-    fn sync_native_see_through(&mut self, vm: &Vm<'_>, recycled: &mut Vec<u32>) {
+    /// Reconcile active native see-through projections and border holders for
+    /// connected clients' views. Returns `true` when non-view inputs (`st_gen`,
+    /// `dims`, `z_links`, or `dm_vis_dirty`) changed or active state was cleared.
+    fn sync_native_see_through(&mut self, vm: &Vm<'_>, recycled: &mut Vec<u32>) -> bool {
+        let _span = crate::slow_tick::span("native_see_through_sync");
         let Some(tiles) = vm.world.tiles.as_deref() else {
             if !self.native_see_through.active_turfs.is_empty()
                 || !self.native_see_through.active_borders.is_empty()
             {
                 self.clear_native_see_through(true);
+                return true;
             }
-            return;
+            return false;
         };
         if !tiles.see_through.active() {
             if !self.native_see_through.active_turfs.is_empty()
                 || !self.native_see_through.active_borders.is_empty()
             {
                 self.clear_native_see_through(true);
+                return true;
             }
-            return;
+            return false;
         }
-        let Some(world) = self.world.as_ref() else { return };
+        let Some(world) = self.world.as_ref() else { return false };
         let dims = (world.width, world.height, world.depth);
         let st_gen = tiles.see_through.generation();
         let mut views: Vec<(u16, u16, u16, u16, u16)> = self
@@ -4616,8 +4841,9 @@ impl Server {
                 || !self.native_see_through.active_borders.is_empty()
             {
                 self.clear_native_see_through(true);
+                return true;
             }
-            return;
+            return false;
         }
         // Snapshot the below_z mapping for every z reachable from active views so raw
         // SSmapping edits are caught even if rd_light_stack was not called.
@@ -4639,13 +4865,12 @@ impl Server {
             }
             z_links.sort_unstable();
         }
-        if !self.native_see_through.dm_vis_dirty
-            && self.native_see_through.last_gen == st_gen
-            && self.native_see_through.last_dims == dims
-            && self.native_see_through.last_views == views
-            && self.native_see_through.last_z_links == z_links
-        {
-            return;
+        let non_view_change = self.native_see_through.dm_vis_dirty
+            || self.native_see_through.last_gen != st_gen
+            || self.native_see_through.last_dims != dims
+            || self.native_see_through.last_z_links != z_links;
+        if !non_view_change && self.native_see_through.last_views == views {
+            return false;
         }
         let below_of = |z0: u16| -> Option<u16> {
             z_links
@@ -4775,6 +5000,7 @@ impl Server {
             }
         }
         for (&pos, &(tid, below, below_cell)) in &desired_turfs {
+            let has_dm = self.dm_vis.contains_key(&tid);
             let mut merged = self.dm_vis.get(&tid).cloned().unwrap_or(VisHolder {
                 place: VisPlace::Turf(pos.0, pos.1, pos.2),
                 items: Vec::new(),
@@ -4788,9 +5014,7 @@ impl Server {
             if !merged.items.contains(&entry) {
                 merged.items.push(entry);
             }
-            if self.vis.holders.get(&tid) != Some(&merged) {
-                self.vis.set(tid, Some(merged));
-            }
+            self.vis.set_native_turf(tid, merged, !has_dm);
         }
         self.native_see_through.active_turfs = desired_turfs;
 
@@ -4870,6 +5094,7 @@ impl Server {
         self.native_see_through.last_views = views;
         self.native_see_through.last_z_links = z_links;
         self.native_see_through.dm_vis_dirty = false;
+        non_view_change
     }
 
     /// Bring every connection's view of vis_contents in line with the VM: the holders
@@ -4954,9 +5179,18 @@ impl Server {
             }
             self.flush_vm_object_deltas(vm);
         }
+        self.resolve_pending_native_see_through(vm, None, true);
         let mut recycled = Vec::new();
-        self.sync_native_see_through(vm, &mut recycled);
-        self.resolve_pending_vis_zs(vm, None);
+        let non_view_st_change = self.sync_native_see_through(vm, &mut recycled);
+        if !non_view_st_change && self.vis.revision != self.vis_revision_seen {
+            // View-only native see-through updates touch only pure-native turfs
+            // and borders (never DM vis tables or `by_item`), so keep static
+            // clients and `vis_has_pending_edge` clean.
+            self.vis_revision_seen = self.vis.revision;
+        } else if non_view_st_change {
+            self.vis_has_pending_edge = None;
+        }
+        self.resolve_pending_vis_zs_inner(vm, None, false);
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
@@ -5130,6 +5364,8 @@ impl Server {
                 .is_none_or(|(old,hud)| world.can_keep_hud(old,hud))).collect();
         for (client, keep_hud) in self.clients.iter_mut().zip(compatible) {
             client.pending_vis_checked_epoch = 0;
+            client.pending_st_checked_epoch = 0;
+            client.pending_st_cache_seen = None;
             client.hud_object_digests.clear();
             client.identity_meta = None;
             client.identity_digest = None;
@@ -7438,9 +7674,13 @@ impl Server {
         }
     }
 
-    fn has_pending_vis_edge(&mut self) -> bool {
+    fn has_pending_vis_edge(&mut self, vm: &Vm<'_>) -> bool {
         self.sync_vis_revision();
-        if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
+        if self.pending_objects.is_empty()
+            || (self.vis.dm_turf_holder_zs.is_empty()
+                && self.vis.dm_turf_entry_zs.is_empty()
+                && self.vis.by_item.is_empty())
+        {
             self.vis_has_pending_edge = Some(false);
             return false;
         }
@@ -7449,9 +7689,35 @@ impl Server {
         }
         let mut overlap = false;
         for z in self.pending_objects.zs() {
-            if self.vis.turf_holder_zs.contains_key(&z) || self.vis.turf_entry_zs.contains_key(&z) {
+            if self.vis.dm_turf_holder_zs.contains_key(&z)
+                || self.vis.dm_turf_entry_zs.contains_key(&z)
+            {
                 overlap = true;
                 break;
+            }
+        }
+        if !overlap
+            && !self.vis.dm_turf_entry_zs.is_empty()
+            && let Some(tiles) = vm.world.tiles.as_deref().filter(|t| t.see_through.active())
+            && let Some(depth) = self.world.as_ref().map(|w| w.depth)
+        {
+            'dm_st: for &tz in self.vis.dm_turf_entry_zs.keys() {
+                let mut cur = tz;
+                let mut hops = 0u16;
+                while cur < depth && hops < depth && tiles.level_may_have_see_through(cur) {
+                    let Some(bz) = crate::engine::level::see_through::below_z(vm, cur + 1)
+                        .map(|b| b - 1)
+                        .filter(|&b| b < depth)
+                    else {
+                        break;
+                    };
+                    if self.pending_objects.has_z(bz) {
+                        overlap = true;
+                        break 'dm_st;
+                    }
+                    cur = bz;
+                    hops += 1;
+                }
             }
         }
         if !overlap {
@@ -7461,15 +7727,68 @@ impl Server {
         overlap
     }
 
+    #[inline]
+    fn pending_insert_epoch_at(&self, z: u16) -> u64 {
+        self.pending_insert_epoch_by_z.get(usize::from(z)).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn bump_pending_insert_epoch_at(&mut self, z: u16) {
+        let zi = usize::from(z);
+        if self.pending_insert_epoch_by_z.len() <= zi {
+            self.pending_insert_epoch_by_z.resize(zi + 1, 0);
+        }
+        let ep = &mut self.pending_insert_epoch_by_z[zi];
+        *ep = ep.wrapping_add(1).max(1);
+    }
+
+    #[inline]
+    fn dm_vis_movable_epoch_at(&self, z: u16) -> u64 {
+        self.dm_vis_movable_epoch_by_z.get(usize::from(z)).copied().unwrap_or(0)
+    }
+
+    #[inline]
+    fn bump_dm_vis_movable_epoch_at(&mut self, z: u16) {
+        let zi = usize::from(z);
+        if self.dm_vis_movable_epoch_by_z.len() <= zi {
+            self.dm_vis_movable_epoch_by_z.resize(zi + 1, 0);
+        }
+        let ep = &mut self.dm_vis_movable_epoch_by_z[zi];
+        *ep = ep.wrapping_add(1).max(1);
+    }
+
+    fn dm_holder_may_reach_pending(&self, holder_id: u32, below_slice: &[Option<u16>]) -> bool {
+        let Some(holder) = self.vis.holders.get(&holder_id) else {
+            return false;
+        };
+        holder.items.iter().any(|entry| match *entry {
+            VisEntry::Movable(id) => {
+                self.pending_objects.contains(id) || self.vis.holders.contains_key(&id)
+            }
+            VisEntry::Turf { z, .. } => {
+                self.pending_objects.has_z(z)
+                    || self.vis.dm_turf_holder_zs.contains_key(&z)
+                    || below_slice.get(usize::from(z)).copied().flatten().is_some()
+            }
+            VisEntry::Other => false,
+        })
+    }
+
     fn defer_pending_object(&mut self, object: u32, bucket: PendingBucket) {
         if self.pending_objects.insert(object, bucket) {
+            self.pending_insert_epoch = self.pending_insert_epoch.wrapping_add(1).max(1);
+            self.bump_pending_insert_epoch_at(bucket.z());
             self.bump_vis_pending_epoch();
         }
     }
 
     fn drop_pending_object(&mut self, object: u32) -> bool {
         if self.pending_objects.remove(object) {
-            self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
+            if self.pending_objects.is_empty() {
+                self.vis_has_pending_edge = Some(false);
+            } else if self.vis_has_pending_edge != Some(false) {
+                self.vis_has_pending_edge = None;
+            }
             return true;
         }
         false
@@ -7479,7 +7798,11 @@ impl Server {
         if ids.is_empty() {
             return;
         }
-        self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
+        if self.pending_objects.is_empty() {
+            self.vis_has_pending_edge = Some(false);
+        } else if self.vis_has_pending_edge != Some(false) {
+            self.vis_has_pending_edge = None;
+        }
         #[cfg(test)]
         {
             self.test_pending_objects_resolved += ids.len();
@@ -7568,12 +7891,15 @@ impl Server {
 
     fn collect_pending_vis_targets_from_queue(
         &self,
+        vm: &Vm<'_>,
         mut queue: Vec<u32>,
-    ) -> (Vec<(u16, u16, u16)>, Vec<u32>) {
+    ) -> (Vec<(u16, u16, u16)>, Vec<u32>, Vec<(u16, u16, u16)>) {
         let mut needed_turfs: Vec<(u16, u16, u16)> = Vec::new();
         let mut needed_movables: Vec<u32> = Vec::new();
+        let mut needed_st_cells: Vec<(u16, u16, u16)> = Vec::new();
         let world = self.world.as_ref();
         let (ww, wh) = world.map_or((0, 0), |w| (w.width, w.height));
+        let tiles = vm.world.tiles.as_deref().filter(|t| t.see_through.active());
         let mut visited: HashSet<u32> = HashSet::new();
         while let Some(id) = queue.pop() {
             if !visited.insert(id) {
@@ -7583,26 +7909,16 @@ impl Server {
                 continue;
             };
             if let VisPlace::Turf(x, y, z) = holder.place
-                && self.pending_objects.has_in_rect(
-                    z,
-                    x.saturating_sub(PENDING_VIEW_PAD_TILES),
-                    y.saturating_sub(PENDING_VIEW_PAD_TILES),
-                    x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
-                    y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
-                )
+                && x < ww
+                && y < wh
+                && self.pending_objects.has_in_rect(z, x, y, x + 1, y + 1)
             {
                 needed_turfs.push((x, y, z));
             }
             for item in &holder.items {
                 match *item {
                     VisEntry::Turf { x, y, z, .. } => {
-                        if self.pending_objects.has_in_rect(
-                            z,
-                            x.saturating_sub(PENDING_VIEW_PAD_TILES),
-                            y.saturating_sub(PENDING_VIEW_PAD_TILES),
-                            x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
-                            y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
-                        ) {
+                        if x < ww && y < wh && self.pending_objects.has_in_rect(z, x, y, x + 1, y + 1) {
                             needed_turfs.push((x, y, z));
                         }
                         if self.vis.turf_holder_zs.contains_key(&z) {
@@ -7612,6 +7928,19 @@ impl Server {
                                     .range((z, y, x, 0)..=(z, y, x, u32::MAX))
                                     .map(|&(_, _, _, hid)| hid),
                             );
+                        }
+                        if self.vis.native_border_zs.contains_key(&z) {
+                            queue.extend(
+                                self.vis
+                                    .native_borders
+                                    .range((z, y, x, 0)..=(z, y, x, u32::MAX))
+                                    .map(|&(_, _, _, hid)| hid),
+                            );
+                        }
+                        if let Some(tiles) = tiles
+                            && tiles.level_may_have_see_through(z)
+                        {
+                            needed_st_cells.push((x, y, z));
                         }
                         if !self.vis.by_movable.is_empty()
                             && let Some(w) = world
@@ -7635,7 +7964,7 @@ impl Server {
                 }
             }
         }
-        (needed_turfs, needed_movables)
+        (needed_turfs, needed_movables, needed_st_cells)
     }
 
     fn materialize_pending_vis_targets(
@@ -7648,16 +7977,12 @@ impl Server {
             return false;
         };
         let mut ids = Vec::new();
-        turfs.sort_unstable();
-        turfs.dedup();
+        turfs.sort_unstable_by_key(|&(x, y, z)| (z, y >> PENDING_CHUNK_SHIFT, x >> PENDING_CHUNK_SHIFT));
+        turfs.dedup_by_key(|&mut (x, y, z)| (z, y >> PENDING_CHUNK_SHIFT, x >> PENDING_CHUNK_SHIFT));
         for (x, y, z) in turfs {
-            ids.extend(self.pending_objects.take_rect(
-                z,
-                x.saturating_sub(PENDING_VIEW_PAD_TILES),
-                y.saturating_sub(PENDING_VIEW_PAD_TILES),
-                x.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(ww),
-                y.saturating_add(1).saturating_add(PENDING_VIEW_PAD_TILES).min(wh),
-            ));
+            if x < ww && y < wh {
+                ids.extend(self.pending_objects.take_rect(z, x, y, x + 1, y + 1));
+            }
         }
         movables.sort_unstable();
         movables.dedup();
@@ -7682,7 +8007,7 @@ impl Server {
             self.resolve_pending_vis_zs(vm, None);
             return;
         }
-        if !self.has_pending_vis_edge() {
+        if !self.has_pending_vis_edge(vm) {
             return;
         }
         let Some((ox, oy, rw, rh)) = self.world.as_ref().map(|w| {
@@ -7708,12 +8033,12 @@ impl Server {
         loop {
             let mut queue: Vec<u32> = Vec::new();
             if let Some(w) = self.world.as_ref() {
-                if self.vis.turf_holder_zs.contains_key(&z) {
+                if self.vis.dm_turf_holder_zs.contains_key(&z) {
                     let last_x = ox + rw - 1;
                     for row in oy..oy + rh {
                         queue.extend(
                             self.vis
-                                .turfs
+                                .dm_turfs
                                 .range((z, row, ox, 0)..=(z, row, last_x, u32::MAX))
                                 .map(|&(_, _, _, id)| id),
                         );
@@ -7727,115 +8052,904 @@ impl Server {
                     }
                 }
             }
-            let (turfs, movables) = self.collect_pending_vis_targets_from_queue(queue);
-            if !self.materialize_pending_vis_targets(vm, turfs, movables) {
+            let (turfs, movables, st_cells) = self.collect_pending_vis_targets_from_queue(vm, queue);
+            let mut progressed = self.materialize_pending_vis_targets(vm, turfs, movables);
+            if !st_cells.is_empty() && !self.pending_objects.is_empty() {
+                let st_rects = st_cells.into_iter().map(|(sx, sy, sz)| (sx, sy, sz, 1, 1)).collect();
+                progressed |= self.resolve_pending_native_see_through_rects(vm, st_rects, false);
+            }
+            if !progressed {
                 break;
             }
-            if !self.has_pending_vis_edge() {
+            if !self.has_pending_vis_edge(vm) {
                 break;
             }
         }
     }
 
+    fn refresh_native_st_tile_cache(
+        &mut self,
+        tiles: &crate::engine::tiles::TileMap,
+        dims: (u16, u16, u16),
+    ) {
+        let st_gen = tiles.see_through.generation();
+        if self.native_see_through.chunk_cache_gen == st_gen
+            && self.native_see_through.chunk_cache_dims == dims
+        {
+            return;
+        }
+        self.native_see_through.chunk_cache_gen = st_gen;
+        self.native_see_through.chunk_cache_dims = dims;
+        self.native_see_through.dense_chunk_masks.clear();
+        self.native_see_through.chunk_has_st_ring.clear();
+        self.native_see_through.level_may_have_st.clear();
+        self.native_see_through
+            .level_may_have_st
+            .reserve(usize::from(dims.2));
+        for z0 in 0..dims.2 {
+            self.native_see_through
+                .level_may_have_st
+                .push(tiles.level_may_have_see_through(z0));
+        }
+    }
+
     /// Materialize deferred objects on levels shown through engine see-through
-    /// tiles inside a viewer's cache rect. `include_clients` scans every refreshed
-    /// client's cache; otherwise only `extra_view` (a view being entered) is.
+    /// tiles inside a viewer's cache rect, scoped to only the projected chunks
+    /// (and border ring). `include_clients` checks every refreshed client's
+    /// cache; otherwise only `extra_view` (a view being entered) is checked.
     fn resolve_pending_native_see_through(
         &mut self,
         vm: &Vm<'_>,
         extra_view: Option<(u16, u16, u16, Viewport)>,
         include_clients: bool,
     ) {
+        let _stage = crate::serve_samples::WireStage::NativeSeeThroughPending.time();
+        let _span = crate::slow_tick::span("native_see_through_pending");
         if self.pending_objects.is_empty() {
             return;
         }
         let Some(tiles) = vm.world.tiles.as_deref().filter(|t| t.see_through.active()) else {
             return;
         };
-        let Some(w) = self.world.as_ref() else {
+        let Some((width, height, depth)) = self.world.as_ref().map(|w| (w.width, w.height, w.depth)) else {
             return;
         };
-        let mut rects: Vec<(u16, u16, u16, u16, u16)> = if include_clients {
-            self.clients
-                .iter()
-                .filter(|c| c.sent_refresh)
-                .filter_map(|c| c.cache)
-                .collect()
-        } else {
-            Vec::new()
-        };
-        if let Some((x, y, z, view)) = extra_view {
-            let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
-            rects.push((ox, oy, z, rw, rh));
+        let dims = (width, height, depth);
+        let st_gen = tiles.see_through.generation();
+        let dbg_on = debug_st_pending_enabled();
+        if dbg_on {
+            self.native_see_through.debug_stats.calls += 1;
+            if self.native_see_through.debug_stats.calls % 20_000 == 0 {
+                let s = &self.native_see_through.debug_stats;
+                eprintln!(
+                    "[st-pending] calls={} fast_hits={} fast_view_hits={} slow={} check_dm_vis={} key_misses={} inner={} may_need={} mat={}",
+                    s.calls, s.fast_hits, s.fast_view_hits, s.slow_calls,
+                    s.check_dm_vis_true, s.key_misses, s.inner_calls, s.may_need_true, s.materialized
+                );
+            }
         }
-        let below0 = |z0: u16| {
-            crate::engine::level::see_through::below_z(vm, z0 + 1)
-                .map(|b| b - 1)
-                .filter(|&b| b < w.depth)
-        };
-        let mut st_zs = Vec::new();
-        let mut visited_z = HashSet::new();
-        while let Some((ox, oy, z0, rw, rh)) = rects.pop() {
-            if z0 >= w.depth || rw == 0 || rh == 0 {
-                continue;
+        // Ultra-fast path: when tile generation, dimensions, lighting-derived
+        // below links, reachable pending/movable epochs, and DM vis state are
+        // unchanged since the last check, skip all world-wide setup.
+        if self.native_see_through.fast_valid
+            && self.native_see_through.fast_below_from_lights_only
+            && self.native_see_through.chunk_cache_gen == st_gen
+            && self.native_see_through.chunk_cache_dims == dims
+            && self.native_see_through.resolved_key_gen == st_gen
+            && self.native_see_through.resolved_key_dims == dims
+            && self.native_see_through.fast_dm_rev == self.vis.dm_revision
+            && self.native_see_through.fast_pending_global == self.pending_insert_epoch
+            && self
+                .native_see_through
+                .resolved_key_pending_z
+                .iter()
+                .all(|&(bz, ep)| self.pending_insert_epoch_at(bz) == ep)
+            && self
+                .native_see_through
+                .fast_movable_z
+                .iter()
+                .all(|&(bz, ep)| self.dm_vis_movable_epoch_at(bz) == ep)
+        {
+            if dbg_on {
+                self.native_see_through.debug_stats.fast_hits += 1;
             }
-            let Some(bz0) = below0(z0) else {
-                continue;
-            };
-            // Nothing deferred on any level below: no tile scan needed.
-            let mut deeper = Some(bz0);
-            let mut hops = 0u16;
-            let mut any_pending = false;
-            while let Some(bz) = deeper {
-                if self.pending_objects.has_z(bz) {
-                    any_pending = true;
-                    break;
+            if !self.native_see_through.fast_any_below_link
+                || (!self.native_see_through.fast_any_pending_below
+                    && !self.native_see_through.resolved_key_check_dm_vis)
+            {
+                return;
+            }
+            if !include_clients {
+                let Some((x, y, z, view)) = extra_view else {
+                    return;
+                };
+                if usize::from(z) >= self.native_see_through.resolved_key_below.len()
+                    || self.native_see_through.resolved_key_below[usize::from(z)].is_none()
+                {
+                    return;
                 }
-                hops += 1;
-                if hops > w.depth {
-                    break;
+                let Some(w) = self.world.as_ref() else {
+                    return;
+                };
+                let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+                let nw = rw.min(width.saturating_sub(ox));
+                let nh = rh.min(height.saturating_sub(oy));
+                if nw == 0 || nh == 0 {
+                    return;
                 }
-                deeper = below0(bz);
+                let norm = (ox, oy, z, nw, nh);
+                if !self.native_see_through.resolved_views.insert(norm) {
+                    if dbg_on {
+                        self.native_see_through.debug_stats.fast_view_hits += 1;
+                    }
+                    return;
+                }
+                let below_cached = std::mem::take(&mut self.native_see_through.resolved_key_below);
+                let check_dm_vis = self.native_see_through.resolved_key_check_dm_vis;
+                self.resolve_pending_native_see_through_rects_inner(
+                    vm,
+                    &[norm],
+                    true,
+                    Some(&below_cached),
+                    check_dm_vis,
+                );
+                self.native_see_through.resolved_key_below = below_cached;
+                return;
             }
-            if !any_pending {
-                continue;
+            let epoch = self.native_see_through.resolve_epoch;
+            let below_cached = std::mem::take(&mut self.native_see_through.resolved_key_below);
+            let mut rects = std::mem::take(&mut self.native_see_through.scratch_rects_in);
+            rects.clear();
+            for c in &mut self.clients {
+                if !c.sent_refresh {
+                    continue;
+                }
+                let Some(rect) = c.cache else {
+                    continue;
+                };
+                if c.pending_st_checked_epoch == epoch && c.pending_st_cache_seen == Some(rect) {
+                    continue;
+                }
+                c.pending_st_checked_epoch = epoch;
+                c.pending_st_cache_seen = Some(rect);
+                let (ox, oy, z0, rw, rh) = rect;
+                let x_end = ox.saturating_add(rw).min(width);
+                let y_end = oy.saturating_add(rh).min(height);
+                if z0 >= depth || ox >= x_end || oy >= y_end {
+                    continue;
+                }
+                if below_cached.get(usize::from(z0)).copied().flatten().is_none() {
+                    continue;
+                }
+                let norm = (ox, oy, z0, x_end - ox, y_end - oy);
+                if self.native_see_through.resolved_views.insert(norm) {
+                    rects.push(norm);
+                }
             }
-            let x0 = ox.saturating_sub(1);
-            let y0 = oy.saturating_sub(1);
-            let x1 = ox.saturating_add(rw).min(w.width);
-            let y1 = oy.saturating_add(rh).min(w.height);
-            let mut found = false;
-            'scan: for y in y0..y1 {
-                for x in x0..x1 {
-                    if tiles.see_through.is_tile(
-                        tiles,
-                        crate::engine::tiles::tile_id(x + 1, y + 1, z0 + 1),
-                    ) {
-                        found = true;
-                        break 'scan;
+            if let Some((x, y, z, view)) = extra_view
+                && z < depth
+                && below_cached.get(usize::from(z)).copied().flatten().is_some()
+                && let Some(w) = self.world.as_ref()
+            {
+                let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+                let nw = rw.min(width.saturating_sub(ox));
+                let nh = rh.min(height.saturating_sub(oy));
+                if nw > 0 && nh > 0 {
+                    let norm = (ox, oy, z, nw, nh);
+                    if self.native_see_through.resolved_views.insert(norm) {
+                        rects.push(norm);
                     }
                 }
             }
-            if found {
-                if self.pending_objects.has_z(bz0) && !st_zs.contains(&bz0) {
-                    st_zs.push(bz0);
+            if !rects.is_empty() {
+                let check_dm_vis = self.native_see_through.resolved_key_check_dm_vis;
+                self.resolve_pending_native_see_through_rects_inner(
+                    vm,
+                    &rects,
+                    true,
+                    Some(&below_cached),
+                    check_dm_vis,
+                );
+            }
+            rects.clear();
+            self.native_see_through.scratch_rects_in = rects;
+            self.native_see_through.resolved_key_below = below_cached;
+            return;
+        }
+        if dbg_on {
+            self.native_see_through.debug_stats.slow_calls += 1;
+        }
+        self.refresh_native_st_tile_cache(tiles, dims);
+        if !self.native_see_through.level_may_have_st.iter().any(|&v| v) {
+            let nst = &mut self.native_see_through;
+            nst.resolve_epoch = 0;
+            nst.resolved_key_gen = st_gen;
+            nst.resolved_key_dims = dims;
+            nst.resolved_key_pending_z.clear();
+            nst.fast_movable_z.clear();
+            nst.fast_valid = true;
+            nst.fast_below_from_lights_only = true;
+            nst.fast_any_below_link = false;
+            nst.fast_any_pending_below = false;
+            nst.resolved_key_check_dm_vis = false;
+            nst.fast_dm_rev = self.vis.dm_revision;
+            nst.fast_pending_global = self.pending_insert_epoch;
+            return;
+        }
+        if !include_clients {
+            let Some((_, _, ez, _)) = extra_view else {
+                return;
+            };
+            if ez >= depth || !self.native_see_through.level_may_have_st[usize::from(ez)] {
+                return;
+            }
+        }
+        let mut below_stack: [Option<u16>; 64] = [None; 64];
+        let mut below_heap: Vec<Option<u16>> = Vec::new();
+        let below_slice: &mut [Option<u16>] = if usize::from(depth) <= below_stack.len() {
+            &mut below_stack[..usize::from(depth)]
+        } else {
+            below_heap.resize(usize::from(depth), None);
+            &mut below_heap
+        };
+        let mut any_below_link = false;
+        let mut below_from_lights_only = true;
+        for z0 in 0..depth {
+            if !self.native_see_through.level_may_have_st[usize::from(z0)] {
+                continue;
+            }
+            let z1 = z0 + 1;
+            let b = if let Some(light_b) = vm.world.light_below_z(i32::from(z1)) {
+                light_b
+                    .filter(|&b| b >= 1 && b <= depth && b != z1)
+                    .map(|b| b - 1)
+            } else {
+                below_from_lights_only = false;
+                crate::engine::level::see_through::below_z(vm, z1)
+                    .map(|b| b - 1)
+                    .filter(|&b| b < depth)
+            };
+            if b.is_some() {
+                any_below_link = true;
+            }
+            below_slice[usize::from(z0)] = b;
+        }
+        if !any_below_link {
+            let nst = &mut self.native_see_through;
+            nst.resolve_epoch = 0;
+            nst.resolved_key_gen = st_gen;
+            nst.resolved_key_dims = dims;
+            nst.resolved_key_below.clear();
+            nst.resolved_key_below.extend_from_slice(below_slice);
+            nst.resolved_key_pending_z.clear();
+            nst.fast_movable_z.clear();
+            nst.fast_valid = below_from_lights_only;
+            nst.fast_below_from_lights_only = below_from_lights_only;
+            nst.fast_any_below_link = false;
+            nst.fast_any_pending_below = false;
+            nst.resolved_key_check_dm_vis = false;
+            nst.fast_dm_rev = self.vis.dm_revision;
+            nst.fast_pending_global = self.pending_insert_epoch;
+            return;
+        }
+        if !include_clients
+            && let Some((_, _, ez, _)) = extra_view
+            && below_slice[usize::from(ez)].is_none()
+        {
+            return;
+        }
+        let mut any_pending_below = false;
+        let mut any_dm_turf_below = false;
+        let mut reachable_stack: [u16; 64] = [0; 64];
+        let mut reachable_len = 0usize;
+        let mut reachable_heap: Vec<u16> = Vec::new();
+        for z0 in 0..depth {
+            let Some(mut cur) = below_slice[usize::from(z0)] else {
+                continue;
+            };
+            let mut hops = 0u16;
+            loop {
+                if !any_pending_below && self.pending_objects.has_z(cur) {
+                    any_pending_below = true;
                 }
-                if visited_z.insert(bz0) {
-                    rects.push((ox, oy, bz0, rw, rh));
+                if !any_dm_turf_below && self.vis.dm_turf_holder_zs.contains_key(&cur) {
+                    if self
+                        .vis
+                        .dm_turfs
+                        .range((cur, 0, 0, 0)..=(cur, u16::MAX, u16::MAX, u32::MAX))
+                        .any(|&(_, _, _, id)| self.dm_holder_may_reach_pending(id, below_slice))
+                    {
+                        any_dm_turf_below = true;
+                    }
+                }
+                let seen = if reachable_heap.is_empty() {
+                    reachable_stack[..reachable_len].contains(&cur)
+                } else {
+                    reachable_heap.contains(&cur)
+                };
+                if !seen {
+                    if reachable_heap.is_empty() && reachable_len < reachable_stack.len() {
+                        reachable_stack[reachable_len] = cur;
+                        reachable_len += 1;
+                    } else {
+                        if reachable_heap.is_empty() {
+                            reachable_heap.extend_from_slice(&reachable_stack[..reachable_len]);
+                        }
+                        reachable_heap.push(cur);
+                    }
+                }
+                hops += 1;
+                if hops >= depth || !self.native_see_through.level_may_have_st[usize::from(cur)] {
+                    break;
+                }
+                let Some(next_b) = below_slice[usize::from(cur)] else {
+                    break;
+                };
+                cur = next_b;
+            }
+        }
+        let reachable_slice: &[u16] = if reachable_heap.is_empty() {
+            &reachable_stack[..reachable_len]
+        } else {
+            &reachable_heap
+        };
+        let has_dm_edge = !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
+        let any_dm_movable_below = if has_dm_edge && !self.vis.by_movable.is_empty() {
+            let cache_hit = {
+                let nst = &self.native_see_through;
+                nst.below_movable_cache_valid
+                    && nst.below_movable_cache_rev == self.vis.by_movable_revision
+                    && nst.below_movable_cache_z.len() == reachable_slice.len()
+                    && nst
+                        .below_movable_cache_z
+                        .iter()
+                        .zip(reachable_slice.iter())
+                        .all(|(&(bz, mep, pep), &rbz)| {
+                            bz == rbz
+                                && self.dm_vis_movable_epoch_at(bz) == mep
+                                && self.pending_insert_epoch_at(bz) == pep
+                        })
+            };
+            if !cache_hit {
+                let mut holders_below = std::mem::take(&mut self.native_see_through.below_movable_holders);
+                holders_below.clear();
+                for (&obj, holders) in &self.vis.by_movable {
+                    let on_reachable = self
+                        .world
+                        .as_ref()
+                        .and_then(|w| w.objects.get(obj))
+                        .is_some_and(|o| reachable_slice.contains(&o.z))
+                        || self
+                            .pending_objects
+                            .bucket_of(obj)
+                            .is_some_and(|b| reachable_slice.contains(&b.z()));
+                    if on_reachable {
+                        holders_below.extend_from_slice(holders);
+                    }
+                }
+                let nst = &mut self.native_see_through;
+                let p_epochs = &self.pending_insert_epoch_by_z;
+                let m_epochs = &self.dm_vis_movable_epoch_by_z;
+                nst.below_movable_holders = holders_below;
+                nst.below_movable_cache_valid = true;
+                nst.below_movable_cache_rev = self.vis.by_movable_revision;
+                nst.below_movable_cache_z.clear();
+                for &bz in reachable_slice {
+                    nst.below_movable_cache_z.push((
+                        bz,
+                        m_epochs.get(usize::from(bz)).copied().unwrap_or(0),
+                        p_epochs.get(usize::from(bz)).copied().unwrap_or(0),
+                    ));
+                }
+            }
+            self.native_see_through
+                .below_movable_holders
+                .iter()
+                .any(|&h| self.dm_holder_may_reach_pending(h, below_slice))
+        } else {
+            false
+        };
+        let check_dm_vis = has_dm_edge && (any_dm_turf_below || any_dm_movable_below);
+        if dbg_on && check_dm_vis {
+            self.native_see_through.debug_stats.check_dm_vis_true += 1;
+        }
+        if !any_pending_below && !check_dm_vis {
+            let nst = &mut self.native_see_through;
+            let p_epochs = &self.pending_insert_epoch_by_z;
+            let m_epochs = &self.dm_vis_movable_epoch_by_z;
+            nst.resolve_epoch = 0;
+            nst.resolved_key_gen = st_gen;
+            nst.resolved_key_dims = dims;
+            nst.resolved_key_below.clear();
+            nst.resolved_key_below.extend_from_slice(below_slice);
+            nst.resolved_key_pending_z.clear();
+            nst.fast_movable_z.clear();
+            for &bz in reachable_slice {
+                nst.resolved_key_pending_z
+                    .push((bz, p_epochs.get(usize::from(bz)).copied().unwrap_or(0)));
+                nst.fast_movable_z
+                    .push((bz, m_epochs.get(usize::from(bz)).copied().unwrap_or(0)));
+            }
+            nst.fast_valid = below_from_lights_only;
+            nst.fast_below_from_lights_only = below_from_lights_only;
+            nst.fast_any_below_link = true;
+            nst.fast_any_pending_below = false;
+            nst.resolved_key_check_dm_vis = false;
+            nst.fast_dm_rev = self.vis.dm_revision;
+            nst.fast_pending_global = self.pending_insert_epoch;
+            return;
+        }
+        let key_matches = {
+            let nst = &self.native_see_through;
+            nst.resolve_epoch != 0
+                && nst.resolved_key_gen == st_gen
+                && nst.resolved_key_dims == dims
+                && nst.resolved_key_below.as_slice() == below_slice
+                && nst.resolved_key_check_dm_vis == check_dm_vis
+                && nst.resolved_key_pending_z.len() == reachable_slice.len()
+                && nst
+                    .resolved_key_pending_z
+                    .iter()
+                    .zip(reachable_slice.iter())
+                    .all(|(&(bz, ep), &rbz)| bz == rbz && self.pending_insert_epoch_at(bz) == ep)
+                && (!check_dm_vis
+                    || (nst.resolved_key_dm_rev == self.vis.dm_revision
+                        && nst.resolved_key_pending_global == self.pending_insert_epoch
+                        && nst.resolved_key_movable_z.len() == reachable_slice.len()
+                        && nst
+                            .resolved_key_movable_z
+                            .iter()
+                            .zip(reachable_slice.iter())
+                            .all(|(&(bz, ep), &rbz)| {
+                                bz == rbz && self.dm_vis_movable_epoch_at(bz) == ep
+                            })))
+        };
+        if !key_matches {
+            if dbg_on {
+                self.native_see_through.debug_stats.key_misses += 1;
+            }
+            let nst = &mut self.native_see_through;
+            let p_epochs = &self.pending_insert_epoch_by_z;
+            let m_epochs = &self.dm_vis_movable_epoch_by_z;
+            nst.resolve_epoch = nst.resolve_epoch.wrapping_add(1).max(1);
+            nst.resolved_views.clear();
+            nst.resolved_key_gen = st_gen;
+            nst.resolved_key_dims = dims;
+            nst.resolved_key_below.clear();
+            nst.resolved_key_below.extend_from_slice(below_slice);
+            nst.resolved_key_check_dm_vis = check_dm_vis;
+            nst.resolved_key_pending_z.clear();
+            for &bz in reachable_slice {
+                nst.resolved_key_pending_z
+                    .push((bz, p_epochs.get(usize::from(bz)).copied().unwrap_or(0)));
+            }
+            nst.resolved_key_dm_rev = self.vis.dm_revision;
+            nst.resolved_key_pending_global = self.pending_insert_epoch;
+            nst.resolved_key_movable_z.clear();
+            if check_dm_vis {
+                for &bz in reachable_slice {
+                    nst.resolved_key_movable_z
+                        .push((bz, m_epochs.get(usize::from(bz)).copied().unwrap_or(0)));
                 }
             }
         }
-        st_zs.sort_unstable();
-        for z in st_zs {
-            self.resolve_pending_objects_for_z(vm, z);
+        {
+            let nst = &mut self.native_see_through;
+            let m_epochs = &self.dm_vis_movable_epoch_by_z;
+            nst.fast_movable_z.clear();
+            for &bz in reachable_slice {
+                nst.fast_movable_z
+                    .push((bz, m_epochs.get(usize::from(bz)).copied().unwrap_or(0)));
+            }
+            nst.fast_valid = below_from_lights_only;
+            nst.fast_below_from_lights_only = below_from_lights_only;
+            nst.fast_any_below_link = true;
+            nst.fast_any_pending_below = any_pending_below;
+            nst.fast_dm_rev = self.vis.dm_revision;
+            nst.fast_pending_global = self.pending_insert_epoch;
         }
+        let epoch = self.native_see_through.resolve_epoch;
+        let mut rects = std::mem::take(&mut self.native_see_through.scratch_rects_in);
+        rects.clear();
+        if include_clients {
+            for c in &mut self.clients {
+                if !c.sent_refresh {
+                    continue;
+                }
+                let Some(rect) = c.cache else {
+                    continue;
+                };
+                if c.pending_st_checked_epoch == epoch && c.pending_st_cache_seen == Some(rect) {
+                    continue;
+                }
+                c.pending_st_checked_epoch = epoch;
+                c.pending_st_cache_seen = Some(rect);
+                let (ox, oy, z0, rw, rh) = rect;
+                let x_end = ox.saturating_add(rw).min(width);
+                let y_end = oy.saturating_add(rh).min(height);
+                if z0 >= depth || ox >= x_end || oy >= y_end {
+                    continue;
+                }
+                if below_slice[usize::from(z0)].is_none() {
+                    continue;
+                }
+                let norm = (ox, oy, z0, x_end - ox, y_end - oy);
+                if self.native_see_through.resolved_views.insert(norm) {
+                    rects.push(norm);
+                }
+            }
+        }
+        if let Some((x, y, z, view)) = extra_view
+            && z < depth
+            && below_slice[usize::from(z)].is_some()
+            && let Some(w) = self.world.as_ref()
+        {
+            let (ox, oy, rw, rh) = w.cache_rect(x, y, view);
+            let nw = rw.min(width.saturating_sub(ox));
+            let nh = rh.min(height.saturating_sub(oy));
+            if nw > 0 && nh > 0 {
+                let norm = (ox, oy, z, nw, nh);
+                if self.native_see_through.resolved_views.insert(norm) {
+                    rects.push(norm);
+                }
+            }
+        }
+        if rects.is_empty() {
+            self.native_see_through.scratch_rects_in = rects;
+            return;
+        }
+        self.resolve_pending_native_see_through_rects_inner(
+            vm,
+            &rects,
+            true,
+            Some(below_slice),
+            check_dm_vis,
+        );
+        rects.clear();
+        self.native_see_through.scratch_rects_in = rects;
+    }
+
+    fn resolve_pending_native_see_through_rects(
+        &mut self,
+        vm: &Vm<'_>,
+        initial_rects: Vec<(u16, u16, u16, u16, u16)>,
+        follow_dm_vis: bool,
+    ) -> bool {
+        let _stage = crate::serve_samples::WireStage::NativeSeeThroughPending.time();
+        let _span = crate::slow_tick::span("native_see_through_pending");
+        if self.pending_objects.is_empty() || initial_rects.is_empty() {
+            return false;
+        }
+        let Some(tiles) = vm.world.tiles.as_deref().filter(|t| t.see_through.active()) else {
+            return false;
+        };
+        let Some(dims) = self.world.as_ref().map(|w| (w.width, w.height, w.depth)) else {
+            return false;
+        };
+        self.refresh_native_st_tile_cache(tiles, dims);
+        let check_dm_vis = follow_dm_vis && !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
+        self.resolve_pending_native_see_through_rects_inner(vm, &initial_rects, follow_dm_vis, None, check_dm_vis)
+    }
+
+    fn resolve_pending_native_see_through_rects_inner(
+        &mut self,
+        vm: &Vm<'_>,
+        initial_rects: &[(u16, u16, u16, u16, u16)],
+        _follow_dm_vis: bool,
+        below_cache: Option<&[Option<u16>]>,
+        check_dm_vis: bool,
+    ) -> bool {
+        if self.pending_objects.is_empty() || initial_rects.is_empty() {
+            return false;
+        }
+        let Some(tiles) = vm.world.tiles.as_deref().filter(|t| t.see_through.active()) else {
+            return false;
+        };
+        let Some((width, height, depth)) = self.world.as_ref().map(|w| (w.width, w.height, w.depth)) else {
+            return false;
+        };
+        let below0 = |z0: u16| {
+            if let Some(cache) = below_cache {
+                cache.get(usize::from(z0)).copied().flatten()
+            } else {
+                crate::engine::level::see_through::below_z(vm, z0 + 1)
+                    .map(|b| b - 1)
+                    .filter(|&b| b < depth)
+            }
+        };
+        let mut materialized_any = false;
+        let dbg_on = debug_st_pending_enabled();
+        if dbg_on {
+            self.native_see_through.debug_stats.inner_calls += 1;
+        }
+        let mut visited_rects = std::mem::take(&mut self.native_see_through.scratch_visited);
+        visited_rects.clear();
+        let mut rects = std::mem::take(&mut self.native_see_through.scratch_rects);
+        rects.clear();
+        rects.extend(
+            initial_rects
+                .iter()
+                .map(|&(ox, oy, z0, rw, rh)| (ox, oy, z0, rw, rh, 0)),
+        );
+        let mut projected = std::mem::take(&mut self.native_see_through.scratch_projected);
+        let mut dm_vis_rects = std::mem::take(&mut self.native_see_through.scratch_dm_vis);
+        while !rects.is_empty() && !self.pending_objects.is_empty() {
+            projected.clear();
+            dm_vis_rects.clear();
+            while let Some((ox, oy, z0, rw, rh, hops)) = rects.pop() {
+                if z0 >= depth || rw == 0 || rh == 0 || hops > depth {
+                    continue;
+                }
+                let x_end = ox.saturating_add(rw).min(width);
+                let y_end = oy.saturating_add(rh).min(height);
+                if ox >= x_end || oy >= y_end {
+                    continue;
+                }
+                if !self
+                    .native_see_through
+                    .level_may_have_st
+                    .get(usize::from(z0))
+                    .copied()
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(bz0) = below0(z0) else {
+                    continue;
+                };
+                if !visited_rects.is_empty() || !rects.is_empty() || hops > 0 {
+                    if !visited_rects.insert((ox, oy, z0, x_end - ox, y_end - oy)) {
+                        continue;
+                    }
+                }
+                // Fast negative check: skip tile inspection when no reachable level below
+                // has any pending objects in a chunk that can project through the chain
+                // starting at `z0` (or DM vis holders when `check_dm_vis`).
+                let mut may_need = false;
+                if check_dm_vis {
+                    let mut cur = bz0;
+                    let mut d_hops = 0u16;
+                    loop {
+                        if self.pending_objects.has_in_rect(cur, ox, oy, x_end, y_end)
+                            || self.vis.dm_turf_holder_zs.contains_key(&cur)
+                            || !self.vis.by_movable.is_empty()
+                        {
+                            may_need = true;
+                            break;
+                        }
+                        d_hops += 1;
+                        if d_hops >= depth
+                            || !self
+                                .native_see_through
+                                .level_may_have_st
+                                .get(usize::from(cur))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        let Some(next_bz) = below0(cur) else {
+                            break;
+                        };
+                        cur = next_bz;
+                    }
+                } else {
+                    let mut chain_stack = [(0u16, 0u16); 16];
+                    let mut chain_len = 0usize;
+                    let mut chain_heap: Vec<(u16, u16)> = Vec::new();
+                    let mut prev = z0;
+                    let mut cur = bz0;
+                    let mut d_hops = 0u16;
+                    let mut any_pending_on_chain = false;
+                    let mut any_whole = false;
+                    loop {
+                        if self.pending_objects.has_z(cur) {
+                            any_pending_on_chain = true;
+                            if self.pending_objects.has_whole_z(cur) {
+                                any_whole = true;
+                            }
+                        }
+                        if chain_heap.is_empty() && chain_len < chain_stack.len() {
+                            chain_stack[chain_len] = (prev, cur);
+                            chain_len += 1;
+                        } else {
+                            if chain_heap.is_empty() {
+                                chain_heap.extend_from_slice(&chain_stack[..chain_len]);
+                            }
+                            chain_heap.push((prev, cur));
+                        }
+                        d_hops += 1;
+                        if d_hops >= depth
+                            || !self
+                                .native_see_through
+                                .level_may_have_st
+                                .get(usize::from(cur))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        let Some(next_bz) = below0(cur) else {
+                            break;
+                        };
+                        prev = cur;
+                        cur = next_bz;
+                    }
+                    if any_pending_on_chain {
+                        let chain: &[(u16, u16)] = if chain_heap.is_empty() {
+                            &chain_stack[..chain_len]
+                        } else {
+                            &chain_heap
+                        };
+                        let cx0 = ox >> PENDING_CHUNK_SHIFT;
+                        let cy0 = oy >> PENDING_CHUNK_SHIFT;
+                        let cx1 = (x_end - 1) >> PENDING_CHUNK_SHIFT;
+                        let cy1 = (y_end - 1) >> PENDING_CHUNK_SHIFT;
+                        'chunks: for cy in cy0..=cy1 {
+                            for cx in cx0..=cx1 {
+                                if !any_whole
+                                    && !chain
+                                        .iter()
+                                        .any(|&(_, lz)| self.pending_objects.has_chunk(lz, cx, cy))
+                                {
+                                    continue;
+                                }
+                                for &(uz, lz) in chain {
+                                    let (has_st, scanned) = tiles.chunk_has_see_through_with_ring(
+                                        uz,
+                                        cx,
+                                        cy,
+                                        width,
+                                        height,
+                                        &mut self.native_see_through.dense_chunk_masks,
+                                        &mut self.native_see_through.chunk_has_st_ring,
+                                    );
+                                    #[cfg(test)]
+                                    {
+                                        self.test_native_st_tile_scans += scanned;
+                                    }
+                                    #[cfg(not(test))]
+                                    let _ = scanned;
+                                    if !has_st {
+                                        break;
+                                    }
+                                    if self.pending_objects.has_chunk(lz, cx, cy)
+                                        || self.pending_objects.has_whole_z(lz)
+                                    {
+                                        may_need = true;
+                                        break 'chunks;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !may_need {
+                    continue;
+                }
+                if dbg_on {
+                    self.native_see_through.debug_stats.may_need_true += 1;
+                }
+                if visited_rects.is_empty() {
+                    visited_rects.insert((ox, oy, z0, x_end - ox, y_end - oy));
+                }
+                let (bounds, scanned) = tiles.see_through_projected_bounds(
+                    z0,
+                    ox,
+                    oy,
+                    x_end,
+                    y_end,
+                    width,
+                    height,
+                    &mut self.native_see_through.dense_chunk_masks,
+                );
+                #[cfg(test)]
+                {
+                    self.test_native_st_tile_scans += scanned;
+                }
+                #[cfg(not(test))]
+                let _ = scanned;
+                if let Some((px0, py0, px1, py1)) = bounds {
+                    if self.pending_objects.has_in_rect(bz0, px0, py0, px1, py1) {
+                        projected.push((bz0, px0, py0, px1, py1));
+                    }
+                    if check_dm_vis
+                        && (self.vis.dm_turf_holder_zs.contains_key(&bz0)
+                            || !self.vis.by_movable.is_empty())
+                    {
+                        dm_vis_rects.push((bz0, px0, py0, px1, py1));
+                    }
+                    if below0(bz0).is_some()
+                        && self
+                            .native_see_through
+                            .level_may_have_st
+                            .get(usize::from(bz0))
+                            .copied()
+                            .unwrap_or(false)
+                    {
+                        rects.push((px0, py0, bz0, px1 - px0, py1 - py0, hops + 1));
+                    }
+                }
+            }
+            if !projected.is_empty() {
+                let mut ids = Vec::new();
+                for &(bz0, px0, py0, px1, py1) in &projected {
+                    ids.extend(self.pending_objects.take_rect(bz0, px0, py0, px1, py1));
+                }
+                if !ids.is_empty() {
+                    #[cfg(test)]
+                    {
+                        self.test_native_st_materialized += ids.len();
+                    }
+                    if dbg_on {
+                        self.native_see_through.debug_stats.materialized += ids.len() as u64;
+                    }
+                    self.materialize_pending_ids(vm, ids);
+                    materialized_any = true;
+                }
+            }
+            if check_dm_vis && !dm_vis_rects.is_empty() && !self.pending_objects.is_empty() {
+                let mut queue = Vec::new();
+                if let Some(w) = self.world.as_ref() {
+                    for &(bz0, px0, py0, px1, py1) in &dm_vis_rects {
+                        if self.vis.dm_turf_holder_zs.contains_key(&bz0) {
+                            let last_x = px1 - 1;
+                            for row in py0..py1 {
+                                queue.extend(
+                                    self.vis
+                                        .dm_turfs
+                                        .range((bz0, row, px0, 0)..=(bz0, row, last_x, u32::MAX))
+                                        .map(|&(_, _, _, id)| id),
+                                );
+                            }
+                        }
+                        if !self.vis.by_movable.is_empty() {
+                            for obj in w.objects.in_rect(px0, py0, px1 - px0, py1 - py0, bz0) {
+                                if let Some(holders) = self.vis.by_movable.get(&obj.object_id) {
+                                    queue.extend_from_slice(holders);
+                                }
+                            }
+                        }
+                    }
+                }
+                if !queue.is_empty() {
+                    let (turfs, movables, st_cells) = self.collect_pending_vis_targets_from_queue(vm, queue);
+                    if self.materialize_pending_vis_targets(vm, turfs, movables) {
+                        materialized_any = true;
+                    }
+                    for (sx, sy, sz) in st_cells {
+                        rects.push((sx, sy, sz, 1, 1, 0));
+                    }
+                }
+            }
+        }
+        visited_rects.clear();
+        rects.clear();
+        projected.clear();
+        dm_vis_rects.clear();
+        self.native_see_through.scratch_visited = visited_rects;
+        self.native_see_through.scratch_rects = rects;
+        self.native_see_through.scratch_projected = projected;
+        self.native_see_through.scratch_dm_vis = dm_vis_rects;
+        materialized_any
     }
 
     fn resolve_pending_vis_zs(&mut self, vm: &Vm<'_>, extra_view: Option<(u16, u16, u16, Viewport)>) {
+        self.resolve_pending_vis_zs_inner(vm, extra_view, true);
+    }
+
+    fn resolve_pending_vis_zs_inner(
+        &mut self,
+        vm: &Vm<'_>,
+        extra_view: Option<(u16, u16, u16, Viewport)>,
+        run_native_see_through: bool,
+    ) {
         if self.pending_objects.is_empty() {
             return;
         }
-        self.resolve_pending_native_see_through(vm, extra_view, true);
+        if run_native_see_through {
+            self.resolve_pending_native_see_through(vm, extra_view, true);
+        }
         if self.pending_objects.is_empty() || self.vis.holders.is_empty() {
             return;
         }
@@ -7872,7 +8986,7 @@ impl Server {
             }
             return;
         }
-        if !self.has_pending_vis_edge() {
+        if !self.has_pending_vis_edge(vm) {
             return;
         }
         // Only resolve pending chunks/movables reachable from a viewer's visible
@@ -7907,7 +9021,7 @@ impl Server {
                 let state = &*self.vis;
                 let collect_map = |c: &MapLink| -> Vec<u32> {
                     if c.sent_refresh {
-                        c.visible_holders(state, world)
+                        c.visible_dm_vis_holders(state, world)
                     } else {
                         let mut out = Vec::new();
                         if let Some(id) = c.self_mob
@@ -7961,12 +9075,12 @@ impl Server {
                     let rw = rw.min(w.width.saturating_sub(ox));
                     let rh = rh.min(w.height.saturating_sub(oy));
                     if rw > 0 && rh > 0 {
-                        if state.turf_holder_zs.contains_key(&z) {
+                        if state.dm_turf_holder_zs.contains_key(&z) {
                             let last_x = ox + rw - 1;
                             for row in oy..oy + rh {
                                 queue.extend(
                                     state
-                                        .turfs
+                                        .dm_turfs
                                         .range((z, row, ox, 0)..=(z, row, last_x, u32::MAX))
                                         .map(|&(_, _, _, id)| id),
                                 );
@@ -7991,11 +9105,16 @@ impl Server {
                 c.pending_vis_hud_len = c.hud_by_object.len();
                 c.pending_vis_refresh_seen = c.sent_refresh;
             }
-            let (turfs, movables) = self.collect_pending_vis_targets_from_queue(queue);
-            if !self.materialize_pending_vis_targets(vm, turfs, movables) {
+            let (turfs, movables, st_cells) = self.collect_pending_vis_targets_from_queue(vm, queue);
+            let mut progressed = self.materialize_pending_vis_targets(vm, turfs, movables);
+            if !st_cells.is_empty() && !self.pending_objects.is_empty() {
+                let st_rects = st_cells.into_iter().map(|(sx, sy, sz)| (sx, sy, sz, 1, 1)).collect();
+                progressed |= self.resolve_pending_native_see_through_rects(vm, st_rects, false);
+            }
+            if !progressed {
                 break;
             }
-            if !self.has_pending_vis_edge() {
+            if !self.has_pending_vis_edge(vm) {
                 break;
             }
             iteration += 1;
@@ -8400,6 +9519,8 @@ impl Server {
                 let mut any_active = false;
                 for client in &mut self.clients {
                     client.pending_vis_checked_epoch = 0;
+                    client.pending_st_checked_epoch = 0;
+                    client.pending_st_cache_seen = None;
                     if !client.sent_refresh {
                         continue;
                     }
@@ -8719,7 +9840,10 @@ impl Server {
                 world.refresh_draw_bounds(vm, &config.resources, object);
                 self.changed_objects.push(object);
                 if pos_changed && self.vis.by_movable.contains_key(&object) {
-                    self.bump_vis_pending_epoch();
+                    self.bump_dm_vis_movable_epoch_at(z);
+                    // Moving an existing movable cannot change whether any DM vis edge
+                    // targets a pending object; bump epoch without clearing `vis_has_pending_edge`.
+                    self.vis_pending_epoch = self.vis_pending_epoch.wrapping_add(1).max(1);
                 }
             } else if world.refresh_draw_bounds(vm, &config.resources, object) {
                 self.changed_objects.push(object);
@@ -8741,7 +9865,8 @@ impl Server {
         }
         self.changed_objects.push(object);
         if self.vis.by_movable.contains_key(&object) {
-            self.bump_vis_pending_epoch();
+            self.bump_dm_vis_movable_epoch_at(z);
+            self.vis_pending_epoch = self.vis_pending_epoch.wrapping_add(1).max(1);
         }
         if crate::net::trace("map") {
             eprintln!("[map] placed object={object} appid={appid} ref={reference} key={key}");

@@ -32,6 +32,10 @@ impl Registry {
         self.active_count.get() != 0
     }
 
+    pub(crate) fn classes_ref(&self) -> std::cell::Ref<'_, Vec<bool>> {
+        self.classes.borrow()
+    }
+
     pub(crate) fn generation(&self) -> u64 {
         self.generation.get()
     }
