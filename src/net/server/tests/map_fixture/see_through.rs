@@ -1409,6 +1409,78 @@ fn sixty_clients_work_counting_off_sea_and_walking_on_sea() {
         server.flush_vis_contents(vm);
         server.finish_map_tick(vm);
 
+        // A movable on L2 beneath sea with a non-pending leaf vis_contents overlay
+        // (e.g. a fish/prop glow) must not force check_dm_vis or cause tile scans;
+        // once a pending target is added to its vis_contents, it must materialize.
+        let fish_on_l2 = spawn_beacon_at(vm, fx.beacon_class, 28, 28, 1);
+        let fish_glow = spawn_beacon_at(vm, fx.beacon_class, 28, 28, 1);
+        let pending_via_fish = spawn_beacon_at(vm, fx.beacon_class, 114, 114, 0);
+        server.place_movable(vm, fish_on_l2);
+        server.place_movable(vm, fish_glow);
+        server.place_movable(vm, pending_via_fish);
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(!server.pending_objects.contains(fish_on_l2));
+        assert!(!server.pending_objects.contains(fish_glow));
+        assert!(server.pending_objects.contains(pending_via_fish));
+        {
+            let frame = vm.standalone_frame(WORLD, 0);
+            frame.set_cache(Val::object(fish_on_l2));
+            let list_id = vm.lists().create(vec![Val::object(fish_glow)], false);
+            vm.vis_assign(&frame, &Var::Field(vis_field), Val { tag: 0x28, data: list_id })
+                .unwrap();
+        }
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(server.pending_objects.contains(pending_via_fish));
+        server.test_native_st_tile_scans = 0;
+        server.test_native_st_materialized = 0;
+        for step in 0..3u16 {
+            server.begin_map_tick(vm);
+            for (i, &(conn, mob, _)) in clients.iter().enumerate() {
+                let dx = step % 2;
+                let pos = (24 + (i as u16 % 10) + dx, 24 + (i as u16 / 10) * 2, 2);
+                server.resync_view(
+                    vm,
+                    conn,
+                    ViewTarget {
+                        mob,
+                        eye: mob,
+                        mob_mapped: true,
+                        eye_perspective: false,
+                        dir: 2,
+                        pos: Some(pos),
+                        view: (15, 15),
+                    },
+                );
+            }
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+        }
+        assert_eq!(
+            server.test_native_st_tile_scans, 0,
+            "non-pending leaf vis_contents overlay under sea must not force tile scans"
+        );
+        assert_eq!(server.test_native_st_materialized, 0);
+        {
+            let frame = vm.standalone_frame(WORLD, 0);
+            frame.set_cache(Val::object(fish_on_l2));
+            let list_id = vm
+                .lists()
+                .create(vec![Val::object(fish_glow), Val::object(pending_via_fish)], false);
+            vm.vis_assign(&frame, &Var::Field(vis_field), Val { tag: 0x28, data: list_id })
+                .unwrap();
+        }
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(
+            !server.pending_objects.contains(pending_via_fish),
+            "adding a pending target to an L2 movable's vis_contents must materialize it"
+        );
+
         // Cache invalidation 1: newly deferred pending object under an already-resolved sea tile.
         let fresh_under_sea = spawn_beacon_at(vm, fx.beacon_class, 30, 30, 1);
         server.place_movable(vm, fresh_under_sea);
