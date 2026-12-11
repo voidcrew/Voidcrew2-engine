@@ -312,22 +312,29 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         .map(|(i, v)| Ok((u8::try_from(i).map_err(|_| "too many areas")?, area(cx, v)?)))
         .collect::<Result<Vec<_>, String>>()?;
 
-    let reset = match &a[6..] {
-        [] => None,
-        [_, v] | [_, v, _] => Some(Proto {
-            class: api::arg_class(cx, a, 6)?,
-            area: area(cx, *v)?,
-        }),
+    let reset = match a.get(6..8) {
+        None if a.len() == 6 => None,
+        Some([c, v]) if a.len() >= 8 => {
+            if c.tag == 0 && v.tag == 0 {
+                None
+            } else {
+                Some(Proto {
+                    class: api::arg_class(cx, a, 6)?,
+                    area: area(cx, *v)?,
+                })
+            }
+        }
         _ => return Err("provide both release turf class and release area".into()),
     };
     // The optional ninth argument selects a whole-plane area count (turf path)
     // or supplies the recipe's perimeter and air policy (options list).
     let (counted_type, recipe_options) = match a.get(8).copied() {
-        None => (None, None),
+        None | Some(Val { tag: 0, .. }) => (None, None),
         Some(v) if v.tag == 0x0a => (Some(v), None),
         Some(v) if v.tag == 0x28 => (None, Some(v)),
         Some(_) => return Err("expected a counted turf type or recipe options list".into()),
     };
+    let edge_smooth = a.get(9).is_some_and(|v| v.truthy());
     let (r, install, convert_ms) = if let Ok(data) =
         cx.vm
             .engine
@@ -344,7 +351,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         data?
     } else {
         let (r, i, ms) =
-            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas, recipe_options)?;
+            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas, recipe_options, edge_smooth)?;
         (r, i, Some(ms))
     };
     let mut op = bands::Operation::commit(cx.vm, r, install, reset)?;
@@ -445,7 +452,7 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         None
     };
-    let bulk = a.get(3).is_none_or(|v| v.truthy());
+    let bulk = a.get(3).is_some_and(|v| v.truthy());
     let mut active = cx.vm.engine.bands.active.borrow_mut();
     let session = active.get_mut(&id).unwrap();
     if let Some((job, _)) = session.source {

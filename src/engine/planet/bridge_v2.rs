@@ -818,7 +818,7 @@ impl Output {
 }
 
 pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16, x: u16, y: u16,
-    areas: &[(u8,u32)], options: Option<Val>) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
+    areas: &[(u8,u32)], options: Option<Val>, edge_smooth: bool) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
     use crate::engine::level::bands::Install;
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
@@ -832,9 +832,15 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
                 Err("authored commit options require a recipe job".into())
             }
         }).transpose()?.unwrap_or((None, false));
-        let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref())?;
+        let rect = InstalledRect {
+            z,
+            x,
+            y,
+            w: selected.level.data.width,
+            h: selected.level.data.height,
+        };
+        let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref(), rect, edge_smooth)?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;
-        let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
         let mut plan = Install::begin(
             cx.vm, rect, data, areas, selected.prepared.layout.clone(), columns,
             perimeter.is_some_and(|p| p.image_multiz),

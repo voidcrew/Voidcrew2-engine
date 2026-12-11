@@ -457,7 +457,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         }
         versions.extend([("level_certify", Val::num(1.)), ("level_image", Val::num(3.)), ("level_lighting", Val::num(2.)),
             ("level_air", Val::num(1.)), ("region_all_type", Val::num(1.)), ("level_release_vertical", Val::num(1.)),
-            ("level_commit_bands", Val::num(2.)), ("level_commit_concurrent", Val::num(1.)), ("level_commit_bulk", Val::num(1.)), ("level_stack", Val::num(1.)), ("planet_table", Val::num(1.)),
+            ("level_commit_bands", Val::num(2.)), ("level_commit_concurrent", Val::num(1.)), ("level_commit_bulk", Val::num(1.)), ("level_edge_smooth", Val::num(1.)), ("level_eager_certify", Val::num(1.)), ("level_stack", Val::num(1.)), ("planet_table", Val::num(1.)),
             ("level_cleanup", Val::num(4.)), ("level_cleanup_movables", Val::num(1.)), ("level_cleanup_seal", Val::num(2.)), ("level_pristine", Val::num(1.)),
             ("stable_turf_refs", Val::num(1.)), ("level_area_lists", Val::num(1.)), ("level_legacy_table", Val::num(1.))]);
     }
