@@ -1288,7 +1288,9 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { name: "rd_ho_install", system: "handover", min_args: 1, max_args: 1, call: transfer::install },
         BridgeEntry { name: "rd_ho_pool_configure", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_configure },
         BridgeEntry { name: "rd_ho_pool_set_targets", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_set_targets },
-        BridgeEntry { name: "rd_ho_pool_request", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_request },
+        BridgeEntry { name: "rd_ho_pool_request", system: "handover", min_args: 1, max_args: 3, call: pool::bridge_request },
+        BridgeEntry { name: "rd_ho_pool_consume", system: "handover", min_args: 2, max_args: 2, call: pool::bridge_consume },
+        BridgeEntry { name: "rd_ho_pool_cancel_owner", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_cancel_owner },
         BridgeEntry { name: "rd_ho_pool_next", system: "handover", min_args: 0, max_args: 1, call: pool::bridge_next },
         BridgeEntry { name: "rd_ho_pool_cancel_inflight", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_cancel_inflight },
         BridgeEntry { name: "rd_ho_pool_has", system: "handover", min_args: 1, max_args: 1, call: pool::bridge_has },
@@ -2155,7 +2157,7 @@ mod tests {
             },
         ]);
         // Demand takes priority over background targets.
-        let pushed = pool::request_demand(vec![("/dem|2".into(), "/dem".into(), "ice".into(), 2, 1)]);
+        let pushed = pool::request_demand(vec![("/dem|2".into(), "/dem".into(), "ice".into(), 2, 1)], None, 0);
         assert_eq!(pushed, 1);
         match pool::next_work(0) {
             pool::NextWork::Build { item, is_demand } => {
@@ -2835,5 +2837,83 @@ mod tests {
             );
             assert_eq!(res_override, cap_override);
         });
+    }
+
+    #[test]
+    fn additive_multi_owner_demand_priority_eviction_pinning_and_cancel() {
+        pool::reset_for_test();
+        let mk_entry = |key: &str, bytes: usize| pool::PoolEntry {
+            key: key.to_owned(),
+            doc_json: std::sync::Arc::from(vec![b'x'; bytes].into_boxed_slice()),
+            noop_offsets: Vec::new(),
+            bytes,
+            build_ms: 1.0,
+            capture_ms: 1.0,
+        };
+        let req = |key: &str, n: usize| {
+            (key.to_owned(), format!("/datum/map_template/ruin/{key}"), "beach".to_owned(), 2, n)
+        };
+
+        // 3 concurrent planets each request 2 copies of "bar" (prio 0) and 2 copies of "def_bar" (prio 1),
+        // plus one distinct near ruin each so round-robin + priority ordering is exercised.
+        pool::request_demand(vec![req("bar", 2), req("near_a", 1)], Some("p1|near".into()), 0);
+        pool::request_demand(vec![req("bar", 2), req("near_b", 1)], Some("p2|near".into()), 0);
+        pool::request_demand(vec![req("bar", 2), req("near_c", 1)], Some("p3|near".into()), 0);
+        pool::request_demand(vec![req("bar", 3), req("def_a", 1)], Some("p1|def".into()), 1);
+
+        // Priority 0 must build all 6 copies of "bar" + 3 distinct near ruins before ANY prio-1 item.
+        let mut prio0_keys: HashMap<String, usize> = HashMap::new();
+        for _ in 0..9 {
+            match pool::next_work(0) {
+                pool::NextWork::Build { item, is_demand } => {
+                    assert!(is_demand);
+                    assert_ne!(item.key, "def_a", "priority 1 must wait for priority 0");
+                    *prio0_keys.entry(item.key.clone()).or_default() += 1;
+                    assert!(pool::push_entry(mk_entry(&item.key, 1024)));
+                }
+                _ => panic!("expected priority-0 demand work"),
+            }
+        }
+        assert_eq!(prio0_keys.get("bar").copied(), Some(6), "3 owners x 2 copies must be additive");
+        assert_eq!(prio0_keys.get("near_a").copied(), Some(1));
+        assert_eq!(prio0_keys.get("near_b").copied(), Some(1));
+        assert_eq!(prio0_keys.get("near_c").copied(), Some(1));
+
+        // Next work must now move to priority 1 ("bar" #7..#9 and "def_a").
+        let mut prio1_seen_def_a = false;
+        for _ in 0..4 {
+            match pool::next_work(0) {
+                pool::NextWork::Build { item, is_demand } => {
+                    assert!(is_demand);
+                    if item.key == "def_a" {
+                        prio1_seen_def_a = true;
+                    }
+                    assert!(pool::push_entry(mk_entry(&item.key, 1024)));
+                }
+                _ => panic!("expected priority-1 demand work"),
+            }
+        }
+        assert!(prio1_seen_def_a);
+        assert_eq!(pool::count_for("bar"), 9);
+        assert!(matches!(pool::next_work(0), pool::NextWork::Idle));
+
+        // Eviction pinning: push a cold un-demanded 6 MiB entry under an 8 MiB cap, then push a
+        // demanded 4 MiB entry; the cold entry must be evicted instead of pinned demanded keys.
+        pool::configure(Some(8 * 1024 * 1024));
+        assert!(pool::push_entry(mk_entry("cold_junk", 6 * 1024 * 1024)));
+        assert_eq!(pool::count_for("cold_junk"), 1);
+        assert!(pool::push_entry(mk_entry("hot_incoming", 4 * 1024 * 1024)));
+        assert_eq!(pool::count_for("cold_junk"), 0, "unpinned cold entry must be evicted first");
+        assert_eq!(pool::count_for("bar"), 9, "pinned demanded entries must survive eviction");
+
+        // Consume and cancel release ownership cleanly.
+        assert!(pool::consume_demand("p1|near", "bar"));
+        assert!(pool::consume_demand("p1|near", "bar"));
+        assert!(!pool::consume_demand("p1|near", "bar"));
+        assert_eq!(pool::cancel_owner("p1|def"), 4);
+        assert_eq!(pool::cancel_owner("p1|def"), 0);
+        let st = pool::stats();
+        assert_eq!(st.active_owners, 3);
+        pool::reset_for_test();
     }
 }

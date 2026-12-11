@@ -11,7 +11,7 @@ use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
 use crate::engine::jobs::{JobHandle, JobSpec};
 use crate::runtime::Val;
 use serde_json::Value;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
@@ -90,6 +90,13 @@ pub(crate) enum NextWork {
     Build { item: DemandItem, is_demand: bool },
 }
 
+#[derive(Clone, Debug)]
+struct OwnerDemand {
+    priority: u8,
+    items: Vec<(DemandItem, usize)>,
+    cursor: usize,
+}
+
 pub(crate) struct PoolStats {
     pub(crate) builder_ready: bool,
     pub(crate) builder_boot_ms: f64,
@@ -98,6 +105,8 @@ pub(crate) struct PoolStats {
     pub(crate) peak_bytes: usize,
     pub(crate) max_bytes: usize,
     pub(crate) demand_len: usize,
+    pub(crate) active_owners: usize,
+    pub(crate) pinned_entries: usize,
     pub(crate) in_flight_total: usize,
     pub(crate) hits: u64,
     pub(crate) misses: u64,
@@ -113,7 +122,10 @@ pub(crate) struct PoolStats {
 struct RuinPool {
     entries: HashMap<String, VecDeque<Arc<PoolEntry>>>,
     fifo_keys: VecDeque<String>,
-    demand: VecDeque<DemandItem>,
+    owners: HashMap<String, OwnerDemand>,
+    owner_order: Vec<String>,
+    owner_rr: usize,
+    anon_demand: VecDeque<DemandItem>,
     bg_plan: Vec<BgTarget>,
     bg_cursor: usize,
     in_flight: HashMap<String, usize>,
@@ -139,7 +151,10 @@ impl Default for RuinPool {
         Self {
             entries: HashMap::new(),
             fifo_keys: VecDeque::new(),
-            demand: VecDeque::new(),
+            owners: HashMap::new(),
+            owner_order: Vec::new(),
+            owner_rr: 0,
+            anon_demand: VecDeque::new(),
             bg_plan: Vec::new(),
             bg_cursor: 0,
             in_flight: HashMap::new(),
@@ -177,8 +192,52 @@ impl RuinPool {
         self.in_flight.get(key).copied().unwrap_or(0)
     }
 
-    fn demand_count_for(&self, key: &str) -> usize {
-        self.demand.iter().filter(|d| d.key == key).count()
+    fn anon_demand_count_for(&self, key: &str) -> usize {
+        self.anon_demand.iter().filter(|d| d.key == key).count()
+    }
+
+    fn owned_demand_up_to(&self, key: &str, max_prio: u8) -> usize {
+        self.owners
+            .values()
+            .filter(|o| o.priority <= max_prio)
+            .flat_map(|o| o.items.iter())
+            .filter(|(item, _)| item.key == key)
+            .map(|(_, rem)| *rem)
+            .sum()
+    }
+
+    fn total_demanded_for(&self, key: &str) -> usize {
+        self.owned_demand_up_to(key, u8::MAX) + self.anon_demand_count_for(key)
+    }
+
+    fn total_demand_len(&self) -> usize {
+        let owned: usize = self
+            .owners
+            .values()
+            .flat_map(|o| o.items.iter())
+            .map(|(_, rem)| *rem)
+            .sum();
+        owned + self.anon_demand.len()
+    }
+
+    fn pinned_entry_count(&self) -> usize {
+        self.entries
+            .iter()
+            .map(|(k, q)| q.len().min(self.total_demanded_for(k)))
+            .sum()
+    }
+
+    fn min_demand_priority_for(&self, key: &str) -> Option<u8> {
+        let mut best: Option<u8> = None;
+        for owner in self.owners.values() {
+            if owner.items.iter().any(|(it, rem)| *rem > 0 && it.key == key) {
+                best = Some(best.map_or(owner.priority, |b| b.min(owner.priority)));
+            }
+        }
+        if self.anon_demand.iter().any(|d| d.key == key) {
+            best = Some(best.map_or(1, |b| b.min(1)));
+        }
+        best
     }
 
     fn dec_inflight(&mut self, key: &str) {
@@ -192,23 +251,33 @@ impl RuinPool {
     }
 
     fn evict_one_for(&mut self, incoming_key: &str) -> bool {
-        // Prefer evicting an oldest entry whose key is NOT currently in the demand queue
-        // and not the incoming key itself. Fall back to oldest entry of any other key.
-        let demanded: HashSet<&str> = self.demand.iter().map(|d| d.key.as_str()).collect();
+        // Pass 1: evict the oldest entry of any other key that is NOT pinned by active demand
+        // (i.e. pool holds more copies than currently demanded across all active owners).
         let mut chosen_idx = None;
         for (i, k) in self.fifo_keys.iter().enumerate() {
-            if k != incoming_key && !demanded.contains(k.as_str()) && self.count_for(k) > 0 {
+            if k == incoming_key {
+                continue;
+            }
+            let have = self.count_for(k);
+            if have > self.total_demanded_for(k) {
                 chosen_idx = Some(i);
                 break;
             }
         }
+        // Pass 2: if all remaining entries are pinned, prefer evicting the lowest-priority
+        // (largest priority number) other key before falling back to FIFO order.
         if chosen_idx.is_none() {
+            let mut worst: Option<(u8, usize)> = None;
             for (i, k) in self.fifo_keys.iter().enumerate() {
-                if k != incoming_key && self.count_for(k) > 0 {
-                    chosen_idx = Some(i);
-                    break;
+                if k == incoming_key || self.count_for(k) == 0 {
+                    continue;
+                }
+                let prio = self.min_demand_priority_for(k).unwrap_or(u8::MAX);
+                if worst.is_none_or(|(best_p, _)| prio > best_p) {
+                    worst = Some((prio, i));
                 }
             }
+            chosen_idx = worst.map(|(_, i)| i);
         }
         let Some(idx) = chosen_idx else { return false };
         let Some(key) = self.fifo_keys.remove(idx) else { return false };
@@ -225,11 +294,68 @@ impl RuinPool {
         false
     }
 
-    fn pick_next(&mut self) -> Option<(DemandItem, bool)> {
-        if let Some(item) = self.demand.pop_front() {
-            *self.in_flight.entry(item.key.clone()).or_default() += 1;
-            return Some((item, true));
+    fn pick_owned_at_priority(&mut self, prio: u8) -> Option<DemandItem> {
+        let n_owners = self.owner_order.len();
+        if n_owners == 0 {
+            return None;
         }
+        let start = self.owner_rr % n_owners;
+        for step in 0..n_owners {
+            let oidx = (start + step) % n_owners;
+            let oid = self.owner_order[oidx].clone();
+            let Some(owner) = self.owners.get(&oid) else {
+                continue;
+            };
+            if owner.priority != prio || owner.items.is_empty() {
+                continue;
+            }
+            let n_items = owner.items.len();
+            let item_start = owner.cursor % n_items;
+            let mut found: Option<(usize, DemandItem)> = None;
+            for istep in 0..n_items {
+                let iidx = (item_start + istep) % n_items;
+                let (ref item, rem) = owner.items[iidx];
+                if rem == 0 {
+                    continue;
+                }
+                let have = self.count_for(&item.key) + self.in_flight_for(&item.key);
+                let needed = self.owned_demand_up_to(&item.key, prio);
+                if have < needed {
+                    found = Some((iidx, item.clone()));
+                    break;
+                }
+            }
+            if let Some((iidx, item)) = found {
+                if let Some(owner_mut) = self.owners.get_mut(&oid) {
+                    owner_mut.cursor = (iidx + 1) % owner_mut.items.len();
+                }
+                self.owner_rr = (oidx + 1) % n_owners;
+                *self.in_flight.entry(item.key.clone()).or_default() += 1;
+                return Some(item);
+            }
+        }
+        None
+    }
+
+    fn pick_next(&mut self) -> Option<(DemandItem, bool)> {
+        // 1. Owned prioritized additive demand (priority 0 beats priority 1, etc.), round-robin
+        // across concurrent owners at each priority level.
+        let mut prios: BTreeSet<u8> = self.owners.values().map(|o| o.priority).collect();
+        if !self.anon_demand.is_empty() {
+            prios.insert(1);
+        }
+        for prio in prios {
+            if let Some(item) = self.pick_owned_at_priority(prio) {
+                return Some((item, true));
+            }
+            if prio == 1
+                && let Some(item) = self.anon_demand.pop_front()
+            {
+                *self.in_flight.entry(item.key.clone()).or_default() += 1;
+                return Some((item, true));
+            }
+        }
+        // 2. Background prewarm targets (stops once pool hits max_bytes).
         if self.bg_plan.is_empty() || self.total_bytes >= self.max_bytes {
             return None;
         }
@@ -274,7 +400,10 @@ pub(crate) fn request_stop() {
     let (lock, cvar) = &*POOL;
     let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
     pool.stop_requested = true;
-    pool.demand.clear();
+    pool.owners.clear();
+    pool.owner_order.clear();
+    pool.owner_rr = 0;
+    pool.anon_demand.clear();
     pool.bg_plan.clear();
     pool.in_flight.clear();
     pool.clear_entries();
@@ -307,18 +436,64 @@ pub(crate) fn set_targets(targets: Vec<BgTarget>) {
     cvar.notify_all();
 }
 
-pub(crate) fn request_demand(reqs: Vec<(String, String, String, i32, usize)>) -> usize {
+pub(crate) fn request_demand(
+    reqs: Vec<(String, String, String, i32, usize)>,
+    owner_id: Option<String>,
+    priority: u8,
+) -> usize {
     let (lock, cvar) = &*POOL;
     let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
     if pool.stop_requested {
         return 0;
     }
     let mut pushed = 0usize;
+    if let Some(oid) = owner_id {
+        let mut merged: Vec<(DemandItem, usize)> = Vec::new();
+        for (key, type_path, theme, band, needed) in reqs {
+            if needed == 0 {
+                continue;
+            }
+            if let Some((_, count)) = merged.iter_mut().find(|(it, _)| it.key == key) {
+                *count += needed;
+            } else {
+                merged.push((DemandItem { key, type_path, theme, band }, needed));
+            }
+        }
+        let prev_counts: HashMap<String, usize> = pool
+            .owners
+            .get(&oid)
+            .map(|o| o.items.iter().map(|(it, c)| (it.key.clone(), *c)).collect())
+            .unwrap_or_default();
+        for (it, count) in &merged {
+            let prev = prev_counts.get(&it.key).copied().unwrap_or(0);
+            pushed += count.saturating_sub(prev);
+        }
+        if merged.is_empty() {
+            pool.owners.remove(&oid);
+            pool.owner_order.retain(|id| id != &oid);
+            if !pool.owner_order.is_empty() {
+                pool.owner_rr %= pool.owner_order.len();
+            } else {
+                pool.owner_rr = 0;
+            }
+        } else {
+            if !pool.owners.contains_key(&oid) {
+                pool.owner_order.push(oid.clone());
+            }
+            let cursor = pool.owners.get(&oid).map_or(0, |o| o.cursor % merged.len());
+            pool.owners.insert(oid, OwnerDemand { priority, items: merged, cursor });
+        }
+        pool.demand_pushed += pushed as u64;
+        cvar.notify_all();
+        return pushed;
+    }
+
     for (key, type_path, theme, band, needed) in reqs {
-        let already = pool.count_for(&key) + pool.in_flight_for(&key) + pool.demand_count_for(&key);
+        let already =
+            pool.count_for(&key) + pool.in_flight_for(&key) + pool.total_demanded_for(&key);
         let deficit = needed.saturating_sub(already);
         for _ in 0..deficit {
-            pool.demand.push_back(DemandItem {
+            pool.anon_demand.push_back(DemandItem {
                 key: key.clone(),
                 type_path: type_path.clone(),
                 theme: theme.clone(),
@@ -332,6 +507,59 @@ pub(crate) fn request_demand(reqs: Vec<(String, String, String, i32, usize)>) ->
         cvar.notify_all();
     }
     pushed
+}
+
+pub(crate) fn consume_demand(owner_id: &str, key: &str) -> bool {
+    let (lock, cvar) = &*POOL;
+    let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let mut remove_owner = false;
+    let mut consumed = false;
+    if let Some(owner) = pool.owners.get_mut(owner_id)
+        && let Some(pos) = owner.items.iter().position(|(it, rem)| it.key == key && *rem > 0)
+    {
+        owner.items[pos].1 -= 1;
+        consumed = true;
+        if owner.items[pos].1 == 0 {
+            owner.items.remove(pos);
+            if owner.items.is_empty() {
+                remove_owner = true;
+            } else if owner.cursor > pos {
+                owner.cursor -= 1;
+            } else {
+                owner.cursor %= owner.items.len();
+            }
+        }
+    }
+    if remove_owner {
+        pool.owners.remove(owner_id);
+        pool.owner_order.retain(|id| id != owner_id);
+        if !pool.owner_order.is_empty() {
+            pool.owner_rr %= pool.owner_order.len();
+        } else {
+            pool.owner_rr = 0;
+        }
+    }
+    if consumed {
+        cvar.notify_all();
+    }
+    consumed
+}
+
+pub(crate) fn cancel_owner(owner_id: &str) -> usize {
+    let (lock, cvar) = &*POOL;
+    let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());
+    let Some(old) = pool.owners.remove(owner_id) else {
+        return 0;
+    };
+    pool.owner_order.retain(|id| id != owner_id);
+    if !pool.owner_order.is_empty() {
+        pool.owner_rr %= pool.owner_order.len();
+    } else {
+        pool.owner_rr = 0;
+    }
+    let cancelled: usize = old.items.iter().map(|(_, rem)| *rem).sum();
+    cvar.notify_all();
+    cancelled
 }
 
 pub(crate) fn next_work(wait_ms: u64) -> NextWork {
@@ -488,6 +716,9 @@ pub(crate) fn stats() -> PoolStats {
     per_key.sort_by(|a, b| a.0.cmp(&b.0));
     let total_entries = per_key.iter().map(|(_, n)| *n).sum();
     let in_flight_total = pool.in_flight.values().sum();
+    let demand_len = pool.total_demand_len();
+    let active_owners = pool.owners.len();
+    let pinned_entries = pool.pinned_entry_count();
     PoolStats {
         builder_ready: pool.builder_ready,
         builder_boot_ms: pool.builder_boot_ms,
@@ -495,7 +726,9 @@ pub(crate) fn stats() -> PoolStats {
         total_bytes: pool.total_bytes,
         peak_bytes: pool.peak_bytes,
         max_bytes: pool.max_bytes,
-        demand_len: pool.demand.len(),
+        demand_len,
+        active_owners,
+        pinned_entries,
         in_flight_total,
         hits: pool.hits,
         misses: pool.misses,
@@ -566,8 +799,39 @@ pub(super) fn bridge_request(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             reqs.push(parsed);
         }
     }
-    let pushed = request_demand(reqs);
+    let owner_id = args.get(1).and_then(|v| {
+        if v.tag == 0x06 {
+            let s = cx.vm.string_of(v.data);
+            (!s.is_empty()).then_some(s)
+        } else {
+            None
+        }
+    });
+    let priority = args
+        .get(2)
+        .filter(|v| v.tag == 0x2a)
+        .map_or(0u8, |v| v.as_f32().clamp(0.0, 255.0) as u8);
+    let pushed = request_demand(reqs, owner_id, priority);
     Ok(BridgeOut::Value(api::make_num(pushed as f64)))
+}
+
+pub(super) fn bridge_consume(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    if args[0].tag != 0x06 || args[1].tag != 0x06 {
+        return Err("owner_id and key must be text".into());
+    }
+    let owner_id = cx.vm.string_of(args[0].data);
+    let key = cx.vm.string_of(args[1].data);
+    let ok = consume_demand(&owner_id, &key);
+    Ok(BridgeOut::Value(api::make_num(if ok { 1.0 } else { 0.0 })))
+}
+
+pub(super) fn bridge_cancel_owner(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    if args[0].tag != 0x06 {
+        return Err("owner_id must be text".into());
+    }
+    let owner_id = cx.vm.string_of(args[0].data);
+    let cancelled = cancel_owner(&owner_id);
+    Ok(BridgeOut::Value(api::make_num(cancelled as f64)))
 }
 
 pub(super) fn bridge_next(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
@@ -625,6 +889,8 @@ pub(super) fn bridge_stats(cx: &BridgeCx, _args: &[Val]) -> BridgeResult {
             ("peak_bytes", api::make_num(st.peak_bytes as f64)),
             ("max_bytes", api::make_num(st.max_bytes as f64)),
             ("demand_len", api::make_num(st.demand_len as f64)),
+            ("active_owners", api::make_num(st.active_owners as f64)),
+            ("pinned_entries", api::make_num(st.pinned_entries as f64)),
             ("in_flight", api::make_num(st.in_flight_total as f64)),
             ("hits", api::make_num(st.hits as f64)),
             ("misses", api::make_num(st.misses as f64)),
