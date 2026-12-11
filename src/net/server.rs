@@ -2886,6 +2886,14 @@ impl PendingObjects {
         self.z_counts.contains_key(&z)
     }
 
+    fn has_whole_z(&self, z: u16) -> bool {
+        self.whole_z.contains_key(&z)
+    }
+
+    fn has_chunk(&self, z: u16, cx: u16, cy: u16) -> bool {
+        self.chunks.contains_key(&(z, cx, cy))
+    }
+
     fn zs(&self) -> impl Iterator<Item = u16> + '_ {
         self.z_counts.keys().copied()
     }
@@ -3117,6 +3125,12 @@ struct NativeSeeThroughState {
     chunk_cache_dims: (u16, u16, u16),
     level_may_have_st: Vec<bool>,
     dense_chunk_masks: HashMap<(u16, u16, u16), Option<[u16; 16]>>,
+    chunk_has_st_ring: HashMap<(u16, u16, u16), bool>,
+    scratch_rects_in: Vec<(u16, u16, u16, u16, u16)>,
+    scratch_rects: Vec<(u16, u16, u16, u16, u16, u16)>,
+    scratch_visited: HashSet<(u16, u16, u16, u16, u16)>,
+    scratch_projected: Vec<(u16, u16, u16, u16, u16)>,
+    scratch_dm_vis: Vec<(u16, u16, u16, u16, u16)>,
     resolve_epoch: u64,
     resolved_views: HashSet<(u16, u16, u16, u16, u16)>,
     resolved_key_gen: u64,
@@ -3161,6 +3175,7 @@ impl NativeSeeThroughState {
         self.chunk_cache_dims = (0, 0, 0);
         self.level_may_have_st.clear();
         self.dense_chunk_masks.clear();
+        self.chunk_has_st_ring.clear();
         self.bump_resolve_epoch();
     }
 }
@@ -7618,6 +7633,7 @@ impl Server {
         self.native_see_through.chunk_cache_gen = st_gen;
         self.native_see_through.chunk_cache_dims = dims;
         self.native_see_through.dense_chunk_masks.clear();
+        self.native_see_through.chunk_has_st_ring.clear();
         self.native_see_through.level_may_have_st.clear();
         self.native_see_through
             .level_may_have_st
@@ -7663,13 +7679,6 @@ impl Server {
             if ez >= depth || !self.native_see_through.level_may_have_st[usize::from(ez)] {
                 return;
             }
-            if crate::engine::level::see_through::below_z(vm, ez + 1)
-                .map(|b| b - 1)
-                .filter(|&b| b < depth)
-                .is_none()
-            {
-                return;
-            }
         }
         let mut below_stack: [Option<u16>; 64] = [None; 64];
         let mut below_heap: Vec<Option<u16>> = Vec::new();
@@ -7693,6 +7702,12 @@ impl Server {
             below_slice[usize::from(z0)] = b;
         }
         if !any_below_link {
+            return;
+        }
+        if !include_clients
+            && let Some((_, _, ez, _)) = extra_view
+            && below_slice[usize::from(ez)].is_none()
+        {
             return;
         }
         let mut any_pending_below = false;
@@ -7867,7 +7882,8 @@ impl Server {
             }
         }
         let epoch = self.native_see_through.resolve_epoch;
-        let mut rects: Vec<(u16, u16, u16, u16, u16)> = Vec::new();
+        let mut rects = std::mem::take(&mut self.native_see_through.scratch_rects_in);
+        rects.clear();
         if include_clients {
             for c in &mut self.clients {
                 if !c.sent_refresh {
@@ -7912,15 +7928,18 @@ impl Server {
             }
         }
         if rects.is_empty() {
+            self.native_see_through.scratch_rects_in = rects;
             return;
         }
         self.resolve_pending_native_see_through_rects_inner(
             vm,
-            rects,
+            &rects,
             true,
             Some(below_slice),
             check_dm_vis,
         );
+        rects.clear();
+        self.native_see_through.scratch_rects_in = rects;
     }
 
     fn resolve_pending_native_see_through_rects(
@@ -7942,13 +7961,13 @@ impl Server {
         };
         self.refresh_native_st_tile_cache(tiles, dims);
         let check_dm_vis = follow_dm_vis && !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
-        self.resolve_pending_native_see_through_rects_inner(vm, initial_rects, follow_dm_vis, None, check_dm_vis)
+        self.resolve_pending_native_see_through_rects_inner(vm, &initial_rects, follow_dm_vis, None, check_dm_vis)
     }
 
     fn resolve_pending_native_see_through_rects_inner(
         &mut self,
         vm: &Vm<'_>,
-        initial_rects: Vec<(u16, u16, u16, u16, u16)>,
+        initial_rects: &[(u16, u16, u16, u16, u16)],
         _follow_dm_vis: bool,
         below_cache: Option<&[Option<u16>]>,
         check_dm_vis: bool,
@@ -7972,14 +7991,20 @@ impl Server {
             }
         };
         let mut materialized_any = false;
-        let mut visited_rects: HashSet<(u16, u16, u16, u16, u16)> = HashSet::new();
-        let mut rects: Vec<(u16, u16, u16, u16, u16, u16)> = initial_rects
-            .into_iter()
-            .map(|(ox, oy, z0, rw, rh)| (ox, oy, z0, rw, rh, 0))
-            .collect();
+        let mut visited_rects = std::mem::take(&mut self.native_see_through.scratch_visited);
+        visited_rects.clear();
+        let mut rects = std::mem::take(&mut self.native_see_through.scratch_rects);
+        rects.clear();
+        rects.extend(
+            initial_rects
+                .iter()
+                .map(|&(ox, oy, z0, rw, rh)| (ox, oy, z0, rw, rh, 0)),
+        );
+        let mut projected = std::mem::take(&mut self.native_see_through.scratch_projected);
+        let mut dm_vis_rects = std::mem::take(&mut self.native_see_through.scratch_dm_vis);
         while !rects.is_empty() && !self.pending_objects.is_empty() {
-            let mut projected: Vec<(u16, u16, u16, u16, u16)> = Vec::new();
-            let mut dm_vis_rects: Vec<(u16, u16, u16, u16, u16)> = Vec::new();
+            projected.clear();
+            dm_vis_rects.clear();
             while let Some((ox, oy, z0, rw, rh, hops)) = rects.pop() {
                 if z0 >= depth || rw == 0 || rh == 0 || hops > depth {
                     continue;
@@ -7987,9 +8012,6 @@ impl Server {
                 let x_end = ox.saturating_add(rw).min(width);
                 let y_end = oy.saturating_add(rh).min(height);
                 if ox >= x_end || oy >= y_end {
-                    continue;
-                }
-                if !visited_rects.insert((ox, oy, z0, x_end - ox, y_end - oy)) {
                     continue;
                 }
                 if !self
@@ -8004,39 +8026,138 @@ impl Server {
                 let Some(bz0) = below0(z0) else {
                     continue;
                 };
+                if !visited_rects.is_empty() || !rects.is_empty() || hops > 0 {
+                    if !visited_rects.insert((ox, oy, z0, x_end - ox, y_end - oy)) {
+                        continue;
+                    }
+                }
                 // Fast negative check: skip tile inspection when no reachable level below
-                // has any pending objects (or DM vis holders when `check_dm_vis`) inside
-                // `[ox, x_end) x [oy, y_end)`.
-                let mut cur = bz0;
-                let mut d_hops = 0u16;
+                // has any pending objects in a chunk that can project through the chain
+                // starting at `z0` (or DM vis holders when `check_dm_vis`).
                 let mut may_need = false;
-                loop {
-                    if self.pending_objects.has_in_rect(cur, ox, oy, x_end, y_end)
-                        || (check_dm_vis
-                            && (self.vis.dm_turf_holder_zs.contains_key(&cur)
-                                || !self.vis.by_movable.is_empty()))
-                    {
-                        may_need = true;
-                        break;
+                if check_dm_vis {
+                    let mut cur = bz0;
+                    let mut d_hops = 0u16;
+                    loop {
+                        if self.pending_objects.has_in_rect(cur, ox, oy, x_end, y_end)
+                            || self.vis.dm_turf_holder_zs.contains_key(&cur)
+                            || !self.vis.by_movable.is_empty()
+                        {
+                            may_need = true;
+                            break;
+                        }
+                        d_hops += 1;
+                        if d_hops >= depth
+                            || !self
+                                .native_see_through
+                                .level_may_have_st
+                                .get(usize::from(cur))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        let Some(next_bz) = below0(cur) else {
+                            break;
+                        };
+                        cur = next_bz;
                     }
-                    d_hops += 1;
-                    if d_hops >= depth
-                        || !self
-                            .native_see_through
-                            .level_may_have_st
-                            .get(usize::from(cur))
-                            .copied()
-                            .unwrap_or(false)
-                    {
-                        break;
+                } else {
+                    let mut chain_stack = [(0u16, 0u16); 16];
+                    let mut chain_len = 0usize;
+                    let mut chain_heap: Vec<(u16, u16)> = Vec::new();
+                    let mut prev = z0;
+                    let mut cur = bz0;
+                    let mut d_hops = 0u16;
+                    let mut any_pending_on_chain = false;
+                    let mut any_whole = false;
+                    loop {
+                        if self.pending_objects.has_z(cur) {
+                            any_pending_on_chain = true;
+                            if self.pending_objects.has_whole_z(cur) {
+                                any_whole = true;
+                            }
+                        }
+                        if chain_heap.is_empty() && chain_len < chain_stack.len() {
+                            chain_stack[chain_len] = (prev, cur);
+                            chain_len += 1;
+                        } else {
+                            if chain_heap.is_empty() {
+                                chain_heap.extend_from_slice(&chain_stack[..chain_len]);
+                            }
+                            chain_heap.push((prev, cur));
+                        }
+                        d_hops += 1;
+                        if d_hops >= depth
+                            || !self
+                                .native_see_through
+                                .level_may_have_st
+                                .get(usize::from(cur))
+                                .copied()
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                        let Some(next_bz) = below0(cur) else {
+                            break;
+                        };
+                        prev = cur;
+                        cur = next_bz;
                     }
-                    let Some(next_bz) = below0(cur) else {
-                        break;
-                    };
-                    cur = next_bz;
+                    if any_pending_on_chain {
+                        let chain: &[(u16, u16)] = if chain_heap.is_empty() {
+                            &chain_stack[..chain_len]
+                        } else {
+                            &chain_heap
+                        };
+                        let cx0 = ox >> PENDING_CHUNK_SHIFT;
+                        let cy0 = oy >> PENDING_CHUNK_SHIFT;
+                        let cx1 = (x_end - 1) >> PENDING_CHUNK_SHIFT;
+                        let cy1 = (y_end - 1) >> PENDING_CHUNK_SHIFT;
+                        'chunks: for cy in cy0..=cy1 {
+                            for cx in cx0..=cx1 {
+                                if !any_whole
+                                    && !chain
+                                        .iter()
+                                        .any(|&(_, lz)| self.pending_objects.has_chunk(lz, cx, cy))
+                                {
+                                    continue;
+                                }
+                                for &(uz, lz) in chain {
+                                    let (has_st, scanned) = tiles.chunk_has_see_through_with_ring(
+                                        uz,
+                                        cx,
+                                        cy,
+                                        width,
+                                        height,
+                                        &mut self.native_see_through.dense_chunk_masks,
+                                        &mut self.native_see_through.chunk_has_st_ring,
+                                    );
+                                    #[cfg(test)]
+                                    {
+                                        self.test_native_st_tile_scans += scanned;
+                                    }
+                                    #[cfg(not(test))]
+                                    let _ = scanned;
+                                    if !has_st {
+                                        break;
+                                    }
+                                    if self.pending_objects.has_chunk(lz, cx, cy)
+                                        || self.pending_objects.has_whole_z(lz)
+                                    {
+                                        may_need = true;
+                                        break 'chunks;
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 if !may_need {
                     continue;
+                }
+                if visited_rects.is_empty() {
+                    visited_rects.insert((ox, oy, z0, x_end - ox, y_end - oy));
                 }
                 let (bounds, scanned) = tiles.see_through_projected_bounds(
                     z0,
@@ -8078,7 +8199,7 @@ impl Server {
             }
             if !projected.is_empty() {
                 let mut ids = Vec::new();
-                for (bz0, px0, py0, px1, py1) in projected {
+                for &(bz0, px0, py0, px1, py1) in &projected {
                     ids.extend(self.pending_objects.take_rect(bz0, px0, py0, px1, py1));
                 }
                 if !ids.is_empty() {
@@ -8093,7 +8214,7 @@ impl Server {
             if check_dm_vis && !dm_vis_rects.is_empty() && !self.pending_objects.is_empty() {
                 let mut queue = Vec::new();
                 if let Some(w) = self.world.as_ref() {
-                    for (bz0, px0, py0, px1, py1) in dm_vis_rects {
+                    for &(bz0, px0, py0, px1, py1) in &dm_vis_rects {
                         if self.vis.dm_turf_holder_zs.contains_key(&bz0) {
                             let last_x = px1 - 1;
                             for row in py0..py1 {
@@ -8125,6 +8246,14 @@ impl Server {
                 }
             }
         }
+        visited_rects.clear();
+        rects.clear();
+        projected.clear();
+        dm_vis_rects.clear();
+        self.native_see_through.scratch_visited = visited_rects;
+        self.native_see_through.scratch_rects = rects;
+        self.native_see_through.scratch_projected = projected;
+        self.native_see_through.scratch_dm_vis = dm_vis_rects;
         materialized_any
     }
 

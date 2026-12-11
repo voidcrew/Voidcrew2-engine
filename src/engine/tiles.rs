@@ -1011,6 +1011,45 @@ impl TileMap {
             .then_some((min_x, min_y, max_x_excl, max_y_excl));
         (bounds, scanned)
     }
+
+    /// Cheap cached chunk test: does 16x16 chunk `(cx, cy)` on 0-based level `z0`
+    /// (including its 1-tile neighbor ring for border projection) contain any
+    /// registered native see-through tile?
+    pub(crate) fn chunk_has_see_through_with_ring(
+        &self,
+        z0: u16,
+        cx: u16,
+        cy: u16,
+        width: u16,
+        height: u16,
+        dense_chunk_masks: &mut std::collections::HashMap<(u16, u16, u16), Option<[u16; 16]>>,
+        chunk_has_st_ring: &mut std::collections::HashMap<(u16, u16, u16), bool>,
+    ) -> (bool, usize) {
+        if let Some(&cached) = chunk_has_st_ring.get(&(z0, cx, cy)) {
+            return (cached, 0);
+        }
+        let chunk_x0 = cx << 4;
+        let chunk_y0 = cy << 4;
+        if chunk_x0 >= width || chunk_y0 >= height {
+            chunk_has_st_ring.insert((z0, cx, cy), false);
+            return (false, 0);
+        }
+        let chunk_x1 = ((cx + 1) << 4).min(width);
+        let chunk_y1 = ((cy + 1) << 4).min(height);
+        let (bounds, scanned) = self.see_through_projected_bounds(
+            z0,
+            chunk_x0,
+            chunk_y0,
+            chunk_x1,
+            chunk_y1,
+            width,
+            height,
+            dense_chunk_masks,
+        );
+        let has = bounds.is_some();
+        chunk_has_st_ring.insert((z0, cx, cy), has);
+        (has, scanned)
+    }
     pub(crate) fn class_of(&self, id: u32) -> Option<u32> {
         let class = self.levels.borrow().get(self.level(id)?)?.class(id);
         (class != DELETED_CLASS).then_some(class)
@@ -1065,7 +1104,10 @@ impl TileMap {
             ..Cell::default()
         };
         level.write(id, cell);
-        if self.see_through.active() {
+        if self.see_through.active()
+            && old_class != class
+            && (self.see_through.is_class(old_class) || self.see_through.is_class(class))
+        {
             self.see_through.bump();
         }
     }

@@ -1310,6 +1310,105 @@ fn sixty_clients_work_counting_off_sea_and_walking_on_sea() {
         );
         assert!(server.pending_objects.contains(opaque_under_shore));
 
+        // Non-see-through turf edits (e.g. resident planet / ship ChangeTurf) must not bump
+        // `see_through.generation()` or invalidate chunk/view caches.
+        let gen_before_non_st = tiles.see_through.generation();
+        let reef = vm.text_to_path("/turf/open/reef").data;
+        tiles.set_class(tile_id(10, 10, 4), vm.world.default_turf);
+        tiles.set_class(tile_id(10, 10, 4), reef);
+        assert_eq!(
+            tiles.see_through.generation(),
+            gen_before_non_st,
+            "non-see-through turf class changes must not bump see_through generation"
+        );
+
+        // Shallow-water L1 over opaque-seafloor L2 with pending L3 object beneath (chunk cx=3, cy=1):
+        // after chunk ring caches warm, stepping onto unseen view rects over shallow water does
+        // zero tile scans and keeps L3 deferred until L2 becomes see-through.
+        for y0 in 20..32u16 {
+            for x0 in 48..60u16 {
+                tiles.reset_class(tile_id(x0 + 1, y0 + 1, 3), fx.sea);
+            }
+        }
+        let l3_under_opaque_l2 = spawn_beacon_at(vm, fx.beacon_class, 52, 24, 0);
+        server.place_movable(vm, l3_under_opaque_l2);
+        assert!(server.pending_objects.contains(l3_under_opaque_l2));
+        // Warm chunk_has_st_ring on L1 and L2 for chunk (3, 1) with one client at (52, 24, 2).
+        server.begin_map_tick(vm);
+        server.resync_view(
+            vm,
+            clients[0].0,
+            ViewTarget {
+                mob: clients[0].1,
+                eye: clients[0].1,
+                mob_mapped: true,
+                eye_perspective: false,
+                dir: 2,
+                pos: Some((52, 24, 2)),
+                view: (15, 15),
+            },
+        );
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(
+            server.pending_objects.contains(l3_under_opaque_l2),
+            "L3 object beneath opaque L2 seafloor must stay deferred"
+        );
+        // Step onto fresh, never-cached view rects over the same shallow-water / opaque-L2 chunk:
+        // chunk_has_st_ring(L2, 3, 1) == false must short-circuit with zero tile scans.
+        server.test_native_st_tile_scans = 0;
+        server.test_native_st_materialized = 0;
+        for step in 1..=4u16 {
+            server.begin_map_tick(vm);
+            server.resync_view(
+                vm,
+                clients[0].0,
+                ViewTarget {
+                    mob: clients[0].1,
+                    eye: clients[0].1,
+                    mob_mapped: true,
+                    eye_perspective: false,
+                    dir: 2,
+                    pos: Some((52 + step, 24, 2)),
+                    view: (15, 15),
+                },
+            );
+            server.flush_vis_contents(vm);
+            server.finish_map_tick(vm);
+        }
+        assert_eq!(
+            server.test_native_st_tile_scans, 0,
+            "unseen steps over shallow L1 / opaque L2 seafloor must do zero tile scans"
+        );
+        assert_eq!(server.test_native_st_materialized, 0);
+        assert!(server.pending_objects.contains(l3_under_opaque_l2));
+        // Opening a deep-water tile on L2 at (52, 24) bumps st_gen and materializes L3.
+        tiles.set_class(tile_id(52 + 1, 24 + 1, 2), fx.water);
+        server.begin_map_tick(vm);
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+        assert!(
+            !server.pending_objects.contains(l3_under_opaque_l2),
+            "flipping L2 seafloor to deep water must invalidate chunk_has_st_ring and materialize L3"
+        );
+        // Return client 0 to (24, 24, 2) so its cache_rect covers (16, 26) for invalidation 2.
+        server.begin_map_tick(vm);
+        server.resync_view(
+            vm,
+            clients[0].0,
+            ViewTarget {
+                mob: clients[0].1,
+                eye: clients[0].1,
+                mob_mapped: true,
+                eye_perspective: false,
+                dir: 2,
+                pos: Some((24, 24, 2)),
+                view: (15, 15),
+            },
+        );
+        server.flush_vis_contents(vm);
+        server.finish_map_tick(vm);
+
         // Cache invalidation 1: newly deferred pending object under an already-resolved sea tile.
         let fresh_under_sea = spawn_beacon_at(vm, fx.beacon_class, 30, 30, 1);
         server.place_movable(vm, fresh_under_sea);
