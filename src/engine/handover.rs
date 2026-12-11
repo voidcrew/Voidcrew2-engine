@@ -1048,7 +1048,7 @@ pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             .and_then(|fid| heap.own(tid, fid))
                             .unwrap_or_else(Val::null);
                         let baseturfs = baseturfs_id
-                            .and_then(|fid| heap.own(tid, fid))
+                            .and_then(|fid| heap.get(tid, fid))
                             .unwrap_or_else(Val::null);
                         let dynamic_lumcount = dyn_lum_id
                             .and_then(|fid| heap.own(tid, fid))
@@ -2766,11 +2766,14 @@ mod tests {
             let globals = vm.engine.handover.globals_map(&cx);
             let pad_prefix = vec![pad_sand, pad_sand];
             let mk_list = |classes: &[u32]| -> Val {
-                let vals: Vec<Val> = classes.iter().map(|&c| Val { tag: 0x20, data: c }).collect();
+                let vals: Vec<Val> = classes.iter().map(|&c| Val { tag: 0x0a, data: c }).collect();
                 Val { tag: LIST, data: vm.lists().create(vals, false) }
             };
             let read_classes = |v: Val| -> Vec<u32> {
-                vm.lists().with_positions(v.data, |items| items.iter().map(|x| x.data).collect())
+                vm.lists().with_positions(v.data, |items| {
+                    assert!(items.iter().all(|x| x.tag == 0x0a), "rebased baseturfs must keep turf tag 0x0a");
+                    items.iter().map(|x| x.data).collect()
+                })
             };
 
             // 1. Open live turf: [live_bt, live_type] replaces [pad_sand, pad_sand].
@@ -2779,7 +2782,7 @@ mod tests {
                 &cx,
                 &globals,
                 Some(live_water),
-                Val { tag: 0x20, data: live_basalt },
+                Val { tag: 0x0a, data: live_basalt },
                 cap_open,
                 &pad_prefix,
                 false,
@@ -2790,7 +2793,7 @@ mod tests {
                 &cx,
                 &globals,
                 Some(live_water),
-                Val { tag: 0x20, data: live_basalt },
+                Val { tag: 0x0a, data: live_basalt },
                 cap_open,
                 &pad_prefix,
                 false,
@@ -2802,7 +2805,7 @@ mod tests {
                 &cx,
                 &globals,
                 Some(live_rock),
-                Val { tag: 0x20, data: live_basalt },
+                Val { tag: 0x0a, data: live_basalt },
                 cap_open,
                 &pad_prefix,
                 false,
@@ -2828,7 +2831,7 @@ mod tests {
                 &cx,
                 &globals,
                 Some(live_water),
-                Val { tag: 0x20, data: live_basalt },
+                Val { tag: 0x0a, data: live_basalt },
                 cap_override,
                 &pad_prefix,
                 false,

@@ -2491,7 +2491,7 @@ pub(crate) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             } else {
                 Value::Null
             };
-            let cur_baseturfs = baseturfs_id.and_then(|fid| heap.own(tid, fid)).unwrap_or_else(Val::null);
+            let cur_baseturfs = baseturfs_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
             let new_baseturfs = if cur_baseturfs != pre_baseturfs && cur_baseturfs.tag != 0 {
                 if cur_baseturfs.tag == LIST && cur_baseturfs.data != NONE && lists.is_live(cur_baseturfs.data) {
                     let mut budget = 64;
@@ -4286,10 +4286,14 @@ fn new_inst<'c, 'v, 'a>(
 /// Extract the sequence of `/turf` class IDs from a turf's `baseturfs` field (bare typepath or list).
 fn extract_baseturf_classes(cx: &BridgeCx, val: Val) -> Vec<u32> {
     match val.tag {
-        0x20 => vec![val.data],
+        0x0a | 0x20 => vec![val.data],
         LIST if val.data != NONE && cx.frame.lists().is_live(val.data) => {
             cx.frame.lists().with_positions(val.data, |items| {
-                items.iter().filter(|v| v.tag == 0x20).map(|v| v.data).collect()
+                items
+                    .iter()
+                    .filter(|v| matches!(v.tag, 0x0a | 0x20))
+                    .map(|v| v.data)
+                    .collect()
             })
         }
         _ => Vec::new(),
@@ -4317,7 +4321,13 @@ fn doc_class_vec(doc: &Value, key: &str) -> Vec<u32> {
 /// `code/__HELPERS/string_lists.dm:baseturfs_string_list()`.
 fn intern_baseturfs_list(cx: &BridgeCx, globals: &HashMap<String, usize>, classes: &[u32]) -> Val {
     let lists = cx.frame.lists();
-    let vals: Vec<Val> = classes.iter().map(|&c| Val { tag: 0x20, data: c }).collect();
+    let vals: Vec<Val> = classes
+        .iter()
+        .map(|&c| Val {
+            tag: cx.frame.world.class_tags.get(c as usize).copied().unwrap_or(0x0a),
+            data: c,
+        })
+        .collect();
     if let Some(&sl_slot) = globals.get("string_lists") {
         let sl_val = cx.frame.world.globals.borrow().get(sl_slot).copied().unwrap_or_else(Val::null);
         if sl_val.tag == LIST && sl_val.data != NONE && lists.is_live(sl_val.data) {
@@ -4401,6 +4411,30 @@ pub(super) fn rebase_baseturfs_val(
         return cap_bt;
     }
     intern_baseturfs_list(cx, globals, &out)
+}
+
+/// Merge a captured assoc-list-of-lists field (such as `/datum/radio_frequency.devices`) into an
+/// existing live list without clobbering existing buckets under the same key.
+fn merge_assoc_list_field(cx: &BridgeCx, cur_id: u32, src_id: u32) {
+    let lists = cx.frame.lists();
+    let items = lists.with_positions(src_id, <[Val]>::to_vec);
+    for k in items {
+        if let Some(val) = lists.get(src_id, k) {
+            match lists.get(cur_id, k) {
+                Some(existing) if existing == val => {}
+                Some(existing) if existing.tag == LIST && val.tag == LIST => {
+                    let inner = lists.with_positions(val.data, <[Val]>::to_vec);
+                    lists.append(existing.data, &inner, &lists.values_of(val.data));
+                }
+                Some(existing) if existing.tag != 0 => {}
+                _ => {
+                    lists.set(cur_id, k, val);
+                }
+            }
+        } else {
+            lists.append(cur_id, &[k], &[]);
+        }
+    }
 }
 
 /// Write a global variable slot with full refcount and dirty-guard barriers.
@@ -5483,8 +5517,12 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 tally[1] += 1;
             }
             Some(cur) if cur.tag == LIST && v.tag == LIST => {
-                let items = lists.with_positions(v.data, <[Val]>::to_vec);
-                lists.append(cur.data, &items, &lists.values_of(v.data));
+                if action == Some(RuleAction::MergeAssocList) {
+                    merge_assoc_list_field(cx, cur.data, v.data);
+                } else {
+                    let items = lists.with_positions(v.data, <[Val]>::to_vec);
+                    lists.append(cur.data, &items, &lists.values_of(v.data));
+                }
                 reg_done += 1;
                 tally[0] += 1;
             }
@@ -5997,11 +6035,11 @@ enum PostTurfStage {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RegStage {
-    InFields,
-    InLists,
-    InListen,
     InSigProcs,
+    InListen,
+    InFields,
     InGlobals,
+    InLists,
     SharedHolders,
 }
 
@@ -6421,7 +6459,7 @@ pub(crate) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         pending_light_recv_spans: Vec::new(),
         pending_light_sources: Vec::new(),
         post_turf_stage: PostTurfStage::Prepare,
-        reg_stage: RegStage::InFields,
+        reg_stage: RegStage::InSigProcs,
         area_changes: Vec::new(),
         replaced_turfs: Vec::new(),
         commit_sub_cursor: 0,
@@ -7603,7 +7641,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             }
                             session.pending_light_sources.clear();
                             session.phase = SessionPhase::CommitRegs;
-                            session.reg_stage = RegStage::InFields;
+                            session.reg_stage = RegStage::InSigProcs;
                             session.cursor = 0;
                             session.commit_sub_cursor = 0;
                             session.commit_batch_appended.clear();
@@ -7616,8 +7654,65 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                 }
             }
             SessionPhase::CommitRegs => {
+                // Wire external signal listeners (`InSigProcs`, then `InListen`) and field/global
+                // ties BEFORE `InLists` registers mobs/machines/effects into processing subsystems,
+                // so a tick yield between slices can never dispatch `_SendSignal` on a live atom
+                // whose external listener does not yet have its `_signal_procs` entry merged.
                 loop {
                     match session.reg_stage {
+                        RegStage::InSigProcs => {
+                            let signal_procs_id = cx.vm.string_ids("_signal_procs").first().copied().unwrap_or(0);
+                            let sp_rows = rows("in_sig_procs");
+                            while session.cursor < sp_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &sp_rows[idx];
+                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
+                                if session.sig_proc_actions[idx].is_some_and(RuleAction::is_skip)
+                                    || holder.tag != OBJ
+                                    || signal_procs_id == 0
+                                {
+                                    continue;
+                                }
+                                let target = inst.val(&row[1]);
+                                let pairs: Vec<(Val, Val)> = row[2]
+                                    .as_array()
+                                    .unwrap_or(&empty)
+                                    .iter()
+                                    .map(|p| (inst.val(&p[0]), inst.val(&p[1])))
+                                    .collect();
+                                apply_sig_procs_merge(cx, holder.data, signal_procs_id, target, &pairs);
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.reg_stage = RegStage::InListen;
+                            session.cursor = 0;
+                        }
+                        RegStage::InListen => {
+                            let listen_lookup_id = cx.vm.string_ids("_listen_lookup").first().copied().unwrap_or(0);
+                            let listen_rows = rows("in_listen");
+                            while session.cursor < listen_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &listen_rows[idx];
+                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
+                                if session.listen_actions[idx].is_some_and(RuleAction::is_skip)
+                                    || holder.tag != OBJ
+                                    || listen_lookup_id == 0
+                                {
+                                    continue;
+                                }
+                                apply_listen_merge(cx, holder.data, listen_lookup_id, inst.val(&row[1]), inst.val(&row[2]));
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.reg_stage = RegStage::InFields;
+                            session.cursor = 0;
+                        }
                         RegStage::InFields => {
                             let in_fields_rows = rows("in_fields");
                             while session.cursor < in_fields_rows.len() {
@@ -7635,14 +7730,43 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                                 match heap.own(holder.data, field) {
                                     Some(cur) if cur == v => {}
                                     Some(cur) if cur.tag == LIST && v.tag == LIST => {
-                                        let items = lists.with_positions(v.data, <[Val]>::to_vec);
-                                        lists.append(cur.data, &items, &lists.values_of(v.data));
+                                        if action == Some(RuleAction::MergeAssocList) {
+                                            merge_assoc_list_field(cx, cur.data, v.data);
+                                        } else {
+                                            let items = lists.with_positions(v.data, <[Val]>::to_vec);
+                                            lists.append(cur.data, &items, &lists.values_of(v.data));
+                                        }
                                     }
                                     Some(cur) if cur.tag != 0 && action != Some(RuleAction::Overwrite) => {}
                                     _ => {
                                         let mut frame = cx.vm.standalone_frame(holder, cx.depth);
                                         frame.set_cache(holder);
                                         let _ = cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth);
+                                    }
+                                }
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.reg_stage = RegStage::InGlobals;
+                            session.cursor = 0;
+                        }
+                        RegStage::InGlobals => {
+                            let g_rows = rows("in_globals");
+                            while session.cursor < g_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &g_rows[idx];
+                                let action = session.global_actions[idx];
+                                if action.is_some_and(RuleAction::is_skip) || (!rules.strict && action.is_none()) {
+                                    continue;
+                                }
+                                if let Some(slot) = row[1].as_u64() {
+                                    let v = inst.val(&row[2]);
+                                    if let Some(cell) = f.world.globals.borrow().get(slot as usize).copied()
+                                        && (cell.tag == 0 || cell == v)
+                                    {
+                                        set_global_tracked(cx, slot as usize, v);
                                     }
                                 }
                                 if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
@@ -7802,84 +7926,6 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                                 session.commit_sub_cursor = 0;
                                 session.commit_batch_appended.clear();
                                 if (session.cursor & 7) == 0 && ms(started) >= budget_ms {
-                                    break 'commit;
-                                }
-                            }
-                            session.reg_stage = RegStage::InListen;
-                            session.cursor = 0;
-                        }
-                        RegStage::InListen => {
-                            let listen_lookup_id = cx.vm.string_ids("_listen_lookup").first().copied().unwrap_or(0);
-                            let listen_rows = rows("in_listen");
-                            while session.cursor < listen_rows.len() {
-                                let idx = session.cursor;
-                                session.cursor += 1;
-                                let row = &listen_rows[idx];
-                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
-                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
-                                if session.listen_actions[idx].is_some_and(RuleAction::is_skip)
-                                    || holder.tag != OBJ
-                                    || listen_lookup_id == 0
-                                {
-                                    continue;
-                                }
-                                apply_listen_merge(cx, holder.data, listen_lookup_id, inst.val(&row[1]), inst.val(&row[2]));
-                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
-                                    break 'commit;
-                                }
-                            }
-                            session.reg_stage = RegStage::InSigProcs;
-                            session.cursor = 0;
-                        }
-                        RegStage::InSigProcs => {
-                            let signal_procs_id = cx.vm.string_ids("_signal_procs").first().copied().unwrap_or(0);
-                            let sp_rows = rows("in_sig_procs");
-                            while session.cursor < sp_rows.len() {
-                                let idx = session.cursor;
-                                session.cursor += 1;
-                                let row = &sp_rows[idx];
-                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
-                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
-                                if session.sig_proc_actions[idx].is_some_and(RuleAction::is_skip)
-                                    || holder.tag != OBJ
-                                    || signal_procs_id == 0
-                                {
-                                    continue;
-                                }
-                                let target = inst.val(&row[1]);
-                                let pairs: Vec<(Val, Val)> = row[2]
-                                    .as_array()
-                                    .unwrap_or(&empty)
-                                    .iter()
-                                    .map(|p| (inst.val(&p[0]), inst.val(&p[1])))
-                                    .collect();
-                                apply_sig_procs_merge(cx, holder.data, signal_procs_id, target, &pairs);
-                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
-                                    break 'commit;
-                                }
-                            }
-                            session.reg_stage = RegStage::InGlobals;
-                            session.cursor = 0;
-                        }
-                        RegStage::InGlobals => {
-                            let g_rows = rows("in_globals");
-                            while session.cursor < g_rows.len() {
-                                let idx = session.cursor;
-                                session.cursor += 1;
-                                let row = &g_rows[idx];
-                                let action = session.global_actions[idx];
-                                if action.is_some_and(RuleAction::is_skip) || (!rules.strict && action.is_none()) {
-                                    continue;
-                                }
-                                if let Some(slot) = row[1].as_u64() {
-                                    let v = inst.val(&row[2]);
-                                    if let Some(cell) = f.world.globals.borrow().get(slot as usize).copied()
-                                        && (cell.tag == 0 || cell == v)
-                                    {
-                                        set_global_tracked(cx, slot as usize, v);
-                                    }
-                                }
-                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
                                     break 'commit;
                                 }
                             }
