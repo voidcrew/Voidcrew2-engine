@@ -251,7 +251,7 @@ pub(crate) struct RefCounts {
     /// Object vars views carry an uncounted raw owner ID.
     pub(crate) proxy_owners: HashSet<u32>,
     ambiguous_proxy_owners: HashSet<u32>,
-    pub(crate) band_lists: Option<(HashMap<u32, Vec<u32>>, std::rc::Rc<crate::engine::level::bands::Watch>)>,
+    pub(crate) band_lists: Option<(HashMap<u32, Vec<(u32, u32)>>, std::rc::Rc<crate::engine::level::bands::Watch>)>,
     pub(crate) cleanup: Option<crate::engine::level::bridge::cleanup::Journal>,
     vars_memos: HashMap<u32, Val>,
 }
@@ -482,7 +482,7 @@ impl RefCounts {
             && watch.active()
             && let Some(owners) = lists.get(&id)
         {
-            for &owner in owners {
+            for &(_, owner) in owners {
                 watch.write(owner);
             }
         }
@@ -497,7 +497,7 @@ impl RefCounts {
             if let Some(journal) = &counts.cleanup { journal.list_write(id); }
             if let Some((lists,watch)) = &counts.band_lists && watch.active()
                 && let Some(owners) = lists.get(&id) {
-                for &owner in owners { watch.write(owner); }
+                for &(_, owner) in owners { watch.write(owner); }
             }
         }
         if collector_mode() == CollectorMode::Guard { table.borrow_mut().edges.dirty(object, id); }

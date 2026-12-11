@@ -53,6 +53,10 @@ impl Journal {
             self.changes.borrow_mut().pending.insert(Some(id));
         }
     }
+
+    pub(crate) fn watches_field(&self, field: u32) -> bool {
+        self.tile_fields.contains(&field)
+    }
 }
 
 #[derive(Default)]

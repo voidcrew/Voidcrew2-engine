@@ -1503,7 +1503,7 @@ fn classic_recipe_job_refuses_authored_commit_options() {
         // classic recipe job must be refused just like the old v2 route, preventing
         // any reach into perimeter.rs:89.
         let air_opts = make_assoc(&cx, &[("ordinary_air", Val::num(1.))]);
-        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(air_opts))
+        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(air_opts), false)
             .err()
             .expect("classic job must refuse ordinary_air commit options");
         assert_eq!(err, "authored commit options require a recipe job");
@@ -1519,7 +1519,7 @@ fn classic_recipe_job_refuses_authored_commit_options() {
                 ("image_multiz", Val::num(1.)),
             ],
         );
-        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(perim_opts))
+        let err = planet::v2::prepare_level(&cx, handle, 0, 1, 1, 1, &[], Some(perim_opts), false)
             .err()
             .expect("classic job must refuse perimeter commit options");
         assert_eq!(err, "authored commit options require a recipe job");

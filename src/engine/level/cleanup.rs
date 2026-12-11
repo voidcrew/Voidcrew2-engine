@@ -1429,19 +1429,20 @@ pub(super) fn certificate(
     let plane_links = vm.world.light_plane_registered(op.rect);
     let coords =
         |items: &BTreeSet<usize>| object_list(cx, items.iter().map(|&i| op.rect.id(i)).collect());
+    let resized = op.was_resized(tiles);
     Ok(Some(api::make_assoc(
         cx,
         &[
             (
                 "clean",
                 Val::num(
-                    (flags.is_empty() && !plane_links && !tiles.band_watch.was_resized()) as u8
+                    (flags.is_empty() && !plane_links && !resized) as u8
                         as f32,
                 ),
             ),
             (
                 "resized",
-                Val::num(tiles.band_watch.was_resized() as u8 as f32),
+                Val::num(resized as u8 as f32),
             ),
             ("checked", Val::num(op.total() as f32)),
             ("plane_links", Val::num(plane_links as u8 as f32)),

@@ -4,8 +4,10 @@
 use super::holder_appearance::{Installed, Template};
 use super::*;
 use crate::engine::bridge::{self as api, BridgeCx, BridgeOut, BridgeResult};
-use crate::engine::tiles::{tile_id, tile_xyz};
-use crate::runtime::Val;
+use crate::engine::level::bridge::global;
+use crate::engine::tiles::{is_tile, tile_id, tile_slot, tile_xyz};
+use crate::runtime::{MapMutation, Val};
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -16,9 +18,22 @@ struct Planned {
     template: Arc<Template>,
 }
 
+/// Compact 16x16 page for freshly installed dark lighting receivers sharing
+/// one holder class and dark mask template. Promoted to `custom` only if
+/// repainted to a lit/non-dark mask or mixed with another template on the chunk.
+struct DarkPage {
+    present: [u64; 4],
+    count: u16,
+    class: u32,
+    template: Arc<Template>,
+    births: Box<[u32; 256]>,
+}
+
 #[derive(Default)]
 pub(super) struct Holders {
-    planned: BTreeMap<u32, Planned>,
+    dark_pages: HashMap<(u16, u16), DarkPage>,
+    dark_count: usize,
+    custom: HashMap<u32, Planned>,
     // Gen stamps, never references. The turf's ordinary field owns the datum.
     observed: BTreeMap<u32, u32>,
     reviewed: Option<(u32, bool)>,
@@ -42,6 +57,18 @@ pub(crate) fn available(vm: &Vm) -> bool {
         && std::env::var("RUSTYOND_RENDERER_OWNED_HOLDERS").as_deref() != Ok("0")
 }
 
+fn chunk_rect_mask(x0: usize, y0: usize, x1: usize, y1: usize) -> [u64; 4] {
+    let mut mask = [0u64; 4];
+    if x0 >= x1 || y0 >= y1 {
+        return mask;
+    }
+    let row = ((1u64 << (x1 - x0)) - 1) << x0;
+    for dy in y0..y1 {
+        mask[dy / 4] |= row << ((dy % 4) * 16);
+    }
+    mask
+}
+
 impl Holders {
     fn review(&mut self, vm: &Vm, class: u32) -> bool {
         if self.reviewed.is_none_or(|(c, _)| c != class) {
@@ -54,9 +81,179 @@ impl Holders {
         self.reviewed.and_then(|(class, valid)| valid.then_some(class))
     }
 
-    pub(super) fn is_planned(&self, id: u32) -> bool {
-        self.planned.contains_key(&id)
+    pub(super) fn planned_len(&self) -> usize {
+        self.dark_count + self.custom.len()
     }
+
+    pub(super) fn is_planned(&self, id: u32) -> bool {
+        if self.custom.contains_key(&id) {
+            return true;
+        }
+        if self.dark_pages.is_empty() {
+            return false;
+        }
+        let (_, _, z) = tile_xyz(id);
+        let (chunk, idx) = tile_slot(id);
+        self.dark_pages
+            .get(&(z, chunk))
+            .is_some_and(|p| p.present[idx / 64] & (1u64 << (idx % 64)) != 0)
+    }
+
+    fn get_planned(&self, id: u32) -> Option<(u32, u32, Installed, Arc<Template>)> {
+        if let Some(p) = self.custom.get(&id) {
+            return Some((p.birth, p.class, p.mask, p.template.clone()));
+        }
+        if self.dark_pages.is_empty() {
+            return None;
+        }
+        let (_, _, z) = tile_xyz(id);
+        let (chunk, idx) = tile_slot(id);
+        let p = self.dark_pages.get(&(z, chunk))?;
+        if p.present[idx / 64] & (1u64 << (idx % 64)) == 0 {
+            return None;
+        }
+        Some((
+            p.births[idx],
+            p.class,
+            Installed::dark_from_template(&p.template),
+            p.template.clone(),
+        ))
+    }
+
+    fn remove_planned(&mut self, id: u32) -> Option<Planned> {
+        if let Some(p) = self.custom.remove(&id) {
+            return Some(p);
+        }
+        if self.dark_pages.is_empty() {
+            return None;
+        }
+        let (_, _, z) = tile_xyz(id);
+        let (chunk, idx) = tile_slot(id);
+        let key = (z, chunk);
+        let (birth, class, template, empty) = {
+            let p = self.dark_pages.get_mut(&key)?;
+            let word = &mut p.present[idx / 64];
+            let bit = 1u64 << (idx % 64);
+            if *word & bit == 0 {
+                return None;
+            }
+            *word &= !bit;
+            p.count -= 1;
+            self.dark_count -= 1;
+            (p.births[idx], p.class, p.template.clone(), p.count == 0)
+        };
+        if empty {
+            self.dark_pages.remove(&key);
+        }
+        Some(Planned {
+            birth,
+            class,
+            mask: Installed::dark_from_template(&template),
+            template,
+        })
+    }
+
+    fn insert_planned(&mut self, id: u32, birth: u32, class: u32, mask: Installed, template: &Arc<Template>) {
+        self.remove_planned(id);
+        if mask.is_dark(template) {
+            let (_, _, z) = tile_xyz(id);
+            let (chunk, idx) = tile_slot(id);
+            let key = (z, chunk);
+            match self.dark_pages.get_mut(&key) {
+                Some(page) if page.class == class && page.template.same_dark(template) => {
+                    page.present[idx / 64] |= 1u64 << (idx % 64);
+                    page.births[idx] = birth;
+                    page.count += 1;
+                    self.dark_count += 1;
+                    return;
+                }
+                None => {
+                    let mut present = [0u64; 4];
+                    present[idx / 64] = 1u64 << (idx % 64);
+                    let mut births = Box::new([0u32; 256]);
+                    births[idx] = birth;
+                    self.dark_pages.insert(
+                        key,
+                        DarkPage {
+                            present,
+                            count: 1,
+                            class,
+                            template: template.clone(),
+                            births,
+                        },
+                    );
+                    self.dark_count += 1;
+                    return;
+                }
+                Some(_) => {}
+            }
+        }
+        self.custom.insert(
+            id,
+            Planned {
+                birth,
+                class,
+                mask,
+                template: template.clone(),
+            },
+        );
+    }
+
+    fn insert_dark_batch(&mut self, z: u16, class: u32, template: &Arc<Template>, entries: &[(u32, u32)]) {
+        let mut cur_chunk = u16::MAX;
+        let mut cur_page: Option<DarkPage> = None;
+        for &(id, birth) in entries {
+            let (chunk, idx) = tile_slot(id);
+            if chunk != cur_chunk {
+                if let Some(p) = cur_page.take() {
+                    self.dark_pages.insert((z, cur_chunk), p);
+                }
+                cur_chunk = chunk;
+                match self.dark_pages.remove(&(z, chunk)) {
+                    Some(p) if p.class == class && p.template.same_dark(template) => {
+                        cur_page = Some(p);
+                    }
+                    Some(other) => {
+                        self.dark_pages.insert((z, chunk), other);
+                        cur_page = None;
+                    }
+                    None => {
+                        cur_page = Some(DarkPage {
+                            present: [0; 4],
+                            count: 0,
+                            class,
+                            template: template.clone(),
+                            births: Box::new([0; 256]),
+                        });
+                    }
+                }
+            }
+            if let Some(page) = cur_page.as_mut() {
+                let word = &mut page.present[idx / 64];
+                let bit = 1u64 << (idx % 64);
+                if *word & bit == 0 {
+                    *word |= bit;
+                    page.count += 1;
+                    self.dark_count += 1;
+                }
+                page.births[idx] = birth;
+            } else {
+                self.custom.insert(
+                    id,
+                    Planned {
+                        birth,
+                        class,
+                        mask: Installed::dark_from_template(template),
+                        template: template.clone(),
+                    },
+                );
+            }
+        }
+        if let Some(p) = cur_page {
+            self.dark_pages.insert((z, cur_chunk), p);
+        }
+    }
+
     fn holder(&self, vm: &Vm, id: u32) -> Val {
         self.holder_fields
             .iter()
@@ -66,7 +263,7 @@ impl Holders {
 
     pub(super) fn forget_replaced(&mut self, turf: u32) -> bool {
         self.observed.remove(&turf);
-        let removed = self.planned.remove(&turf).is_some();
+        let removed = self.remove_planned(turf).is_some();
         self.replaced += usize::from(removed);
         removed
     }
@@ -76,25 +273,89 @@ impl Holders {
             let (x, y, z) = tile_xyz(id);
             i32::from(x) <= dims.0 && i32::from(y) <= dims.1 && i32::from(z) <= dims.2
         };
-        let old = self.planned.len();
-        self.planned.retain(|&id, _| inside(id));
+        let old = self.planned_len();
+        self.custom.retain(|&id, _| inside(id));
+        if !self.dark_pages.is_empty() {
+            let mut dark_count = self.dark_count;
+            self.dark_pages.retain(|&(z, chunk), page| {
+                let cx = i32::from(chunk % 64);
+                let cy = i32::from(chunk / 64);
+                if i32::from(z) > dims.2 || cx * 16 + 1 > dims.0 || cy * 16 + 1 > dims.1 {
+                    dark_count -= usize::from(page.count);
+                    return false;
+                }
+                if cx * 16 + 16 <= dims.0 && cy * 16 + 16 <= dims.1 {
+                    return true;
+                }
+                let kx = (dims.0 - cx * 16).clamp(0, 16) as usize;
+                let ky = (dims.1 - cy * 16).clamp(0, 16) as usize;
+                let keep = chunk_rect_mask(0, 0, kx, ky);
+                let mut kept = 0u16;
+                for w in 0..4 {
+                    page.present[w] &= keep[w];
+                    kept += page.present[w].count_ones() as u16;
+                }
+                dark_count -= usize::from(page.count - kept);
+                page.count = kept;
+                kept != 0
+            });
+            self.dark_count = dark_count;
+        }
         self.observed.retain(|&id, _| inside(id));
-        self.replaced += old - self.planned.len();
+        self.replaced += old - self.planned_len();
     }
 
     pub(super) fn release(&mut self, r: Rect) {
-        if self.planned.is_empty() && self.observed.is_empty() {
+        if self.planned_len() == 0 && self.observed.is_empty() {
             return;
         }
         let area = usize::from(r.w) * usize::from(r.h);
-        if !self.planned.is_empty() {
-            if self.planned.len() < area {
-                let before = self.planned.len();
-                self.planned.retain(|&id, _| !r.contains(id));
-                self.dropped += before - self.planned.len();
+        if !self.dark_pages.is_empty() {
+            let (left, bottom) = (r.x - 1, r.y - 1);
+            let (right, top) = (left + r.w, bottom + r.h);
+            let (cx0, cx1) = (left / 16, right.div_ceil(16));
+            let (cy0, cy1) = (bottom / 16, top.div_ceil(16));
+            for cy in cy0..cy1 {
+                let y0 = usize::from(bottom.saturating_sub(cy * 16));
+                let y1 = usize::from((top - cy * 16).min(16));
+                for cx in cx0..cx1 {
+                    let x0 = usize::from(left.saturating_sub(cx * 16));
+                    let x1 = usize::from((right - cx * 16).min(16));
+                    let key = (r.z, cy * 64 + cx);
+                    if x0 == 0 && x1 == 16 && y0 == 0 && y1 == 16 {
+                        if let Some(page) = self.dark_pages.remove(&key) {
+                            let c = usize::from(page.count);
+                            self.dark_count -= c;
+                            self.dropped += c;
+                        }
+                    } else if let Some(page) = self.dark_pages.get_mut(&key) {
+                        let clear = chunk_rect_mask(x0, y0, x1, y1);
+                        let mut removed = 0u16;
+                        for w in 0..4 {
+                            let hit = page.present[w] & clear[w];
+                            removed += hit.count_ones() as u16;
+                            page.present[w] &= !clear[w];
+                        }
+                        if removed != 0 {
+                            page.count -= removed;
+                            self.dark_count -= usize::from(removed);
+                            self.dropped += usize::from(removed);
+                            if page.count == 0 {
+                                self.dark_pages.remove(&key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.custom.is_empty() {
+            if self.custom.len() < area {
+                let before = self.custom.len();
+                self.custom.retain(|&id, _| !r.contains(id));
+                self.dropped += before - self.custom.len();
             } else {
                 for id in r.ids() {
-                    self.dropped += usize::from(self.planned.remove(&id).is_some());
+                    self.dropped += usize::from(self.custom.remove(&id).is_some());
                 }
             }
         }
@@ -117,9 +378,8 @@ pub(crate) fn materialize_holder(vm: &Vm, id: u32) {
     let planned = reg
         .borrow()
         .holders
-        .planned
-        .get(&id)
-        .map(|p| (p.birth, p.class, p.mask));
+        .get_planned(id)
+        .map(|(birth, class, mask, _)| (birth, class, mask));
     let Some((birth, class, mask)) = planned else {
         return;
     };
@@ -133,7 +393,7 @@ pub(crate) fn materialize_holder(vm: &Vm, id: u32) {
     let mutable = mask.materialize_mask(vm, id);
     vm.allocate_lighting_holder(class, id, mutable);
     let holders = &mut reg.borrow_mut().holders;
-    holders.planned.remove(&id);
+    holders.remove_planned(id);
     holders.observed.insert(id, birth);
     holders.materialized += 1;
     let proc = vm.exec.current_proc();
@@ -318,6 +578,418 @@ pub(super) fn terrain_batch(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     ])))
 }
 
+enum WatcherCells {
+    None,
+    Cells(HashSet<u32>),
+    All,
+}
+
+fn scan_overlay_watchers(vm: &Vm, watchers: Val, z: u16, all: &mut bool, cells: &mut HashSet<u32>) {
+    if !watchers.truthy() {
+        return;
+    }
+    let lists = vm.lists();
+    if watchers.tag != 0x28 || !lists.is_live(watchers.data) {
+        *all = true;
+        return;
+    }
+    if lists.is_alist(watchers.data) {
+        let ok = lists.all_entries(watchers.data, |v| {
+            if !v.truthy() {
+                true
+            } else if v.tag == 0x29 && is_tile(v.data) {
+                if tile_xyz(v.data).2 == z {
+                    cells.insert(v.data);
+                }
+                true
+            } else {
+                false
+            }
+        });
+        if !ok {
+            *all = true;
+        }
+    } else {
+        lists.with_positions(watchers.data, |items| {
+            for &v in items {
+                if !v.truthy() {
+                    continue;
+                }
+                if v.tag == 0x29 && is_tile(v.data) {
+                    if tile_xyz(v.data).2 == z {
+                        cells.insert(v.data);
+                    }
+                } else {
+                    *all = true;
+                    break;
+                }
+            }
+        });
+    }
+}
+
+fn collect_overlay_watchers(vm: &Vm, z: u16) -> WatcherCells {
+    let mut cells = HashSet::new();
+    let mut all = false;
+    if let Some(ss) = global(vm, "SSlighting")
+        && let Some(w) = vm.field_by_name(ss, "rd_overlay_watchers")
+    {
+        scan_overlay_watchers(vm, w, z, &mut all, &mut cells);
+    }
+    if !all
+        && let Some(w) = global(vm, "rd_overlay_watchers")
+    {
+        scan_overlay_watchers(vm, w, z, &mut all, &mut cells);
+    }
+    if all {
+        WatcherCells::All
+    } else if cells.is_empty() {
+        WatcherCells::None
+    } else {
+        WatcherCells::Cells(cells)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CleanTileMeta {
+    flags_ok: bool,
+    wants_bypass: bool,
+    underlays_ok: bool,
+    light_range: Val,
+    default_lum: Option<Val>,
+}
+
+fn field_ids(vm: &Vm, name: &str) -> Vec<u32> {
+    let ids = vm.string_ids(name);
+    if ids.is_empty() {
+        vec![vm.alloc_name(name)]
+    } else {
+        ids
+    }
+}
+
+#[inline]
+fn get_field_ids(vm: &Vm, id: u32, ids: &[u32]) -> Val {
+    ids.iter()
+        .find_map(|&f| vm.heap().get(id, f))
+        .unwrap_or_else(Val::null)
+}
+
+/// Bulk-install renderer-owned dark receivers directly from a committed planet
+/// job's lighting cursor in bounded time slices.
+/// Args: `(job, depth, z, x, y, w, h, holder_class, mask, areas, bleed_range[, budget_us])`
+pub(super) fn install_level(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let start = Instant::now();
+    let vm = cx.vm;
+    let handle = crate::engine::planet::bridge::job(cx, a[0])?;
+    let depth_1 = api::arg_int(cx, a, 1)?;
+    if depth_1 < 1 {
+        return Err("depth must be positive".into());
+    }
+    let depth_index = (depth_1 - 1) as usize;
+    let r = crate::engine::level::bridge::rect(cx, &a[2..7])?;
+    let class = api::arg_class(cx, a, 7)?;
+    let mask = a[8];
+    let areas = a[9];
+    let bleed_range = a[10];
+    if areas.tag != 0x28 || !vm.lists().is_live(areas.data) {
+        return Err("areas must be a live list".into());
+    }
+    let budget_us = if a.get(11).is_some() {
+        u64::try_from(api::arg_int(cx, a, 11)?).map_err(|_| "negative budget")?
+    } else {
+        2000
+    };
+    let budget = (budget_us > 0).then(|| Duration::from_micros(budget_us));
+    let fallback_null = || Ok(BridgeOut::Value(Val::null()));
+    if !available(vm) {
+        return fallback_null();
+    }
+    let Some(tiles) = vm.world.tiles.as_deref() else {
+        return fallback_null();
+    };
+    let reg = bridge::registry(cx);
+    let template = {
+        let mut lights = reg.borrow_mut();
+        if !lights.holders.review(vm, class) {
+            return fallback_null();
+        }
+        let Some(t) = Template::from_mask(vm, cx.frame, mask) else {
+            return fallback_null();
+        };
+        Arc::new(t)
+    };
+    let (under_field, lum_field, _dark_app, dark_list) = template.dark_fields();
+    let (max_x, max_y, _) = tiles.dims();
+
+    let f_flags_1 = field_ids(vm, "flags_1");
+    let f_space_lit = field_ids(vm, "space_lit");
+    let f_explicit_links = field_ids(vm, "rd_explicit_light_links");
+    let f_turf_flags = field_ids(vm, "turf_flags");
+    let f_status_traits = field_ids(vm, "_status_traits");
+    let f_light_range = field_ids(vm, "light_range");
+    let f_holder = field_ids(vm, super::names::HOLDER);
+
+    let mut watcher_cells = collect_overlay_watchers(vm, r.z);
+    let mut methods: HashMap<u32, bool> = HashMap::new();
+    let mut area_modes: HashMap<u32, (bool, bool, bool, bool, bool)> = HashMap::new();
+    let mut clean_meta: HashMap<(u32, u16), CleanTileMeta> = HashMap::new();
+
+    let mut raw_ids = Vec::with_capacity(1024);
+    let mut meta_rows = Vec::with_capacity(1024);
+    let mut accepted_tiles: Vec<(u32, bool, bool)> = Vec::with_capacity(1024);
+    let mut accepted_births: Vec<(u32, u32)> = Vec::with_capacity(1024);
+    let mut accepted_coords: Vec<Coords> = Vec::with_capacity(1024);
+    let mut visibility: Vec<Val> = Vec::new();
+    let mut fallback_interior: Vec<Val> = Vec::new();
+    let mut fallback_border: Vec<Val> = Vec::new();
+    let mut total_accepted = 0usize;
+    let mut total_processed = 0usize;
+    let mut done = false;
+    let mut chunks_run = 0usize;
+
+    let mut slice_min_x = u16::MAX;
+    let mut slice_min_y = u16::MAX;
+    let mut slice_max_x = 0u16;
+    let mut slice_max_y = 0u16;
+
+    loop {
+        if chunks_run > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+            break;
+        }
+        let (advanced, next_cursor, reached_end) =
+            crate::engine::planet::bridge::v2::peek_lighting_batch(cx, handle, depth_index, 1024, &mut raw_ids)?;
+        chunks_run += 1;
+        total_processed += advanced;
+        done = reached_end;
+        if advanced == 0 {
+            break;
+        }
+
+        tiles.lighting_tile_meta(r.z, &raw_ids, &mut meta_rows);
+        accepted_tiles.clear();
+        accepted_births.clear();
+        accepted_coords.clear();
+
+        {
+            let lights = reg.borrow();
+            let topo_empty = lights.topology.tiles.is_empty();
+            let counts = vm.world.ref_counts.borrow();
+            for &(id, kind, owner, image_id, has_sparse) in &meta_rows {
+                let (x, y, z) = tile_xyz(id);
+                let p = (i32::from(x), i32::from(y), i32::from(z));
+                if lights.receivers.has(p) {
+                    continue;
+                }
+                let (in_areas, static_light, ambient, wash, area_lit) =
+                    *area_modes.entry(owner).or_insert_with(|| {
+                        let area_val = Val::object(owner);
+                        let in_a = vm.lists().get(areas.data, area_val).is_some_and(|v| v.truthy());
+                        let flag = |s| vm.field_by_name(area_val, s).is_some_and(|v| vm.truthy(&v));
+                        (
+                            in_a,
+                            flag("static_lighting"),
+                            flag("ambient_lighting"),
+                            flag("base_lighting_alpha"),
+                            flag("area_has_base_lighting"),
+                        )
+                    });
+                if !in_areas {
+                    continue;
+                }
+                let method_ok = *methods.entry(kind).or_insert_with(|| {
+                    [
+                        "rd_wants_light_receiver",
+                        "skips_lighting_object",
+                        "rd_dirty_overlay_cell",
+                    ]
+                    .iter()
+                    .all(|name| {
+                        vm.class_method(kind as usize, name).is_some_and(|i| {
+                            vm.proc_paths[i] == format!("/turf/proc/{name}")
+                                && vm.previous_proc[i].is_none()
+                        })
+                    })
+                });
+                let (initialized, space_lit, explicit_links, status_traits, has_holder, underlays_ok, range, cur_lum) =
+                    if !has_sparse {
+                        let cm = *clean_meta.entry((kind, image_id)).or_insert_with(|| {
+                            let f1 = get_field_ids(vm, id, &f_flags_1).as_f32() as u32;
+                            let sl = get_field_ids(vm, id, &f_space_lit).truthy();
+                            let el = get_field_ids(vm, id, &f_explicit_links).truthy();
+                            let st = get_field_ids(vm, id, &f_status_traits).truthy();
+                            let hd = get_field_ids(vm, id, &f_holder).truthy();
+                            let u_ok = !(vm.heap().own(id, under_field).is_some_and(|v| v.tag != 0)
+                                || vm.heap().get(id, under_field).is_some_and(|v| {
+                                    v.tag != 0 && (v.tag != 0x28 || vm.lists().len(v.data) != 0)
+                                }));
+                            let lr = get_field_ids(vm, id, &f_light_range);
+                            let lum = vm.heap().get(id, lum_field);
+                            CleanTileMeta {
+                                flags_ok: (f1 & 32 != 0) && !sl && !hd,
+                                wants_bypass: el || st,
+                                underlays_ok: u_ok,
+                                light_range: lr,
+                                default_lum: lum,
+                            }
+                        });
+                        if !cm.flags_ok {
+                            continue;
+                        }
+                        (true, false, cm.wants_bypass, false, false, cm.underlays_ok, cm.light_range, cm.default_lum)
+                    } else {
+                        let hd = get_field_ids(vm, id, &f_holder).truthy();
+                        if hd {
+                            continue;
+                        }
+                        let f1 = get_field_ids(vm, id, &f_flags_1).as_f32() as u32;
+                        let sl = get_field_ids(vm, id, &f_space_lit).truthy();
+                        let el = get_field_ids(vm, id, &f_explicit_links).truthy();
+                        let st = get_field_ids(vm, id, &f_status_traits).truthy();
+                        let u_ok = !(vm.heap().own(id, under_field).is_some_and(|v| v.tag != 0)
+                            || vm.heap().get(id, under_field).is_some_and(|v| {
+                                v.tag != 0 && (v.tag != 0x28 || vm.lists().len(v.data) != 0)
+                            }));
+                        let lr = get_field_ids(vm, id, &f_light_range);
+                        let lum = vm.heap().get(id, lum_field);
+                        (f1 & 32 != 0, sl, el, st, hd, u_ok, lr, lum)
+                    };
+                if !initialized || space_lit || has_holder {
+                    continue;
+                }
+                if !method_ok {
+                    if is_light_interior(r, x, y, z, max_x, max_y) {
+                        fallback_interior.push(Val::object(id));
+                    } else {
+                        fallback_border.push(Val::object(id));
+                    }
+                    continue;
+                }
+                if !static_light && (!ambient || (wash && (!range.truthy() || range == bleed_range))) {
+                    continue;
+                }
+                if !is_light_interior(r, x, y, z, max_x, max_y) {
+                    fallback_border.push(Val::object(id));
+                    continue;
+                }
+                let tf = get_field_ids(vm, id, &f_turf_flags).as_f32() as u32;
+                let birth = tiles.created_seq(id);
+                if birth == 0
+                    || explicit_links
+                    || status_traits
+                    || (tf & 4 != 0)
+                    || !underlays_ok
+                    || (!topo_empty && lights.topology.tiles.contains_key(&p))
+                    || counts.vars_memo(id).is_some()
+                {
+                    fallback_interior.push(Val::object(id));
+                    continue;
+                }
+                let target_lum = Val::num(u8::from(area_lit) as f32);
+                let lum_changed = cur_lum != Some(target_lum);
+                accepted_tiles.push((id, area_lit, lum_changed));
+                accepted_births.push((id, birth));
+                accepted_coords.push(p);
+                slice_min_x = slice_min_x.min(x);
+                slice_min_y = slice_min_y.min(y);
+                slice_max_x = slice_max_x.max(x);
+                slice_max_y = slice_max_y.max(y);
+            }
+        }
+
+        if !accepted_tiles.is_empty() {
+            if !tiles.install_dark_receivers(r.z, under_field, dark_list, lum_field, &accepted_tiles) {
+                for &(id, _, _) in &accepted_tiles {
+                    let _ = Installed::install(vm, id, &template);
+                }
+            }
+            let mut lights = reg.borrow_mut();
+            lights.holders.insert_dark_batch(r.z, class, &template, &accepted_births);
+            lights.holders.accepted += accepted_births.len();
+            lights.receivers.set_batch_on(accepted_coords.iter().copied());
+            let z_i32 = i32::from(r.z);
+            let has_z_pages = lights.pages.keys().any(|k| k.2 == z_i32);
+            if has_z_pages {
+                for &p in &accepted_coords {
+                    if corners(p).iter().any(|&c| display(lights.raw(c)).1) {
+                        lights.dirty.set(p, true);
+                    }
+                }
+            }
+            let has_z_watchers = !lights.sources.is_empty()
+                && lights.watchers.keys().any(|k| k.2 == z_i32);
+            if has_z_watchers {
+                let mut inv_pages: HashSet<PageKey> = HashSet::new();
+                for (&(id, _, lum_changed), &p) in accepted_tiles.iter().zip(accepted_coords.iter()) {
+                    if lum_changed {
+                        let _ = id;
+                        inv_pages.insert(page(p));
+                    }
+                }
+                for pg in inv_pages {
+                    lights.invalidate(pg);
+                }
+            }
+            drop(lights);
+
+            vm.world.has_planned_light_holders.set(true);
+            match &mut watcher_cells {
+                WatcherCells::None => {}
+                WatcherCells::All => {
+                    for &(id, _, lum_changed) in &accepted_tiles {
+                        if lum_changed {
+                            visibility.push(Val::object(id));
+                        }
+                    }
+                }
+                WatcherCells::Cells(set) => {
+                    for &(id, _, lum_changed) in &accepted_tiles {
+                        if !lum_changed {
+                            continue;
+                        }
+                        let (x, y, z) = tile_xyz(id);
+                        let cell = tile_id(((x - 1) / 17) * 17 + 1, ((y - 1) / 17) * 17 + 1, z);
+                        if set.remove(&cell) {
+                            visibility.push(Val::object(id));
+                            if set.is_empty() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            total_accepted += accepted_tiles.len();
+        }
+
+        crate::engine::planet::bridge::v2::advance_lighting_cursor(cx, handle, depth_index, next_cursor)?;
+        if done {
+            break;
+        }
+    }
+
+    if total_accepted != 0 {
+        vm.world.note_mutation(MapMutation::TilesReplaced {
+            z: r.z,
+            x: slice_min_x,
+            y: slice_min_y,
+            w: slice_max_x - slice_min_x + 1,
+            h: slice_max_y - slice_min_y + 1,
+        });
+    }
+    reg.borrow_mut().holders.plan_time += start.elapsed();
+    Ok(BridgeOut::Value(api::make_assoc(
+        cx,
+        &[
+            ("done", Val::num(u8::from(done) as f32)),
+            ("processed", Val::num(total_processed as f32)),
+            ("accepted", Val::num(total_accepted as f32)),
+            ("visibility_changed", api::make_list(cx, &visibility)),
+            ("fallback_interior", api::make_list(cx, &fallback_interior)),
+            ("fallback_border", api::make_list(cx, &fallback_border)),
+        ],
+    )))
+}
+
 fn plan_ids(
     cx: &BridgeCx,
     z: u16,
@@ -369,9 +1041,8 @@ fn plan_ids(
         if template.is_some()
             && lights
                 .holders
-                .planned
-                .get(&id)
-                .is_some_and(|old| old.birth == birth && old.class == class)
+                .get_planned(id)
+                .is_some_and(|(old_birth, old_class, _, _)| old_birth == birth && old_class == class)
         {
             if lights.receivers.set(p, true) {
                 lights.dirty.set(p, true);
@@ -391,15 +1062,7 @@ fn plan_ids(
         if let Some(template) = template.as_ref().filter(|_| eligible)
             && let Some((mask, changed)) = Installed::install(vm, id, template)
         {
-            lights.holders.planned.insert(
-                id,
-                Planned {
-                    birth,
-                    class,
-                    mask,
-                    template: template.clone(),
-                },
-            );
+            lights.holders.insert_planned(id, birth, class, mask, template);
             newly_planned.push(p);
             if changed {
                 visibility.push(Val::object(id));
@@ -468,23 +1131,67 @@ pub(super) fn render(
     let reg = vm.world.lighting.get().unwrap();
     let mut lights = reg.borrow_mut();
     let h = &mut lights.holders;
-    let Some(p) = h.planned.get_mut(&id) else {
+    if let Some(p) = h.custom.get_mut(&id) {
+        if p.birth != vm.heap().created_seq(id) {
+            h.forget_replaced(id);
+            return false;
+        }
+        let changed = match (tile, template) {
+            (None, _) => {
+                let changed = p.mask.remove(vm, id);
+                h.custom.remove(&id);
+                h.disabled += 1;
+                changed
+            }
+            (Some(light), RenderTemplate::Level(t)) => p.mask.render(vm, cx.frame, id, t, light),
+            (Some(light), RenderTemplate::Supplied) => {
+                p.mask.render(vm, cx.frame, id, &p.template, light)
+            }
+            (Some(_), RenderTemplate::Unsupported) => {
+                drop(lights);
+                let z = tile_xyz(id).2;
+                crate::engine::report::fallback(vm, "lighting.holders", u64::from(z), || {
+                    format!("unsupported per-z holder prototype on z {z}")
+                });
+                materialize_holder(vm, id);
+                return false;
+            }
+        };
+        drop(lights);
+        if changed {
+            luminosity_changed(vm, id);
+        }
+        return true;
+    }
+    let Some((birth, class, mut mask, tpl)) = h.get_planned(id) else {
         return false;
     };
-    if p.birth != vm.heap().created_seq(id) {
+    if birth != vm.heap().created_seq(id) {
         h.forget_replaced(id);
         return false;
     }
     let changed = match (tile, template) {
         (None, _) => {
-            let changed = p.mask.remove(vm, id);
-            h.planned.remove(&id);
+            let changed = mask.remove(vm, id);
+            h.remove_planned(id);
             h.disabled += 1;
             changed
         }
-        (Some(light), RenderTemplate::Level(t)) => p.mask.render(vm, cx.frame, id, t, light),
+        (Some(light), RenderTemplate::Level(t)) => {
+            let changed = mask.render(vm, cx.frame, id, t, light);
+            if !mask.is_dark(&tpl) {
+                h.remove_planned(id);
+                h.custom.insert(id, Planned { birth, class, mask, template: tpl });
+            }
+            changed
+        }
         (Some(light), RenderTemplate::Supplied) => {
-            p.mask.render(vm, cx.frame, id, &p.template, light)
+            let changed = mask.render(vm, cx.frame, id, &tpl, light);
+            if !mask.is_dark(&tpl) {
+                h.remove_planned(id);
+                h.custom.insert(id, Planned { birth, class, mask, template: tpl });
+            }
+            changed
         }
         (Some(_), RenderTemplate::Unsupported) => {
             // A game changed the per-z prototype to an unsupported appearance.
@@ -518,12 +1225,12 @@ pub(super) fn retire_plan(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let unchanged = BridgeOut::Value(Val::num(0.));
     let Some(reg) = vm.world.lighting.get() else { return Ok(unchanged) };
     let mut lights = reg.borrow_mut();
-    if !lights.holders.planned.get(&id).is_some_and(|p| p.birth == birth)
+    if !lights.holders.get_planned(id).is_some_and(|(b, _, _, _)| b == birth)
         || vm.heap().created_seq(id) != birth || lights.holders.holder(vm, id).truthy()
     {
         return Ok(unchanged);
     }
-    let plan = lights.holders.planned.remove(&id).unwrap();
+    let plan = lights.holders.remove_planned(id).unwrap();
     lights.holders.dropped += 1;
     lights.receivers.set(pos, false);
     lights.dirty.set(pos, false);
@@ -582,7 +1289,7 @@ pub(super) fn stats(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         &[
             ("accepted", Val::num(h.accepted as f32)),
             ("legacy_installed", Val::num(h.legacy_installed as f32)),
-            ("anonymous", Val::num(h.planned.len() as f32)),
+            ("anonymous", Val::num(h.planned_len() as f32)),
             ("materialized", Val::num(h.materialized as f32)),
             ("dropped", Val::num(h.dropped as f32)),
             ("replaced", Val::num(h.replaced as f32)),
@@ -749,10 +1456,10 @@ mod tests {
             );
             {
                 let lights = vm.world.lighting.get().unwrap().borrow();
-                assert!(lights.holders.planned.contains_key(&declared_id));
+                assert!(lights.holders.is_planned(declared_id));
                 assert!(lights.receivers.has((1, 1, 2)));
                 assert!(!lights.dirty.has((1, 1, 2)));
-                assert!(!lights.holders.planned.contains_key(&explicit_id));
+                assert!(!lights.holders.is_planned(explicit_id));
             }
 
             // A light emitter directly below propagates up through the declared aperture
@@ -772,6 +1479,57 @@ mod tests {
                 test_light_call(vm, "rd_light_dm_holder", &[Val::object(declared_id)]).unwrap(),
                 Val::null()
             );
+        });
+    }
+
+    #[test]
+    fn dark_pages_plan_materialize_render_and_partial_release_stay_exact() {
+        with_lighting_fixture(0, |vm, _| {
+            for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
+                vm.alloc_name(name);
+            }
+            let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+            let holder = Val { tag: 0x20, data: class("/datum/lighting_object") };
+            let mask = Val::object(vm.heap().alloc(class("/mutable_appearance"), &[]));
+            // Plan an 18x9 rectangle spanning two 16x16 dark pages.
+            let mut args = [1., 1., 1., 18., 9.].map(Val::num).to_vec();
+            args.extend([holder, mask, Val::num(1.)]);
+            let res = test_light_call(vm, "rd_light_receiver_plan", &args).unwrap();
+            let accepted = Val { tag: 6, data: vm.alloc_name("accepted") };
+            assert_eq!(vm.lists().index_get(res.data, accepted), Val::num(162.));
+            {
+                let lights = vm.world.lighting.get().unwrap().borrow();
+                assert_eq!(lights.holders.planned_len(), 162);
+                assert_eq!(lights.holders.dark_count, 162);
+                assert_eq!(lights.holders.custom.len(), 0);
+                assert!(lights.holders.dark_pages.len() >= 2);
+            }
+            // Lighting (2,2,1) promotes lit tiles to custom while keeping dark ones in dark_pages.
+            let lamp = Val::object(vm.turf_at(2, 2, 1).unwrap());
+            test_light_call(vm, "rd_light_set", &[lamp, Val::num(2.), Val::num(1.), Val::null()]).unwrap();
+            vm.advance_tick();
+            test_light_call(vm, "rd_light_drain", &[Val::num(64.), Val::num(1.)]).unwrap();
+            {
+                let lights = vm.world.lighting.get().unwrap().borrow();
+                assert!(lights.holders.custom.len() > 0);
+                assert_eq!(lights.holders.planned_len(), 162);
+            }
+            // Materialize a tile still in dark_pages (17, 5, 1) on page 2.
+            let far = vm.turf_at(17, 5, 1).unwrap();
+            materialize_holder(vm, far);
+            let real = test_light_call(vm, "rd_light_dm_holder", &[Val::object(far)]).unwrap();
+            assert!(real.truthy());
+            assert_eq!(vm.world.lighting.get().unwrap().borrow().holders.planned_len(), 161);
+
+            // Partial release across page boundary (x=10..=18, y=1..=9 -> 9x9 = 81 tiles, 1 already materialized).
+            vm.world.lighting.get().unwrap().borrow_mut().holders.release(Rect { z: 1, x: 10, y: 1, w: 9, h: 9 });
+            {
+                let lights = vm.world.lighting.get().unwrap().borrow();
+                assert_eq!(lights.holders.planned_len(), 81);
+                assert!(!lights.holders.is_planned(vm.turf_at(10, 1, 1).unwrap()));
+                assert!(!lights.holders.is_planned(vm.turf_at(18, 9, 1).unwrap()));
+                assert!(lights.holders.is_planned(vm.turf_at(9, 9, 1).unwrap()));
+            }
         });
     }
 }

@@ -338,6 +338,12 @@ pub(crate) struct WorldState {
     /// `/list`s whose vector is exactly their assoc keys in insertion order, so a
     /// new assoc key cannot already be an item and needs no linear membership scan.
     pub(crate) assoc_only: PhaseCell<super::id_pages::IdBits>,
+    /// Native horizontal `atmos_adjacent_turfs` lists created by bulk terrain install.
+    /// Any DM mutation clears the bit and taints the list's Z level so vertical
+    /// `boundary_air` scans cannot skip mutated neighbor levels.
+    pub(crate) native_adj: PhaseCell<super::id_pages::IdBits>,
+    pub(crate) native_adj_tainted_z: PhaseCell<super::id_pages::IdBits>,
+    pub(crate) native_adj_all_tainted: Cell<bool>,
     /// Lazy multiplicity index for large non-`assoc_only` lists so associative writes
     /// and membership queries stay O(1) even after mixed writes or hard-delete scrubs.
     pub(crate) pos_index: PhaseCell<HashMap<u32, super::PosIndex>>,
@@ -4109,6 +4115,9 @@ pub(super) mod multi_vm_tests {
                 ),
                 dead_lists: Default::default(),
                 assoc_only: Default::default(),
+                native_adj: Default::default(),
+                native_adj_tainted_z: Default::default(),
+                native_adj_all_tainted: Cell::new(false),
                 pos_index: Default::default(),
                 args_lists: Default::default(),
                 verb_lists: Default::default(),

@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 pub(super) struct Prepared {
     pub layout: Layout,
-    representatives: Vec<(usize, bool, bool, bool)>,
+    representatives: Vec<(usize, bool, bool, u8)>,
     columns: Vec<(&'static str, Packed)>,
     mineral_defaults_used: Vec<bool>,
 }
@@ -48,13 +48,16 @@ impl Prepared {
         for (i, c) in d.cells.iter().enumerate() {
             let pending = eager.next_if(|e| e.0 as usize == i).is_some();
             let candidate = pending && src.image_candidates[i];
-            let edge = i < width || i + width >= n || i % width == 0 || i % width == width - 1;
+            let edge_mask = u8::from(i < width)
+                | (u8::from(i + width >= n) << 1)
+                | (u8::from(i % width == 0) << 2)
+                | (u8::from(i % width == width - 1) << 3);
             // Before a recipe owns a footprint, two identical edge looks may
             // still acquire different junctions from its eventual neighbors.
-            let rim_cell = (edge && src.plans.recipe.is_some() && c.image != 0).then_some(i);
-            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge, rim_cell);
+            let rim_cell = (edge_mask != 0 && src.plans.recipe.is_some() && c.image != 0).then_some(i);
+            let key = (c.class, c.area, c.look, c.flags, pending, candidate, edge_mask, rim_cell);
             let index = *seen.entry(key).or_insert_with(|| {
-                representatives.push((i, pending, candidate, edge));
+                representatives.push((i, pending, candidate, edge_mask));
                 (representatives.len() - 1) as u32
             });
             indices.push(index);
@@ -158,6 +161,8 @@ impl Prepared {
         cx: &BridgeCx,
         src: &GeneratedLevel,
         perimeter: Option<&Perimeter>,
+        rect: crate::engine::level::Rect,
+        edge_smooth: bool,
     ) -> Result<(LevelData, Vec<(&'static str, ColumnValues)>), String> {
         let d = &src.data;
         let tiles = cx
@@ -252,11 +257,18 @@ impl Prepared {
             };
             columns.push((*name, values));
         }
+        let (world_w, world_h, _) = tiles.dims();
+        let exposed_mask = exposed_edge_mask(rect, world_w, world_h);
         let mut looks = Vec::new();
         let mut indices = BTreeMap::new();
         let mut variants = BTreeMap::new();
         let mut cells = Vec::with_capacity(self.representatives.len());
-        for &(i, pending, candidate, edge) in &self.representatives {
+        for &(i, pending, candidate, edge_mask) in &self.representatives {
+            let edge = if edge_smooth {
+                (edge_mask & exposed_mask) != 0
+            } else {
+                edge_mask != 0
+            };
             let c = d.cells[i];
             let look = d.looks[usize::from(c.look)];
             let path = &cx.vm.class_paths[look.class as usize];
@@ -326,5 +338,38 @@ impl Prepared {
             },
             columns,
         ))
+    }
+}
+
+fn exposed_edge_mask(rect: crate::engine::level::Rect, world_w: u16, world_h: u16) -> u8 {
+    u8::from(rect.y > 1)
+        | (u8::from(rect.y.saturating_add(rect.h).saturating_sub(1) < world_h) << 1)
+        | (u8::from(rect.x > 1) << 2)
+        | (u8::from(rect.x.saturating_add(rect.w).saturating_sub(1) < world_w) << 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::level::Rect;
+
+    #[test]
+    fn world_flush_edges_have_zero_exposed_mask_while_packed_edges_stay_exposed() {
+        let whole = Rect { z: 1, x: 1, y: 1, w: 510, h: 510 };
+        assert_eq!(exposed_edge_mask(whole, 510, 510), 0);
+
+        // Flush on south and west, exposed on north and east.
+        let sw_corner = Rect { z: 1, x: 1, y: 1, w: 123, h: 123 };
+        let mask = exposed_edge_mask(sw_corner, 255, 255);
+        assert_eq!(mask, (1 << 1) | (1 << 3));
+        // South-only rim cell is flush with world south (not exposed).
+        assert_eq!(1 & mask, 0);
+        // West-only rim cell is flush with world west (not exposed).
+        assert_eq!((1 << 2) & mask, 0);
+        // SE corner cell touches east (exposed) and south (flush) -> stays exposed.
+        assert_ne!((1 | (1 << 3)) & mask, 0);
+        // Interior packed footprint has all four sides exposed.
+        let inner = Rect { z: 1, x: 10, y: 10, w: 50, h: 50 };
+        assert_eq!(exposed_edge_mask(inner, 255, 255), 0x0f);
     }
 }

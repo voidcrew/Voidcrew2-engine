@@ -5,39 +5,47 @@ use std::collections::BTreeMap;
 /// row-major order. A live edit invalidates the snapshot before publication.
 struct AreaViews {
     counted_type: Val,
-    class_matches: BTreeMap<u32, bool>,
-    areas: BTreeMap<u32, AreaView>,
+    class_matches: Vec<Option<bool>>,
+    areas: Vec<AreaView>,
 }
 
 struct AreaView {
-    members: Val,
+    area_id: u32,
     matched: usize,
-    batch: Vec<Val>,
+    tiles: Vec<Val>,
 }
 
 impl AreaViews {
-    fn append(&mut self, cx: &BridgeCx, op: &bands::Operation, first: usize) -> Result<(), String> {
-        let tiles = op.rect.check(cx.vm)?;
-        for i in first..op.cursor {
-            let id = op.rect.id(i);
-            let area = tiles.area_of(id).ok_or("installed tile has no area")?;
-            let class = tiles.class_of(id).ok_or("installed tile has no type")?;
-            let tile = Val::object(id);
-            let matched = self.class_matches.entry(class)
-                .or_insert_with(|| cx.vm.is_object_type(cx.frame, tile, self.counted_type));
-            let view = self.areas.entry(area).or_insert_with(|| AreaView {
-                members: api::make_list(cx, &[]),
+    fn new(counted_type: Val, install: &bands::Install) -> Self {
+        let areas = install
+            .areas
+            .iter()
+            .map(|&area_id| AreaView {
+                area_id,
                 matched: 0,
-                batch: Vec::new(),
-            });
-            view.batch.push(tile);
-            view.matched += usize::from(*matched);
+                tiles: Vec::new(),
+            })
+            .collect();
+        Self {
+            counted_type,
+            class_matches: vec![None; install.classes_len()],
+            areas,
         }
-        for view in self.areas.values_mut() {
-            if !view.batch.is_empty() {
-                cx.vm.lists().insert_items(view.members.data, usize::MAX, &view.batch);
-                view.batch.clear();
-            }
+    }
+
+    fn append(&mut self, cx: &BridgeCx, op: &bands::Operation, first: usize) -> Result<(), String> {
+        let Some(install) = op.install.as_ref() else {
+            return Ok(());
+        };
+        for i in first..op.cursor {
+            let (ai, ci) = install.cell_area_class(i);
+            let tile = Val::object(op.rect.id(i));
+            let matched = *self.class_matches[ci].get_or_insert_with(|| {
+                cx.vm.is_object_type(cx.frame, tile, self.counted_type)
+            });
+            let view = &mut self.areas[ai];
+            view.tiles.push(tile);
+            view.matched += usize::from(matched);
         }
         Ok(())
     }
@@ -45,9 +53,13 @@ impl AreaViews {
     fn publish(self, cx: &BridgeCx, receipt: Val) {
         let members = api::make_list(cx, &[]);
         let counts = api::make_list(cx, &[]);
-        for (area, view) in self.areas {
-            cx.vm.lists().set(members.data, Val::object(area), view.members);
-            cx.vm.lists().set(counts.data, Val::object(area), Val::num(view.matched as f32));
+        for view in self.areas {
+            if view.tiles.is_empty() {
+                continue;
+            }
+            let list = api::make_list(cx, &view.tiles);
+            cx.vm.lists().set(members.data, Val::object(view.area_id), list);
+            cx.vm.lists().set(counts.data, Val::object(view.area_id), Val::num(view.matched as f32));
         }
         set(cx, receipt, "area_lists", members);
         set(cx, receipt, "area_type_counts", counts);
@@ -56,7 +68,7 @@ impl AreaViews {
 
 pub(super) fn release_rect(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let mut session = prepare_release(cx, a)?;
-    session.advance(cx, u16::MAX, None)?;
+    session.advance(cx, u16::MAX, None, true)?;
     session.publish(cx)
 }
 
@@ -177,23 +189,22 @@ impl Receipt {
 pub(crate) struct Sessions {
     pub(crate) cleanup: std::cell::RefCell<cleanup::Index>,
     pub(crate) movables: std::cell::RefCell<movable_unload::Registry>,
+    pub(crate) populate: std::cell::RefCell<movable_populate::Registry>,
     next: std::cell::Cell<u32>,
-    current: std::cell::RefCell<Option<(u32, Session)>>,
+    active: std::cell::RefCell<BTreeMap<u32, Session>>,
 }
 
 impl Sessions {
     pub(crate) fn roots(&self, visit: &mut impl FnMut(Val)) -> Option<()> {
-        if let Some((_, s)) = &*self.current.try_borrow().ok()? {
+        for s in self.active.try_borrow().ok()?.values() {
             s.op.visit_roots(visit);
             if let Some(r) = &s.receipt {
                 for v in [r.air, r.lighting, r.sources, r.image_multiz, r.eager, r.masks] {
                     visit(v);
                 }
             }
-            if let Some(views) = &s.area_views {
-                for view in views.areas.values() { visit(view.members); }
-            }
         }
+        self.populate.try_borrow().ok()?.visit_roots(visit);
         Some(())
     }
 }
@@ -211,6 +222,7 @@ impl Session {
         cx: &BridgeCx,
         rows: u16,
         budget: Option<std::time::Duration>,
+        bulk: bool,
     ) -> Result<Vec<u32>, String> {
         if rows == 0 {
             return Err("row count must be positive".into());
@@ -228,6 +240,14 @@ impl Session {
                     let y = self.op.rect.y + row;
                     let align = 16 - ((y - 1) % 16);
                     align.min(max_step).min(remaining)
+                } else if bulk {
+                    // Chunk-aligned install bands copy 16-row stripes directly into
+                    // 16x16 chunks and cut cross-band air joins by 16x.
+                    let max_step = (8192 / self.op.rect.w).max(1);
+                    let row = (self.op.cursor / usize::from(self.op.rect.w)) as u16;
+                    let y = self.op.rect.y + row;
+                    let align = 16 - ((y - 1) % 16);
+                    align.min(max_step).min(remaining)
                 } else {
                     1
                 }
@@ -235,7 +255,7 @@ impl Session {
                 remaining
             };
             let first = self.op.cursor;
-            changes.extend(self.op.advance(cx.vm, step)?);
+            changes.extend(self.op.advance_mode(cx.vm, step, bulk)?);
             remaining -= step;
             if let Some(views) = &mut self.area_views {
                 if self.op.modified.is_empty() && self.op.skipped.is_empty() {
@@ -294,22 +314,29 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         .map(|(i, v)| Ok((u8::try_from(i).map_err(|_| "too many areas")?, area(cx, v)?)))
         .collect::<Result<Vec<_>, String>>()?;
 
-    let reset = match &a[6..] {
-        [] => None,
-        [_, v] | [_, v, _] => Some(Proto {
-            class: api::arg_class(cx, a, 6)?,
-            area: area(cx, *v)?,
-        }),
+    let reset = match a.get(6..8) {
+        None if a.len() == 6 => None,
+        Some([c, v]) if a.len() >= 8 => {
+            if c.tag == 0 && v.tag == 0 {
+                None
+            } else {
+                Some(Proto {
+                    class: api::arg_class(cx, a, 6)?,
+                    area: area(cx, *v)?,
+                })
+            }
+        }
         _ => return Err("provide both release turf class and release area".into()),
     };
     // The optional ninth argument selects a whole-plane area count (turf path)
     // or supplies the recipe's perimeter and air policy (options list).
     let (counted_type, recipe_options) = match a.get(8).copied() {
-        None => (None, None),
+        None | Some(Val { tag: 0, .. }) => (None, None),
         Some(v) if v.tag == 0x0a => (Some(v), None),
         Some(v) if v.tag == 0x28 => (None, Some(v)),
         Some(_) => return Err("expected a counted turf type or recipe options list".into()),
     };
+    let edge_smooth = a.get(9).is_some_and(|v| v.truthy());
     let (r, install, convert_ms) = if let Ok(data) =
         cx.vm
             .engine
@@ -326,7 +353,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         data?
     } else {
         let (r, i, ms) =
-            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas, recipe_options)?;
+            crate::engine::planet::bridge::v2::prepare_level(cx, job, index, z, x, y, &areas, recipe_options, edge_smooth)?;
         (r, i, Some(ms))
     };
     let mut op = bands::Operation::commit(cx.vm, r, install, reset)?;
@@ -335,7 +362,7 @@ fn prepare_commit(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
         if (r.x, r.y, r.w, r.h) != (1, 1, w, h) {
             return Err("area views require a whole plane and a turf type".into());
         }
-        Some(AreaViews { counted_type, class_matches: BTreeMap::new(), areas: BTreeMap::new() })
+        Some(AreaViews::new(counted_type, op.install.as_ref().unwrap()))
     } else {
         None
     };
@@ -370,7 +397,7 @@ fn prepare_release(cx: &BridgeCx, a: &[Val]) -> Result<Session, String> {
 
 pub(super) fn commit(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let mut session = prepare_commit(cx, a)?;
-    session.advance(cx, u16::MAX, None)?;
+    session.advance(cx, u16::MAX, None, true)?;
     session.publish(cx)
 }
 
@@ -382,11 +409,11 @@ fn begin(cx: &BridgeCx, mut session: Session) -> BridgeResult {
         .checked_add(1)
         .filter(|&id| id <= 0xffffff)
         .ok_or("band handle space exhausted")?;
-    session.op.watch(cx.vm)?;
+    session.op.watch(cx.vm, id)?;
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.hold_level(job);
     }
-    sessions.current.replace(Some((id, session)));
+    sessions.active.borrow_mut().insert(id, session);
     sessions.next.set(id);
     Ok(BridgeOut::Value(Val::num(id as f32)))
 }
@@ -409,24 +436,16 @@ pub(super) fn checked_begin(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 fn handle(cx: &BridgeCx, a: &[Val]) -> Result<u32, String> {
     let n = u32::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "invalid band handle")?;
-    if cx
-        .vm
-        .engine
-        .bands
-        .current
-        .borrow()
-        .as_ref()
-        .is_some_and(|(id, _)| *id == n)
-    {
+    if cx.vm.engine.bands.active.borrow().contains_key(&n) {
         Ok(n)
     } else {
         Err("unknown or closed level band handle".into())
     }
 }
 pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    handle(cx, a)?;
+    let id = handle(cx, a)?;
     let rows = word(cx, a, 1)?;
-    let budget = if a.len() == 3 {
+    let budget = if a.len() >= 3 {
         let us = u64::try_from(api::arg_int(cx, a, 2)?)
             .ok()
             .filter(|&n| n > 0)
@@ -435,8 +454,9 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         None
     };
-    let mut current = cx.vm.engine.bands.current.borrow_mut();
-    let (_, session) = current.as_mut().unwrap();
+    let bulk = a.get(3).is_some_and(|v| v.truthy());
+    let mut active = cx.vm.engine.bands.active.borrow_mut();
+    let session = active.get_mut(&id).unwrap();
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.status(job)?;
     }
@@ -448,7 +468,7 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         rows
     };
-    let conflicts = session.advance(cx, rows, budget)?;
+    let conflicts = session.advance(cx, rows, budget, bulk)?;
     let result = api::make_assoc(
         cx,
         &[
@@ -486,13 +506,13 @@ fn set(cx: &BridgeCx, list: Val, name: &str, value: Val) {
         .set(list.data, api::make_text(cx, name), value);
 }
 pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    handle(cx, a)?;
+    let id = handle(cx, a)?;
     let max_rows = if a.len() == 2 { word(cx, a, 1)? } else { u16::MAX };
     if max_rows == 0 {
         return Err("certificate row count must be positive".into());
     }
-    let mut current = cx.vm.engine.bands.current.borrow_mut();
-    let (_, session) = current.as_ref().unwrap();
+    let mut active = cx.vm.engine.bands.active.borrow_mut();
+    let session = active.get(&id).unwrap();
     if session.op.cursor != session.op.total() {
         return Err("level bands unfinished".into());
     }
@@ -503,7 +523,7 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         if !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
             return Ok(cleanup::pending(cx));
         }
-        let session = &mut current.as_mut().unwrap().1;
+        let session = active.get_mut(&id).unwrap();
         let op = &mut session.op;
         let tiles = op.rect.check(cx.vm)?;
         op.changes(tiles);
@@ -516,12 +536,12 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         None
     };
-    let (_, mut session) = current.take().unwrap();
-    drop(current);
+    let mut session = active.remove(&id).unwrap();
+    drop(active);
     if session.area_views.is_some() {
         let tiles = tiles(cx)?;
         session.op.changes(tiles);
-        if tiles.band_watch.was_resized() || !session.op.modified.is_empty() || !session.op.skipped.is_empty() {
+        if session.op.was_resized(tiles) || !session.op.modified.is_empty() || !session.op.skipped.is_empty() {
             session.area_views = None;
         }
     }
@@ -537,9 +557,9 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     Ok(result)
 }
 pub(super) fn cancel(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    handle(cx, a)?;
-    let mut current = cx.vm.engine.bands.current.borrow_mut();
-    let op = &mut current.as_mut().unwrap().1.op;
+    let id = handle(cx, a)?;
+    let mut active = cx.vm.engine.bands.active.borrow_mut();
+    let op = &mut active.get_mut(&id).unwrap().op;
     match &a[1..] {
         [] => (),
         [_, v] => op.reset_to(
@@ -552,7 +572,7 @@ pub(super) fn cancel(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         _ => return Err("provide both release turf class and release area".into()),
     }
     let n = op.cancel(cx.vm)?;
-    if let Some((job, _)) = current.take().unwrap().1.source {
+    if let Some((job, _)) = active.remove(&id).unwrap().source {
         cx.vm.engine.jobs.unhold_level(job, cx.vm.now.get());
     }
     Ok(BridgeOut::Value(Val::num(n as f32)))

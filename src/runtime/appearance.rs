@@ -1283,7 +1283,7 @@ impl<'a> Vm<'a> {
 
     /// The appearance an overlay entry `v` becomes, before and after dd.exe drops
     /// a set dir. Null and numbers (anything that has no appearance) stay null.
-    fn overlay_appearance(&self, f: &Frame, v: Val) -> (Val, Val) {
+    pub(crate) fn overlay_appearance(&self, f: &Frame, v: Val) -> (Val, Val) {
         let ids = self.appearance_var_ids();
         let floating = |key: u32, v: Val| vec![
             (key, v),
@@ -1345,6 +1345,15 @@ impl<'a> Vm<'a> {
         let items = Val { tag: 0x28, data: self.lists().create(vec![mask], false) };
         let look = self.intern_appearance(frame, vec![(under, items)], AppearanceBits::default());
         *self.appearances.borrow().entries[look.data as usize].get(&under).unwrap()
+    }
+
+    /// Share an immutable 1-element `overlays` list between unobserved atoms.
+    /// Any DM `overlays` read uses `ensure_overlay_list` to hand out an owner-specific view.
+    pub(crate) fn frozen_single_overlay(&self, frame: &Frame, overlay: Val) -> Val {
+        let over = self.appearance_var_ids().overlays;
+        let items = Val { tag: 0x28, data: self.lists().create(vec![overlay], false) };
+        let look = self.intern_appearance(frame, vec![(over, items)], AppearanceBits::default());
+        *self.appearances.borrow().entries[look.data as usize].get(&over).unwrap()
     }
 
     /// Publish a real owner-specific overlay view before a lazy holder becomes

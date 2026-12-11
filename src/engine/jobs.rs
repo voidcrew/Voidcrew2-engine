@@ -553,7 +553,7 @@ pub(crate) struct JobSystem {
     table: RefCell<Table>,
     frozen: RefCell<Vec<frozen::FrozenWork>>,
     frozen_pending: Cell<bool>,
-    level_job: Cell<Option<JobHandle>>,
+    held_levels: RefCell<HashMap<JobHandle, usize>>,
     latency: Option<u32>,
     log: RefCell<Option<File>>,
 }
@@ -604,7 +604,7 @@ impl JobSystem {
             table: RefCell::default(),
             frozen: RefCell::default(),
             frozen_pending: Cell::new(false),
-            level_job: Cell::new(None),
+            held_levels: RefCell::default(),
             latency,
             log: RefCell::new(log),
         };
@@ -762,19 +762,36 @@ impl JobSystem {
     }
     pub(crate) fn hold_level(&self, h: JobHandle) {
         self.table.borrow_mut().get_mut(h).expect("admitted level job").expires = None;
-        self.level_job.set(Some(h));
+        *self.held_levels.borrow_mut().entry(h).or_default() += 1;
     }
     pub(crate) fn unhold_level(&self, h: JobHandle, now: u64) {
-        self.level_job.set(None);
-        let mut table = self.table.borrow_mut();
-        if let Ok(job) = table.get_mut(h) {
-            let end = now.saturating_add(job.hold.max(1));
-            job.expires = Some(end);
-            self.pool.schedule(end);
+        let released = {
+            let mut held = self.held_levels.borrow_mut();
+            match held.get_mut(&h) {
+                Some(count) if *count > 1 => {
+                    *count -= 1;
+                    false
+                }
+                Some(_) => {
+                    held.remove(&h);
+                    true
+                }
+                None => false,
+            }
+        };
+        if released {
+            let mut table = self.table.borrow_mut();
+            if let Ok(job) = table.get_mut(h) {
+                let end = now.saturating_add(job.hold.max(1));
+                job.expires = Some(end);
+                self.pool.schedule(end);
+            }
         }
     }
     pub(crate) fn free(&self, h: JobHandle) -> Result<(), String> {
-        if self.level_job.get()==Some(h) {return Err("job owns an active level band operation".into());}
+        if self.held_levels.borrow().contains_key(&h) {
+            return Err("job owns an active level band operation".into());
+        }
 
         let mut t = self.table.borrow_mut();
         let j = t.get_mut(h)?;

@@ -13,14 +13,14 @@ const fn entry(name: &'static str, count: u8, call: api::BridgeFn) -> BridgeEntr
 }
 pub(crate) fn entries() -> &'static [BridgeEntry] {
     const CALLS: &[BridgeEntry] = &[
-        entry("rd_level_commit", 6, commit),
+        BridgeEntry { max_args: 10, ..entry("rd_level_commit", 6, commit) },
         entry("rd_level_release", 7, release_rect),
-        BridgeEntry { max_args: 9, ..entry("rd_level_commit_begin", 6, commit_begin) },
+        BridgeEntry { max_args: 10, ..entry("rd_level_commit_begin", 6, commit_begin) },
         entry("rd_level_release_begin", 7, release_begin),
         entry("rd_level_release_checked_begin", 7, session::checked_begin),
         entry("rd_cleanup_sync", 0, cleanup::sync),
         BridgeEntry { max_args: 8, ..entry("rd_region_released", 7, cleanup::released) },
-        BridgeEntry { max_args: 3, ..entry("rd_level_band", 2, band) },
+        BridgeEntry { max_args: 4, ..entry("rd_level_band", 2, band) },
         BridgeEntry { max_args: 2, ..entry("rd_level_finish", 1, finish) },
         BridgeEntry { max_args: 3, ..entry("rd_level_cancel", 1, cancel) },
         entry("rd_region_pristine", 7, pristine),
@@ -30,6 +30,9 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 7, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_scrub_safe_signals", 5, cleanup::scrub_safe_signals) },
         entry("rd_movable_unload_certify", 2, movable_unload::certify),
+        entry("rd_movable_spawn_certify", 2, movable_populate::certify),
+        entry("rd_planet_object_types", 1, crate::engine::planet::bridge::v2::object_types),
+        BridgeEntry { max_args: 7, ..entry("rd_planet_populate_objects", 6, movable_populate::populate_objects) },
         entry("rd_region_movable_candidates", 5, movable_unload::candidates),
         BridgeEntry { max_args: 6, ..entry("rd_region_bulk_delete_movables", 5, movable_unload::bulk_delete) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
@@ -193,6 +196,8 @@ mod session;
 pub(crate) mod cleanup;
 #[path = "level/movable_unload.rs"]
 pub(crate) mod movable_unload;
+#[path = "level/movable_populate.rs"]
+pub(crate) mod movable_populate;
 pub(crate) use session::Sessions;
 use session::{band,cancel,commit,commit_begin,finish,release_begin,release_rect};
 

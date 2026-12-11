@@ -818,7 +818,7 @@ impl Output {
 }
 
 pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16, x: u16, y: u16,
-    areas: &[(u8,u32)], options: Option<Val>) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
+    areas: &[(u8,u32)], options: Option<Val>, edge_smooth: bool) -> Result<(InstalledRect,crate::engine::level::bands::Install,f64),String> {
     use crate::engine::level::bands::Install;
     cx.vm.engine.jobs.with_output(job, |out: &Output| {
         let selected = out.levels.get(index).ok_or("missing planet job level")?;
@@ -832,9 +832,15 @@ pub(crate) fn prepare_level(cx: &BridgeCx, job: JobHandle, index: usize, z: u16,
                 Err("authored commit options require a recipe job".into())
             }
         }).transpose()?.unwrap_or((None, false));
-        let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref())?;
+        let rect = InstalledRect {
+            z,
+            x,
+            y,
+            w: selected.level.data.width,
+            h: selected.level.data.height,
+        };
+        let (data, columns) = selected.prepared.resolve(cx, &selected.level, perimeter.as_ref(), rect, edge_smooth)?;
         let convert_ms = start.elapsed().as_secs_f64()*1000.;
-        let rect = InstalledRect { z,x,y,w:data.width,h:data.height };
         let mut plan = Install::begin(
             cx.vm, rect, data, areas, selected.prepared.layout.clone(), columns,
             perimeter.is_some_and(|p| p.image_multiz),
@@ -855,6 +861,146 @@ pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: I
             rect,births,plane:plan.plane,areas:plan.areas,lighting:plan.stats.lighting,cursor:Cell::new(0),
         }));
         selected.publish_eager(plan.stats.eager);
+    })
+}
+
+/// Peek up to `max` live lighting candidate tile IDs starting from the current cursor
+/// for `depth_index` without advancing the cursor. Returns `(next_cursor, reached_end)`.
+pub(crate) fn peek_lighting_batch(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    depth_index: usize,
+    max: usize,
+    out_ids: &mut Vec<u32>,
+) -> Result<(usize, usize, bool), String> {
+    out_ids.clear();
+    let tiles = cx
+        .vm
+        .world
+        .tiles
+        .as_deref()
+        .ok_or("lighting requires tiles")?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let Some(level) = out.levels.get(depth_index) else {
+            return Err("missing planet job level".into());
+        };
+        let guard = level.installed.borrow();
+        let Some(c) = guard.as_ref() else {
+            return Ok((0, 0, true));
+        };
+        let start = c.cursor.get();
+        let total = c.lighting.len();
+        let end = start.saturating_add(max).min(total);
+        out_ids.reserve(end - start);
+        for &id in &c.lighting[start..end] {
+            if c.current(tiles, &level.level.data, id).is_some() {
+                out_ids.push(id);
+            }
+        }
+        Ok((end - start, end, end >= total))
+    })?
+}
+
+/// Commit cursor progress for `depth_index` after a lighting batch has been installed.
+pub(crate) fn advance_lighting_cursor(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    depth_index: usize,
+    next_cursor: usize,
+) -> Result<(), String> {
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        if let Some(level) = out.levels.get(depth_index)
+            && let Some(c) = level.installed.borrow().as_ref()
+        {
+            c.cursor.set(next_cursor.min(c.lighting.len()));
+        }
+    })
+}
+
+const OBJECTS_KIND: usize = 1;
+
+/// Return distinct `/obj` class paths scheduled in `plans.objects` for a classic
+/// planet job, so DM can certify candidate classes once before native population.
+pub(crate) fn object_types(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        if out.is_authored_recipe() {
+            return BridgeOut::Value(api::make_list(cx, &[]));
+        }
+        let mut seen = BTreeSet::new();
+        for level in &out.levels {
+            for &(_, class) in &level.level.plans.objects {
+                seen.insert(class);
+            }
+        }
+        let vals: Vec<Val> = seen
+            .into_iter()
+            .map(|data| Val {
+                tag: cx.frame.world.class_tags[data as usize],
+                data,
+            })
+            .collect();
+        BridgeOut::Value(api::make_list(cx, &vals))
+    })
+}
+
+/// Peek up to `max` unconsumed `plans.objects` rows from a classic planet job without
+/// advancing cursors. Returns `Ok(None)` for authored recipes (handled by DM).
+/// Each output row is `(depth_0, cell_index, class_id, level_width)`.
+/// Also returns `(per_depth_next_offsets, reached_end)`.
+pub(crate) fn peek_objects_batch(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    max: usize,
+    out_rows: &mut Vec<(usize, u32, TypeId, u16)>,
+) -> Result<Option<(Vec<(usize, usize)>, bool)>, String> {
+    out_rows.clear();
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        if out.is_authored_recipe() {
+            return None;
+        }
+        let mut next_offsets = Vec::new();
+        let mut remaining = max;
+        for (depth, level) in out.levels.iter().enumerate() {
+            let objects = &level.level.plans.objects;
+            let start = level.offsets.get()[OBJECTS_KIND];
+            if start >= objects.len() {
+                continue;
+            }
+            if remaining == 0 {
+                return Some((next_offsets, false));
+            }
+            let take = remaining.min(objects.len() - start);
+            let end = start + take;
+            let width = level.level.data.width;
+            out_rows.reserve(take);
+            for &(cell, class) in &objects[start..end] {
+                out_rows.push((depth, cell, class, width));
+            }
+            next_offsets.push((depth, end));
+            remaining -= take;
+            if end < objects.len() {
+                return Some((next_offsets, false));
+            }
+        }
+        Some((next_offsets, true))
+    })
+}
+
+/// Commit `plans.objects` cursor progress returned by `peek_objects_batch`.
+pub(crate) fn advance_objects_cursor(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    next_offsets: &[(usize, usize)],
+) -> Result<(), String> {
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        for &(depth, next) in next_offsets {
+            if let Some(level) = out.levels.get(depth) {
+                let mut offsets = level.offsets.get();
+                offsets[OBJECTS_KIND] = next.min(level.level.plans.objects.len());
+                level.offsets.set(offsets);
+            }
+        }
     })
 }
 

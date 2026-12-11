@@ -21,6 +21,17 @@ pub(super) struct Template {
 }
 
 impl Template {
+    pub(super) fn dark_fields(&self) -> (u32, u32, Val, Val) {
+        (self.underlays, self.luminosity, self.dark, self.dark_list)
+    }
+
+    pub(super) fn same_dark(&self, other: &Self) -> bool {
+        self.class == other.class
+            && self.dark == other.dark
+            && self.dark_list == other.dark_list
+            && self.plane == other.plane
+    }
+
     pub(super) fn paint_holder(
         &self, vm: &Vm, frame: &mut Frame, depth: usize, turf: u32, mask: Val, light: &TileLight,
     ) -> Result<bool, String> {
@@ -175,6 +186,18 @@ pub(super) struct Installed {
 }
 
 impl Installed {
+    pub(super) fn dark_from_template(template: &Template) -> Self {
+        Self {
+            class: template.class,
+            initial: template.dark,
+            current: template.dark,
+        }
+    }
+
+    pub(super) fn is_dark(&self, template: &Template) -> bool {
+        self.initial == template.dark && self.current == template.dark
+    }
+
     /// The caller owns the generation guard and notifies luminosity watchers
     /// after releasing its lighting registry borrow.
     pub(super) fn install(vm: &Vm, turf: u32, template: &Template) -> Option<(Self, bool)> {
