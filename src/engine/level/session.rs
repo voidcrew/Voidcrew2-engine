@@ -233,9 +233,15 @@ impl Session {
         while remaining > 0 && self.op.cursor < self.op.total() {
             let step = if budget.is_some() {
                 if self.op.install.is_none() {
-                    // Align release steps to 16-row chunk boundaries while capping
-                    // each slice to ~2048 tiles so wide levels stay bounded.
-                    let max_step = (2048 / self.op.rect.w).max(1);
+                    // Align release steps to 16-row chunk boundaries; with fast_cert
+                    // enabled step full 16-row chunks (matching bulk install) under the
+                    // slice budget instead of splitting every 16x16 chunk into 4 passes.
+                    let tile_cap = if crate::engine::rustdream_disabled("cleanup_fast_cert") {
+                        2048
+                    } else {
+                        8192
+                    };
+                    let max_step = (tile_cap / self.op.rect.w).max(1);
                     let row = (self.op.cursor / usize::from(self.op.rect.w)) as u16;
                     let y = self.op.rect.y + row;
                     let align = 16 - ((y - 1) % 16);

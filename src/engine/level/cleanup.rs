@@ -54,6 +54,7 @@ const SAFE_DETACH_ELEMENTS: &[&str] = &[
     "/datum/element/soft_landing",
     "/datum/element/elevation_core",
     "/datum/element/rust",
+    "/datum/element/contextual_screentip_tools",
 ];
 
 fn names(vm: &Vm, name: &str) -> Vec<u32> {
@@ -101,6 +102,7 @@ struct EvalCx<'a> {
     items: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Positions>>,
     assoc: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Assoc>>,
     alists: std::cell::Ref<'a, HashSet<u32>>,
+    native_adj: std::cell::Ref<'a, crate::runtime::id_pages::IdBits>,
     counts: std::cell::Ref<'a, crate::runtime::refcount::RefCounts>,
     scratch: Vec<(u32, Val)>,
     suppressed_holders: Vec<u32>,
@@ -112,6 +114,7 @@ impl<'a> EvalCx<'a> {
             items: vm.world.dmlists.borrow(),
             assoc: vm.world.assoc.borrow(),
             alists: vm.world.alist_ids.borrow(),
+            native_adj: vm.world.native_adj.borrow(),
             counts: vm.world.ref_counts.borrow(),
             scratch: Vec::new(),
             suppressed_holders: Vec::new(),
@@ -197,6 +200,18 @@ impl Schema {
                 s.metadata.insert(f, name);
             }
         }
+        if !crate::engine::rustdream_disabled("cleanup_turf_metadata") {
+            for name in [
+                "managed_overlays",
+                "fixed_underlay",
+                "atmos_overlay_types",
+                "managed_vis_overlays",
+            ] {
+                for f in names(vm, name) {
+                    s.metadata.insert(f, name);
+                }
+            }
+        }
         for name in [
             "_listen_lookup",
             "_signal_procs",
@@ -236,6 +251,11 @@ impl Schema {
         s.element_detach_ids = vm.string_ids("element_detach");
         s.decal_detached_ids = vm.string_ids("turf_decal_detached");
         for &path in SAFE_DETACH_ELEMENTS {
+            if path == "/datum/element/contextual_screentip_tools"
+                && crate::engine::rustdream_disabled("cleanup_turf_metadata")
+            {
+                continue;
+            }
             if let Some(c) = vm.class_paths.iter().position(|p| p == path)
                 && vm.destructor(c).is_none()
             {
@@ -486,7 +506,18 @@ impl Schema {
                         || (tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c))
                             && self.is_plain_matrix(vm, cx, v.data)))
             }
-            Some("vis_contents" | "vis_locs") => v.tag == 0x28 && cx.list_len(v.data) == 0,
+            Some("vis_contents" | "vis_locs" | "managed_vis_overlays") => {
+                v.tag == 0x28 && cx.list_len(v.data) == 0
+            }
+            Some("atmos_adjacent_turfs")
+                if v.tag == 0x28
+                    && !crate::engine::rustdream_disabled("cleanup_fast_cert")
+                    && cx.native_adj.contains(v.data) =>
+            {
+                true
+            }
+            Some("managed_overlays") if v.tag == 0x29 => class_path(vm, v)
+                .is_some_and(|p| matches!(p, "/image" | "/mutable_appearance" | "/appearance")),
             Some("air") if v.tag == 0x29 => {
                 let Some(air_class) = vm.heap().class_of(v.data) else {
                     return UNKNOWN;
@@ -507,10 +538,11 @@ impl Schema {
                 let safe_value = |v: Val| match v.tag {
                     0x28 => false,
                     0x29 if name == "atmos_adjacent_turfs" => is_tile(v.data),
-                    0x29 if matches!(name, "overlays" | "underlays") => class_path(vm, v)
-                        .is_some_and(|p| {
+                    0x29 if matches!(name, "overlays" | "underlays" | "managed_overlays") => {
+                        class_path(vm, v).is_some_and(|p| {
                             matches!(p, "/image" | "/mutable_appearance" | "/appearance")
-                        }),
+                        })
+                    }
                     0x29 => false,
                     _ => true,
                 };
@@ -1348,7 +1380,37 @@ pub(super) fn certificate(
     let index = vm.engine.bands.cleanup.borrow();
     let height = max_rows.min(op.rect.h - census.next_row);
     let strip = Rect { y: op.rect.y + census.next_row, h: height, ..op.rect };
-    let mut flags = obligations(vm, strip, &index, false, false, false)?;
+    let proto_init_default = index.schema().init.iter().any(|&f| {
+        class_default_value(
+            &vm.world.class_defaults,
+            &vm.world.class_tags,
+            op.proto.class,
+            f,
+        )
+        .is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+    });
+    let pristine_strip = !proto_init_default
+        && tiles.matches_pristine(strip, op.proto)
+        && tiles.births_match(strip, &op.births, op.rect);
+    let fast_pristine = pristine_strip
+        && !crate::engine::rustdream_disabled("cleanup_fast_cert")
+        && tiles.occupied_tiles_in(strip).is_empty()
+        && {
+            let mut eval = EvalCx::new(vm);
+            let mut cache = HashMap::new();
+            let (shaft, defaults) =
+                class_default_info(index.schema(), &mut eval, &mut cache, vm, tiles, op.proto.class);
+            !*shaft && defaults.is_empty()
+        };
+    let mut flags = if fast_pristine {
+        let mut flags = Flags::new();
+        index.visit(vm, strip, |id, _, _, flag| {
+            *flags.entry(id).or_default() |= flag;
+        });
+        flags
+    } else {
+        obligations(vm, strip, &index, false, false, false)?
+    };
     vm.world
         .light_cleanup_cells(strip, true, |id, source, receiver| {
             *flags.entry(id).or_default() |= if source {
@@ -1359,19 +1421,7 @@ pub(super) fn certificate(
                 SHAFT
             };
         });
-    let proto_init_default = index.schema().init.iter().any(|&f| {
-        class_default_value(
-            &vm.world.class_defaults,
-            &vm.world.class_tags,
-            op.proto.class,
-            f,
-        )
-        .is_some_and(|v| v.as_f32() as u32 & 32 != 0)
-    });
-    if proto_init_default
-        || !tiles.matches_pristine(strip, op.proto)
-        || !tiles.births_match(strip, &op.births, op.rect)
-    {
+    if !pristine_strip {
         let first = usize::from(census.next_row) * usize::from(op.rect.w);
         for (offset, id) in strip.ids().enumerate() {
             let i = first + offset;
