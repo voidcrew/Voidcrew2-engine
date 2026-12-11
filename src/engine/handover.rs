@@ -2726,4 +2726,20 @@ mod tests {
             pool::reset_for_test();
         });
     }
+
+    #[test]
+    fn lighting_span_coalescing_and_sliced_post_turf_commit() {
+        let tiles = vec![
+            tile_id(4, 2, 1),
+            tile_id(2, 2, 1),
+            tile_id(3, 2, 1),
+            tile_id(7, 2, 1),
+            tile_id(2, 2, 1), // duplicate
+            tile_id(1, 3, 1),
+            tile_id(2, 3, 1),
+            tile_id(1, 1, 2),
+        ];
+        let spans = crate::engine::lighting::bridge::handover_coalesce_spans(&tiles);
+        assert_eq!(spans, vec![(1, 2, 2, 4), (1, 2, 7, 7), (1, 3, 1, 2), (2, 1, 1, 1)]);
+    }
 }

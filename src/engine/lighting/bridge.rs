@@ -62,33 +62,92 @@ pub(crate) fn handover_source_ids(vm: &Vm) -> Vec<u32> {
     vm.world.lighting.get().map_or_else(Vec::new, |r| r.borrow().sources.keys().copied().collect())
 }
 
-/// Hand-over: the same rows put into this world's registry, as `rd_light_region` and
-/// `rd_light_set` would. Replaced turfs that are not receivers have stale receiver marks cleared.
-/// The next publication casts the sources.
-pub(crate) fn handover_install(cx: &BridgeCx, replaced_turfs: &[u32], receivers: &[u32], sources: &[(u32, [f32; 10])]) {
+/// Coalesce tile IDs into sorted, maximal contiguous horizontal spans `(z, y, x0, x1)` so
+/// lighting receiver updates touch whole rows instead of repeating per-tile 1x1 lookups.
+pub(crate) fn handover_coalesce_spans(tiles: &[u32]) -> Vec<(i32, i32, i32, i32)> {
+    if tiles.is_empty() {
+        return Vec::new();
+    }
+    let mut coords: Vec<(i32, i32, i32)> = tiles
+        .iter()
+        .map(|&id| {
+            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+            (i32::from(z), i32::from(y), i32::from(x))
+        })
+        .collect();
+    coords.sort_unstable();
+    coords.dedup();
+    let mut spans = Vec::new();
+    let mut it = coords.into_iter();
+    if let Some((mut cur_z, mut cur_y, mut x0)) = it.next() {
+        let mut x1 = x0;
+        for (z, y, x) in it {
+            if z == cur_z && y == cur_y && x == x1 + 1 {
+                x1 = x;
+            } else {
+                spans.push((cur_z, cur_y, x0, x1));
+                cur_z = z;
+                cur_y = y;
+                x0 = x;
+                x1 = x;
+            }
+        }
+        spans.push((cur_z, cur_y, x0, x1));
+    }
+    spans
+}
+
+/// Compute horizontal receiver spans to clear for replaced turfs that are not receivers in the
+/// installed ruin but previously held a live receiver mark.
+pub(crate) fn handover_prepare_clear_spans(
+    cx: &BridgeCx,
+    replaced_turfs: &[u32],
+    receivers: &[u32],
+) -> Vec<(i32, i32, i32, i32)> {
+    if replaced_turfs.is_empty() {
+        return Vec::new();
+    }
+    let Some(reg) = cx.vm.world.lighting.get() else {
+        return Vec::new();
+    };
+    let receiver_set: std::collections::HashSet<u32> = receivers.iter().copied().collect();
+    let lights = reg.borrow();
+    let to_clear: Vec<u32> = replaced_turfs
+        .iter()
+        .copied()
+        .filter(|id| !receiver_set.contains(id) && lights.receiver_at(*id))
+        .collect();
+    handover_coalesce_spans(&to_clear)
+}
+
+/// Apply a slice of horizontal receiver spans `(z, y, x0, x1)` to the lighting registry.
+pub(crate) fn handover_apply_receiver_spans(
+    cx: &BridgeCx,
+    spans: &[(i32, i32, i32, i32)],
+    enabled: bool,
+) {
+    if spans.is_empty() {
+        return;
+    }
+    let mut lights = registry(cx).borrow_mut();
+    let tiles = cx.vm.world.tiles.as_ref();
+    for &(z, y, x0, x1) in spans {
+        if let Some(tiles) = tiles {
+            tiles.band_watch.checked_region(z, x0, y, x1 - x0 + 1, 1);
+        }
+        lights.region((x0, y, z), x1, y, enabled);
+    }
+}
+
+/// Apply a slice of lighting sources to the lighting registry.
+pub(crate) fn handover_apply_sources(cx: &BridgeCx, sources: &[(u32, [f32; 10])]) {
+    if sources.is_empty() {
+        return;
+    }
     for &(id, _) in sources {
         watch_source(cx, id);
     }
-    let receiver_set: std::collections::HashSet<u32> = receivers.iter().copied().collect();
     let mut lights = registry(cx).borrow_mut();
-    for &id in replaced_turfs {
-        if !receiver_set.contains(&id) && lights.receiver_at(id) {
-            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
-            let p = (i32::from(x), i32::from(y), i32::from(z));
-            if let Some(tiles) = cx.vm.world.tiles.as_ref() {
-                tiles.band_watch.checked_region(p.2, p.0, p.1, 1, 1);
-            }
-            lights.region(p, p.0, p.1, false);
-        }
-    }
-    for &id in receivers {
-        let (x, y, z) = crate::engine::tiles::tile_xyz(id);
-        let p = (i32::from(x), i32::from(y), i32::from(z));
-        if let Some(tiles) = cx.vm.world.tiles.as_ref() {
-            tiles.band_watch.checked_region(p.2, p.0, p.1, 1, 1);
-        }
-        lights.region(p, p.0, p.1, true);
-    }
     for &(id, r) in sources {
         let src = Source {
             range: r[0],
@@ -101,6 +160,17 @@ pub(crate) fn handover_install(cx: &BridgeCx, replaced_turfs: &[u32], receivers:
         };
         lights.set(id, src);
     }
+}
+
+/// Hand-over: the same rows put into this world's registry, as `rd_light_region` and
+/// `rd_light_set` would. Replaced turfs that are not receivers have stale receiver marks cleared.
+/// The next publication casts the sources.
+pub(crate) fn handover_install(cx: &BridgeCx, replaced_turfs: &[u32], receivers: &[u32], sources: &[(u32, [f32; 10])]) {
+    let clear_spans = handover_prepare_clear_spans(cx, replaced_turfs, receivers);
+    let recv_spans = handover_coalesce_spans(receivers);
+    handover_apply_receiver_spans(cx, &clear_spans, false);
+    handover_apply_receiver_spans(cx, &recv_spans, true);
+    handover_apply_sources(cx, sources);
 }
 
 fn publication_ms(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
