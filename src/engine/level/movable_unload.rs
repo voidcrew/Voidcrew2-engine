@@ -702,6 +702,15 @@ fn lookup_key(vm: &Vm, list_id: u32, name: &str) -> Option<Val> {
 }
 
 pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), String> {
+    validate_probe_report_inner(vm, report, is_ctor, false)
+}
+
+fn validate_probe_report_inner(
+    vm: &Vm,
+    report: Val,
+    is_ctor: bool,
+    allow_safe_signals: bool,
+) -> Result<(), String> {
     let kind = if is_ctor { "ctor" } else { "dtor" };
     if report.tag != 0x28 || !vm.lists().is_live(report.data) {
         return Err(format!("missing {kind}_probe report"));
@@ -755,7 +764,7 @@ pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Resu
             {
                 continue;
             }
-            if !crate::engine::rustdream_disabled("movable_bulk_fast")
+            if allow_safe_signals
                 && ((SAFE_MOVABLE_SIGNAL_ELEMENTS.contains(&target.as_str())
                     && member == "_signal_procs")
                     || (target == "/list"
@@ -777,7 +786,7 @@ pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Resu
             {
                 continue;
             }
-            if !crate::engine::rustdream_disabled("movable_bulk_fast")
+            if allow_safe_signals
                 && ((SAFE_MOVABLE_SIGNAL_ELEMENTS.contains(&target.as_str())
                     && member == "_signal_procs")
                     || (target == "/list"
@@ -832,8 +841,10 @@ pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         }
         let ctor = lookup_key(vm, claim.data, "ctor_probe").unwrap_or_else(Val::null);
         let dtor = lookup_key(vm, claim.data, "dtor_probe").unwrap_or_else(Val::null);
-        validate_probe_report(vm, ctor, true)?;
-        validate_probe_report(vm, dtor, false)?;
+        let allow_safe_signals = !crate::engine::rustdream_disabled("movable_bulk_fast")
+            && lookup_key(vm, claim.data, "allow_safe_signals").is_some_and(|v| v.truthy());
+        validate_probe_report_inner(vm, ctor, true, allow_safe_signals)?;
+        validate_probe_report_inner(vm, dtor, false, allow_safe_signals)?;
         Ok(())
     });
     match verdict {
