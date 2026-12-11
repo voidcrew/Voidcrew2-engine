@@ -250,18 +250,44 @@ impl RuinPool {
         }
     }
 
+    fn bg_target_for(&self, key: &str) -> usize {
+        self.bg_plan.iter().find(|b| b.key == key).map_or(0, |b| b.target)
+    }
+
+    fn has_evictable_cold(&self, incoming_key: &str) -> bool {
+        self.fifo_keys.iter().any(|k| {
+            k != incoming_key
+                && self.count_for(k) > self.total_demanded_for(k)
+                && self.bg_target_for(k) <= 2
+        })
+    }
+
     fn evict_one_for(&mut self, incoming_key: &str) -> bool {
-        // Pass 1: evict the oldest entry of any other key that is NOT pinned by active demand
-        // (i.e. pool holds more copies than currently demanded across all active owners).
+        // Pass 1a: prefer evicting the oldest unpinned cold (or over-target) entry so hot
+        // background themes are never evicted to make room for another hot entry.
         let mut chosen_idx = None;
         for (i, k) in self.fifo_keys.iter().enumerate() {
             if k == incoming_key {
                 continue;
             }
             let have = self.count_for(k);
-            if have > self.total_demanded_for(k) {
+            let bg_t = self.bg_target_for(k);
+            if have > self.total_demanded_for(k) && (bg_t <= 2 || have > bg_t) {
                 chosen_idx = Some(i);
                 break;
+            }
+        }
+        // Pass 1b: evict the oldest entry of any other key that is NOT pinned by active demand.
+        if chosen_idx.is_none() {
+            for (i, k) in self.fifo_keys.iter().enumerate() {
+                if k == incoming_key {
+                    continue;
+                }
+                let have = self.count_for(k);
+                if have > self.total_demanded_for(k) {
+                    chosen_idx = Some(i);
+                    break;
+                }
             }
         }
         // Pass 2: if all remaining entries are pinned, prefer evicting the lowest-priority
@@ -355,25 +381,39 @@ impl RuinPool {
                 return Some((item, true));
             }
         }
-        // 2. Background prewarm targets (stops once pool hits max_bytes).
-        if self.bg_plan.is_empty() || self.total_bytes >= self.max_bytes {
+        // 2. Background prewarm targets: fill hot themes (target > 2) to their full target depth
+        // before spending builder time on cold overmap themes, and allow hot themes to displace
+        // unpinned cold entries once the byte cap is reached.
+        if self.bg_plan.is_empty() {
             return None;
         }
         let n = self.bg_plan.len();
-        for step in 0..n {
-            let idx = (self.bg_cursor + step) % n;
-            let bg = &self.bg_plan[idx];
-            let have = self.count_for(&bg.key) + self.in_flight_for(&bg.key);
-            if have < bg.target {
-                let item = DemandItem {
-                    key: bg.key.clone(),
-                    type_path: bg.type_path.clone(),
-                    theme: bg.theme.clone(),
-                    band: bg.band,
-                };
-                self.bg_cursor = (idx + 1) % n;
-                *self.in_flight.entry(item.key.clone()).or_default() += 1;
-                return Some((item, false));
+        for want_hot in [true, false] {
+            if !want_hot && self.total_bytes >= self.max_bytes {
+                break;
+            }
+            for step in 0..n {
+                let idx = (self.bg_cursor + step) % n;
+                let bg = &self.bg_plan[idx];
+                let is_hot = bg.target > 2;
+                if is_hot != want_hot {
+                    continue;
+                }
+                let have = self.count_for(&bg.key) + self.in_flight_for(&bg.key);
+                if have < bg.target {
+                    if want_hot && self.total_bytes >= self.max_bytes && !self.has_evictable_cold(&bg.key) {
+                        continue;
+                    }
+                    let item = DemandItem {
+                        key: bg.key.clone(),
+                        type_path: bg.type_path.clone(),
+                        theme: bg.theme.clone(),
+                        band: bg.band,
+                    };
+                    self.bg_cursor = (idx + 1) % n;
+                    *self.in_flight.entry(item.key.clone()).or_default() += 1;
+                    return Some((item, false));
+                }
             }
         }
         None

@@ -6906,7 +6906,7 @@ pub(crate) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             preserve_dir: word & 0x20000 != 0,
                         },
                     );
-                    if (session.cursor & 31) == 0 && ms(started) >= budget_ms {
+                    if (session.cursor & 7) == 7 && ms(started) >= budget_ms {
                         break 'outer;
                     }
                 }
@@ -7176,7 +7176,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             set_loc(f, cid, Val::object(id));
                         }
                     }
-                    if (session.cursor & 7) == 0 && ms(started) >= budget_ms {
+                    if (session.cursor & 3) == 3 && ms(started) >= budget_ms {
                         break 'commit;
                     }
                 }
@@ -7591,7 +7591,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             }
                         }
                         PostTurfStage::LightingClearSpans => {
-                            const SPAN_CHUNK: usize = 16;
+                            const SPAN_CHUNK: usize = 8;
                             while session.cursor < session.pending_light_clear_spans.len() {
                                 let end = (session.cursor + SPAN_CHUNK).min(session.pending_light_clear_spans.len());
                                 lighting::handover_apply_receiver_spans(
@@ -7609,7 +7609,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             session.cursor = 0;
                         }
                         PostTurfStage::LightingRecvSpans => {
-                            const SPAN_CHUNK: usize = 16;
+                            const SPAN_CHUNK: usize = 8;
                             while session.cursor < session.pending_light_recv_spans.len() {
                                 let end = (session.cursor + SPAN_CHUNK).min(session.pending_light_recv_spans.len());
                                 lighting::handover_apply_receiver_spans(
@@ -7627,7 +7627,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             session.cursor = 0;
                         }
                         PostTurfStage::LightingSources => {
-                            const SRC_CHUNK: usize = 16;
+                            const SRC_CHUNK: usize = 8;
                             while session.cursor < session.pending_light_sources.len() {
                                 let end = (session.cursor + SRC_CHUNK).min(session.pending_light_sources.len());
                                 lighting::handover_apply_sources(
@@ -7918,7 +7918,9 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                                             }
                                         }
                                     }
-                                    if (entry_i & 31) == 31 && ms(started) >= budget_ms {
+                                    if ((entry_i & 7) == 7 || (unique && entry[0].as_str() == Some("i")))
+                                        && ms(started) >= budget_ms
+                                    {
                                         break 'commit;
                                     }
                                 }
