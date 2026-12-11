@@ -263,6 +263,15 @@ impl MovableSchema {
         }
         let expand_cleanable = !crate::engine::rustdream_disabled("movable_bulk_fast")
             && !crate::engine::rustdream_disabled("movable_bulk_expand");
+        if expand_cleanable
+            && let Some(c) = vm
+                .class_paths
+                .iter()
+                .position(|p| p == "/datum/element/connect_loc")
+            && vm.destructor(c).is_none()
+        {
+            safe_signal_elements.insert(c as u32);
+        }
         let beauty_class = if expand_cleanable {
             vm.class_paths
                 .iter()
@@ -677,14 +686,23 @@ impl MovableSchema {
     }
 
     /// Validate that `_signal_procs` contains ONLY self-registrations (`target == id`)
-    /// with no external targets and no aliased lists.
-    fn extract_safe_self_sigprocs(
+    /// and/or, when `expand_cleanable` is enabled, `connect_loc` registrations onto the
+    /// object's own retiring turf (`target == tile_id`), with private scalar-only lists.
+    #[allow(clippy::too_many_arguments)]
+    fn extract_safe_sigprocs(
         &self,
         vm: &Vm,
         id: u32,
+        tile_id: u32,
         sv: Val,
         counts: &crate::runtime::refcount::RefCounts,
+        out_tile_sigs: &mut Vec<(u32, u32, Val)>,
+        self_sigproc_refs: &mut u32,
+        tile_listen_refs: &mut u32,
     ) -> bool {
+        out_tile_sigs.clear();
+        *self_sigproc_refs = 0;
+        *tile_listen_refs = 0;
         if self.safe_signal_elements.is_empty() {
             return false;
         }
@@ -694,20 +712,67 @@ impl MovableSchema {
         }
         let sp_id = sv.data;
         let targets = lists.items(sp_id);
-        if targets.len() != 1 || targets[0] != Val::object(id) {
+        if targets.is_empty() {
             return false;
         }
-        let Some(tp_val) = lists.get(sp_id, Val::object(id)) else {
-            return false;
-        };
-        if tp_val.tag != 0x28
-            || !lists.is_live(tp_val.data)
-            || lists.is_alist(tp_val.data)
-            || counts.list(tp_val.data) != 1
-        {
-            return false;
+        for target in targets {
+            let Some(tp_val) = lists.get(sp_id, target) else {
+                return false;
+            };
+            if tp_val.tag != 0x28
+                || !lists.is_live(tp_val.data)
+                || lists.is_alist(tp_val.data)
+                || counts.list(tp_val.data) != 1
+            {
+                return false;
+            }
+            if !lists.all_entries(tp_val.data, |e| !matches!(e.tag, 0x28 | 0x29)) {
+                return false;
+            }
+            if target == Val::object(id) {
+                *self_sigproc_refs += 1;
+            } else if self.expand_cleanable && target == Val::object(tile_id) {
+                let Some((tile_ll_field, tlv)) = self.listen_lookup.iter().find_map(|&f| {
+                    let v = vm.heap().get(tile_id, f)?;
+                    (v.tag != 0).then_some((f, v))
+                }) else {
+                    return false;
+                };
+                if tlv.tag != 0x28 || !lists.is_live(tlv.data) || lists.is_alist(tlv.data) {
+                    return false;
+                }
+                let sig_keys = lists.items(tp_val.data);
+                if sig_keys.is_empty() {
+                    return false;
+                }
+                for sig in sig_keys {
+                    let Some(lval) = lists.get(tlv.data, sig) else {
+                        return false;
+                    };
+                    if lval == Val::object(id) {
+                        *tile_listen_refs += 1;
+                    } else if lval.tag == 0x28
+                        && lists.is_live(lval.data)
+                        && !lists.is_alist(lval.data)
+                        && counts.list(lval.data) == 1
+                    {
+                        let matches = lists.with_positions(lval.data, |items| {
+                            items.iter().filter(|&&x| x == Val::object(id)).count() as u32
+                        });
+                        if matches == 0 {
+                            return false;
+                        }
+                        *tile_listen_refs += matches;
+                    } else {
+                        return false;
+                    }
+                    out_tile_sigs.push((tile_id, tile_ll_field, sig));
+                }
+            } else {
+                return false;
+            }
         }
-        lists.all_entries(tp_val.data, |e| !matches!(e.tag, 0x28 | 0x29))
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -724,6 +789,7 @@ impl MovableSchema {
         own: &mut Vec<(u32, Val)>,
         safe_listeners: &mut Vec<(u32, u32, u32)>,
         safe_beauty: &mut Vec<(u32, u32, f32)>,
+        safe_tile_sigs: &mut Vec<(u32, u32, Val)>,
         listen_field_out: &mut Option<u32>,
         sigproc_field_out: &mut Option<u32>,
         irc_field_out: &mut Option<u32>,
@@ -731,12 +797,14 @@ impl MovableSchema {
     ) -> bool {
         safe_listeners.clear();
         safe_beauty.clear();
+        safe_tile_sigs.clear();
         *listen_field_out = None;
         *sigproc_field_out = None;
         *irc_field_out = None;
         *beauty_applied_out = false;
         let mut self_listen_refs = 0u32;
         let mut self_sigproc_refs = 0u32;
+        let mut tile_listen_refs = 0u32;
         let mut self_irc_refs = 0u32;
         let obj_refs = counts.object(id);
         let allow_signal_detach = !self.safe_signal_elements.is_empty();
@@ -841,10 +909,18 @@ impl MovableSchema {
                     if allow_signal_detach
                         && self.signal_procs.contains(&f)
                         && sigproc_field_out.is_none()
-                        && self.extract_safe_self_sigprocs(vm, id, v, counts)
+                        && self.extract_safe_sigprocs(
+                            vm,
+                            id,
+                            tile_id,
+                            v,
+                            counts,
+                            safe_tile_sigs,
+                            &mut self_sigproc_refs,
+                            &mut tile_listen_refs,
+                        )
                     {
                         *sigproc_field_out = Some(f);
-                        self_sigproc_refs = 1;
                         continue;
                     }
                     if allow_signal_detach
@@ -926,10 +1002,12 @@ impl MovableSchema {
         }
         // Sole reference check: 1 from tile.contents + 1 from each audited singleton
         // element's `_signal_procs` + 1 from each beauty element's `beauty_counter`
-        // + internal self-refs in `_listen_lookup`, `_signal_procs`, and `important_recursive_contents`.
+        // + refs from `tile_id._listen_lookup` (connect_loc) + internal self-refs
+        // in `_listen_lookup`, `_signal_procs`, and `important_recursive_contents`.
         let expected_refs = 1
             + safe_listeners.len() as u32
             + safe_beauty.len() as u32
+            + tile_listen_refs
             + self_listen_refs
             + self_sigproc_refs
             + self_irc_refs;
@@ -984,7 +1062,7 @@ fn lookup_key(vm: &Vm, list_id: u32, name: &str) -> Option<Val> {
 }
 
 pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Result<(), String> {
-    validate_probe_report_inner(vm, report, is_ctor, false, false)
+    validate_probe_report_inner(vm, report, is_ctor, false, false, false)
 }
 
 fn validate_probe_report_inner(
@@ -993,6 +1071,7 @@ fn validate_probe_report_inner(
     is_ctor: bool,
     allow_safe_signals: bool,
     allow_beauty: bool,
+    allow_connect_loc: bool,
 ) -> Result<(), String> {
     let kind = if is_ctor { "ctor" } else { "dtor" };
     if report.tag != 0x28 || !vm.lists().is_live(report.data) {
@@ -1060,8 +1139,15 @@ fn validate_probe_report_inner(
             }
             if allow_beauty
                 && ((target == "/datum/element/beauty"
-                    && matches!(member.as_str(), "_signal_procs" | "beauty_counter"))
+                    && matches!(member.as_str(), "_signal_procs" | "beauty_counter" | "beauty"))
                     || (target == "/list" && site == "/datum/element/beauty/Attach"))
+            {
+                continue;
+            }
+            if allow_connect_loc
+                && ((target == "/datum/element/connect_loc"
+                    && matches!(member.as_str(), "_signal_procs" | "connections"))
+                    || (target.starts_with("/turf/") && member == "_listen_lookup"))
             {
                 continue;
             }
@@ -1092,7 +1178,18 @@ fn validate_probe_report_inner(
             if allow_beauty
                 && ((target == "/datum/element/beauty"
                     && matches!(member.as_str(), "_signal_procs" | "beauty_counter"))
-                    || (target == "/list" && site == "/datum/element/beauty/Detach"))
+                    || (target == "/list"
+                        && matches!(
+                            site.as_str(),
+                            "/datum/element/beauty/Detach"
+                                | "/atom/movable/proc/lose_area_sensitivity"
+                        )))
+            {
+                continue;
+            }
+            if allow_connect_loc
+                && ((target == "/datum/element/connect_loc" && member == "_signal_procs")
+                    || (target.starts_with("/turf/") && member == "_listen_lookup"))
             {
                 continue;
             }
@@ -1145,8 +1242,11 @@ pub(super) fn certify(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let allow_beauty = allow_safe_signals
             && !crate::engine::rustdream_disabled("movable_bulk_expand")
             && lookup_key(vm, claim.data, "allow_beauty").is_some_and(|v| v.truthy());
-        validate_probe_report_inner(vm, ctor, true, allow_safe_signals, allow_beauty)?;
-        validate_probe_report_inner(vm, dtor, false, allow_safe_signals, allow_beauty)?;
+        let allow_connect_loc = allow_safe_signals
+            && !crate::engine::rustdream_disabled("movable_bulk_expand")
+            && lookup_key(vm, claim.data, "allow_connect_loc").is_some_and(|v| v.truthy());
+        validate_probe_report_inner(vm, ctor, true, allow_safe_signals, allow_beauty, allow_connect_loc)?;
+        validate_probe_report_inner(vm, dtor, false, allow_safe_signals, allow_beauty, allow_connect_loc)?;
         Ok(planet_only)
     });
     match verdict {
@@ -1266,11 +1366,13 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut slice_delete: Vec<(u32, Option<u32>, Option<u32>, Option<u32>)> = Vec::new();
     let mut remove_from_sigprocs: HashMap<(u32, u32, u32), Vec<Val>> = HashMap::new();
     let mut remove_from_beauty_counter: HashMap<u32, Vec<Val>> = HashMap::new();
+    let mut remove_from_tile_listen: HashMap<(u32, u32), Vec<(Val, Val)>> = HashMap::new();
     let mut area_beauty_delta: HashMap<u32, f32> = HashMap::new();
     let mut area_outdoors_cache: HashMap<u32, bool> = HashMap::new();
     let mut own = Vec::new();
     let mut safe_listeners: Vec<(u32, u32, u32)> = Vec::new();
     let mut safe_beauty: Vec<(u32, u32, f32)> = Vec::new();
+    let mut safe_tile_sigs: Vec<(u32, u32, Val)> = Vec::new();
     let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
     let totalbeauty_fields = names(vm, "totalbeauty");
@@ -1278,6 +1380,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let flush_batch = |slice_delete: &mut Vec<(u32, Option<u32>, Option<u32>, Option<u32>)>,
                        remove_from_sigprocs: &mut HashMap<(u32, u32, u32), Vec<Val>>,
                        remove_from_beauty_counter: &mut HashMap<u32, Vec<Val>>,
+                       remove_from_tile_listen: &mut HashMap<(u32, u32), Vec<(Val, Val)>>,
                        area_beauty_delta: &mut HashMap<u32, f32>,
                        screen_items: Option<&HashSet<u32>>,
                        deleted: &mut usize| {
@@ -1324,6 +1427,50 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             for (bc_id, obj_vals) in remove_from_beauty_counter.drain() {
                 if lists.is_live(bc_id) {
                     lists.subtract_items(bc_id, &obj_vals);
+                }
+            }
+        }
+        if !remove_from_tile_listen.is_empty() {
+            let lists = vm.lists();
+            for ((tile_id, tl_field), entries) in remove_from_tile_listen.drain() {
+                let Some(tlv) = vm.heap().get(tile_id, tl_field) else {
+                    continue;
+                };
+                if tlv.tag != 0x28 || !lists.is_live(tlv.data) {
+                    continue;
+                }
+                let tl_id = tlv.data;
+                for (sig, id_val) in entries {
+                    let Some(lval) = lists.get(tl_id, sig) else {
+                        continue;
+                    };
+                    if lval == id_val {
+                        if lists.is_alist(tl_id) {
+                            lists.remove_key(tl_id, sig);
+                        } else {
+                            lists.subtract_items(tl_id, &[sig]);
+                        }
+                    } else if lval.tag == 0x28 && lists.is_live(lval.data) && !lists.is_alist(lval.data) {
+                        lists.subtract_items(lval.data, &[id_val]);
+                        match lists.len(lval.data) {
+                            0 => {
+                                if lists.is_alist(tl_id) {
+                                    lists.remove_key(tl_id, sig);
+                                } else {
+                                    lists.subtract_items(tl_id, &[sig]);
+                                }
+                            }
+                            1 => {
+                                if let Some(only) = lists.items(lval.data).into_iter().next() {
+                                    lists.set(tl_id, sig, only);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if lists.len(tl_id) == 0 {
+                    vm.heap().set(tile_id, tl_field, Val::null());
                 }
             }
         }
@@ -1537,6 +1684,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 &mut own,
                                 &mut safe_listeners,
                                 &mut safe_beauty,
+                                &mut safe_tile_sigs,
                                 &mut listen_field,
                                 &mut sigproc_field,
                                 &mut irc_field,
@@ -1552,6 +1700,12 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 .entry(entry)
                                 .or_default()
                                 .push(Val::object(id));
+                        }
+                        for &(t_id, tl_field, sig) in &safe_tile_sigs {
+                            remove_from_tile_listen
+                                .entry((t_id, tl_field))
+                                .or_default()
+                                .push((sig, Val::object(id)));
                         }
                         if !safe_beauty.is_empty() {
                             let outdoors = *area_outdoors_cache.entry(aid).or_insert_with(|| {
@@ -1578,6 +1732,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     &mut slice_delete,
                     &mut remove_from_sigprocs,
                     &mut remove_from_beauty_counter,
+                    &mut remove_from_tile_listen,
                     &mut area_beauty_delta,
                     env_ref.screen_items.as_ref(),
                     &mut deleted,
@@ -1592,6 +1747,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         &mut slice_delete,
         &mut remove_from_sigprocs,
         &mut remove_from_beauty_counter,
+        &mut remove_from_tile_listen,
         &mut area_beauty_delta,
         screen_items,
         &mut deleted,
@@ -1640,20 +1796,39 @@ mod tests {
             };
 
             let ctor_beauty = make_report(&[
+                ("/datum/element/beauty", "beauty", "/datum/element/beauty/Attach", 21),
                 ("/datum/element/beauty", "_signal_procs", "/datum/proc/RegisterSignal", 33),
                 ("/list", "list", "/datum/proc/RegisterSignal", 33),
                 ("/list", "list", "/datum/element/beauty/Attach", 37),
             ]);
-            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, false).is_err());
-            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, true).is_ok());
+            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, false, false).is_err());
+            assert!(validate_probe_report_inner(vm, ctor_beauty, true, true, true, false).is_ok());
 
             let dtor_beauty = make_report(&[
                 ("/datum/element/beauty", "_signal_procs", "/datum/proc/UnregisterSignal", 42),
                 ("/list", "list", "/datum/element/beauty/Detach", 102),
+                ("/list", "list", "/atom/movable/proc/lose_area_sensitivity", 1063),
                 ("/list", "list", "/proc/rd_clear_signal_refs", 161),
             ]);
-            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, false).is_err());
-            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, true).is_ok());
+            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, false, false).is_err());
+            assert!(validate_probe_report_inner(vm, dtor_beauty, false, true, true, false).is_ok());
+
+            let ctor_connect = make_report(&[
+                ("/datum/element/connect_loc", "connections", "/datum/element/connect_loc/Attach", 15),
+                ("/datum/element/connect_loc", "_signal_procs", "/datum/proc/RegisterSignal", 17),
+                ("/turf/open/floor/iron", "_listen_lookup", "/datum/proc/RegisterSignal", 36),
+                ("/list", "list", "/datum/proc/RegisterSignal", 36),
+            ]);
+            assert!(validate_probe_report_inner(vm, ctor_connect, true, true, true, false).is_err());
+            assert!(validate_probe_report_inner(vm, ctor_connect, true, true, true, true).is_ok());
+
+            let dtor_connect = make_report(&[
+                ("/datum/element/connect_loc", "_signal_procs", "/datum/proc/UnregisterSignal", 27),
+                ("/turf/open/floor/iron", "_listen_lookup", "/datum/proc/_clear_signal_refs", 112),
+                ("/list", "list", "/datum/proc/_clear_signal_refs", 112),
+            ]);
+            assert!(validate_probe_report_inner(vm, dtor_connect, false, true, true, false).is_err());
+            assert!(validate_probe_report_inner(vm, dtor_connect, false, true, true, true).is_ok());
         });
     }
 }
