@@ -28,6 +28,9 @@ const SAFE_MOVABLE_SIGNAL_ELEMENTS: &[&str] = &[
     "/datum/element/contextual_screentip_tools",
     "/datum/element/decal",
     "/datum/element/rust",
+    "/datum/element/openspace_item_click_handler",
+    "/datum/element/update_icon_blocker",
+    "/datum/element/update_icon_updates_onmob",
 ];
 
 const FORBIDDEN_FIELDS: &[&str] = &[
@@ -393,8 +396,9 @@ impl MovableSchema {
         })
     }
 
-    /// Validate that `_listen_lookup` contains only registrations from audited
-    /// signal-only singleton elements, returning `(listen_field, Vec<(listener_id, lsp_field, lsp_id)>)`.
+    /// Validate that `_listen_lookup` contains only self-signals (`listener == id`)
+    /// or registrations from audited signal-only singleton elements.
+    /// Returns `(ok, self_listen_refs)`.
     fn extract_safe_signal_listeners(
         &self,
         vm: &Vm,
@@ -403,8 +407,10 @@ impl MovableSchema {
         lv: Val,
         counts: &crate::runtime::refcount::RefCounts,
         out_listeners: &mut Vec<(u32, u32, u32)>,
+        self_listen_refs: &mut u32,
     ) -> bool {
         out_listeners.clear();
+        *self_listen_refs = 0;
         if self.safe_signal_elements.is_empty() {
             return false;
         }
@@ -414,6 +420,9 @@ impl MovableSchema {
         }
         let lid = lv.data;
         let sig_keys = lists.items(lid);
+        if sig_keys.is_empty() {
+            return false;
+        }
         for sig_key in sig_keys {
             if is_text_val(vm, sig_key, &self.element_detach_ids, "element_detach")
                 || is_text_val(vm, sig_key, &self.decal_detached_ids, "turf_decal_detached")
@@ -427,6 +436,9 @@ impl MovableSchema {
             if lval.tag == 0x29 {
                 listener_ids.push(lval.data);
             } else if lval.tag == 0x28 && lists.is_live(lval.data) && !lists.is_alist(lval.data) {
+                if counts.list(lval.data) != 1 {
+                    return false;
+                }
                 for v in lists.items(lval.data) {
                     if v.tag != 0x29 {
                         return false;
@@ -438,7 +450,8 @@ impl MovableSchema {
             }
             for listener_id in listener_ids {
                 if listener_id == id {
-                    return false;
+                    *self_listen_refs += 1;
+                    continue;
                 }
                 let Some(lclass) = vm.heap().class_of(listener_id) else {
                     return false;
@@ -477,7 +490,41 @@ impl MovableSchema {
             }
         }
         let _ = listen_field;
-        !out_listeners.is_empty()
+        !out_listeners.is_empty() || *self_listen_refs > 0
+    }
+
+    /// Validate that `_signal_procs` contains ONLY self-registrations (`target == id`)
+    /// with no external targets and no aliased lists.
+    fn extract_safe_self_sigprocs(
+        &self,
+        vm: &Vm,
+        id: u32,
+        sv: Val,
+        counts: &crate::runtime::refcount::RefCounts,
+    ) -> bool {
+        if self.safe_signal_elements.is_empty() {
+            return false;
+        }
+        let lists = vm.lists();
+        if sv.tag != 0x28 || !lists.is_live(sv.data) || lists.is_alist(sv.data) || counts.list(sv.data) != 1 {
+            return false;
+        }
+        let sp_id = sv.data;
+        let targets = lists.items(sp_id);
+        if targets.len() != 1 || targets[0] != Val::object(id) {
+            return false;
+        }
+        let Some(tp_val) = lists.get(sp_id, Val::object(id)) else {
+            return false;
+        };
+        if tp_val.tag != 0x28
+            || !lists.is_live(tp_val.data)
+            || lists.is_alist(tp_val.data)
+            || counts.list(tp_val.data) != 1
+        {
+            return false;
+        }
+        lists.all_entries(tp_val.data, |e| !matches!(e.tag, 0x28 | 0x29))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -494,9 +541,13 @@ impl MovableSchema {
         own: &mut Vec<(u32, Val)>,
         safe_listeners: &mut Vec<(u32, u32, u32)>,
         listen_field_out: &mut Option<u32>,
+        sigproc_field_out: &mut Option<u32>,
     ) -> bool {
         safe_listeners.clear();
         *listen_field_out = None;
+        *sigproc_field_out = None;
+        let mut self_listen_refs = 0u32;
+        let mut self_sigproc_refs = 0u32;
         let obj_refs = counts.object(id);
         let allow_signal_detach = !self.safe_signal_elements.is_empty();
         if obj_refs == 0 || (!allow_signal_detach && obj_refs != 1) {
@@ -583,9 +634,26 @@ impl MovableSchema {
                     if allow_signal_detach
                         && self.listen_lookup.contains(&f)
                         && listen_field_out.is_none()
-                        && self.extract_safe_signal_listeners(vm, id, f, v, counts, safe_listeners)
+                        && self.extract_safe_signal_listeners(
+                            vm,
+                            id,
+                            f,
+                            v,
+                            counts,
+                            safe_listeners,
+                            &mut self_listen_refs,
+                        )
                     {
                         *listen_field_out = Some(f);
+                        continue;
+                    }
+                    if allow_signal_detach
+                        && self.signal_procs.contains(&f)
+                        && sigproc_field_out.is_none()
+                        && self.extract_safe_self_sigprocs(vm, id, v, counts)
+                    {
+                        *sigproc_field_out = Some(f);
+                        self_sigproc_refs = 1;
                         continue;
                     }
                     return false;
@@ -648,10 +716,15 @@ impl MovableSchema {
                 _ => {}
             }
         }
+        // Self-signal consistency: if `_listen_lookup` has self-refs, `_signal_procs`
+        // must be present (and vice versa).
+        if (self_listen_refs > 0) != (self_sigproc_refs > 0) {
+            return false;
+        }
         // Sole reference check: 1 from tile.contents + 1 from each audited singleton
-        // element's `_signal_procs` (each non-alist `_signal_procs` holds 1 key ref in
-        // `items`, and an alist holds 1 key ref in `assoc`).
-        let expected_refs = 1 + safe_listeners.len() as u32;
+        // element's `_signal_procs` + internal self-signal refs in `_listen_lookup`
+        // and `_signal_procs`.
+        let expected_refs = 1 + safe_listeners.len() as u32 + self_listen_refs + self_sigproc_refs;
         if obj_refs != expected_refs {
             return false;
         }
@@ -935,172 +1008,210 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     if vm.engine.bands.movables.borrow().certified.is_empty() {
         return done_empty(cx, r.y + r.h);
     }
-    let occupied = map.occupied_tiles_in(r);
-    if occupied.is_empty() {
-        return done_empty(cx, r.y + r.h);
-    }
     let fast_bulk = !crate::engine::rustdream_disabled("movable_bulk_fast");
-    let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
-    let mut any_certified = !fast_bulk;
-    if fast_bulk {
-        let reg = vm.engine.bands.movables.borrow();
-        let contents = vm.world.contents.borrow();
-        for tile_id in occupied {
-            let members = contents.get(tile_id);
-            if members.is_empty() {
-                continue;
-            }
-            let has_cert = members.iter().any(|&id| {
-                vm.heap()
-                    .class_of(id)
-                    .is_some_and(|c| reg.certified.contains(&c))
-            });
-            if has_cert {
-                any_certified = true;
-                let (_, y, _) = tile_xyz(tile_id);
-                by_row.entry(y).or_default().push(tile_id);
-            }
-        }
-    } else {
-        for tile_id in occupied {
-            let (_, y, _) = tile_xyz(tile_id);
-            by_row.entry(y).or_default().push(tile_id);
-        }
-    }
-    if !any_certified || by_row.is_empty() {
-        return done_empty(cx, r.y + r.h);
-    }
-    let Ok(roots) = vm.active_and_transient_roots(cx.frame) else {
-        return done_empty(cx, r.y + r.h);
-    };
-    let range_members: HashSet<u32> = vm.world.range_members.borrow().iter().copied().collect();
-    let walk_refs: HashSet<u32> = {
-        let walks = vm.lifecycle.walks.borrow();
-        let mut set = HashSet::with_capacity(walks.len() * 2);
-        for (&mover, walk) in walks.iter() {
-            set.insert(mover);
-            if walk.target.tag == 0x29 {
-                set.insert(walk.target.data);
-            }
-        }
-        set
-    };
-    let filter_owners = vm.world.filters.active_owners();
-    // Snapshot every object currently on any connected client's `.screen` ONCE
-    // per slice instead of scanning all 60 clients' screens per deleted object.
-    let screen_items: Option<HashSet<u32>> = fast_bulk.then(|| {
-        let mut set = HashSet::new();
-        let clients = vm.vm_clients.borrow();
-        if !clients.is_empty() {
-            let lists = cx.frame.lists();
-            for &client in clients.iter() {
-                if let Some(screen) = vm.field_by_name(Val::object(client), "screen")
-                    && screen.tag == 0x28
-                {
-                    lists.with_positions(screen.data, |items| {
-                        for &v in items {
-                            if v.tag == 0x29 {
-                                set.insert(v.data);
-                            }
-                        }
-                    });
-                }
-            }
-        }
-        set
-    });
+    let chunk_rows: u16 = if fast_bulk { 16 } else { r.h.max(1) };
 
+    struct BulkEnv {
+        roots: HashSet<u64>,
+        range_members: HashSet<u32>,
+        walk_refs: HashSet<u32>,
+        filter_owners: HashSet<u32>,
+        screen_items: Option<HashSet<u32>>,
+    }
+    let mut env: Option<BulkEnv> = None;
     let mut area_clean_cache: HashMap<u32, bool> = HashMap::new();
     let mut skipped = 0usize;
     let mut done = true;
     let mut next_y = r.y + r.h;
     let mut rows_done = 0usize;
-    let mut slice_delete: Vec<(u32, Option<u32>)> = Vec::new();
+    let mut chunks_done = 0usize;
+    let mut slice_delete: Vec<(u32, Option<u32>, Option<u32>)> = Vec::new();
     let mut remove_from_sigprocs: HashMap<(u32, u32, u32), Vec<Val>> = HashMap::new();
     let mut own = Vec::new();
     let mut safe_listeners: Vec<(u32, u32, u32)> = Vec::new();
+    let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
 
-    for (row_y, row_tiles) in by_row {
-        if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+    let mut chunk_y = r.y;
+    let end_y = r.y + r.h;
+    'chunks: while chunk_y < end_y {
+        if (rows_done > 0 || chunks_done > 0) && budget.is_some_and(|lim| start.elapsed() >= lim) {
             done = false;
-            next_y = row_y;
+            next_y = chunk_y;
             break;
         }
-        rows_done += 1;
-        {
-            let mut reg = vm.engine.bands.movables.borrow_mut();
-            let Registry {
-                certified, schema, ..
-            } = &mut *reg;
-            let schema = schema.get_or_insert_with(|| MovableSchema::new(vm));
-            for tile_id in row_tiles {
-                let members: smallvec::SmallVec<[u32; 4]> =
-                    vm.world.contents.borrow().get(tile_id).iter().copied().collect();
-                if members.is_empty() {
-                    continue;
+        let chunk_h = chunk_rows.min(end_y - chunk_y);
+        let chunk = Rect {
+            y: chunk_y,
+            h: chunk_h,
+            ..r
+        };
+        let occupied = map.occupied_tiles_in(chunk);
+        by_row.clear();
+        if !occupied.is_empty() {
+            if fast_bulk {
+                let reg = vm.engine.bands.movables.borrow();
+                let contents = vm.world.contents.borrow();
+                for tile_id in occupied {
+                    let members = contents.get(tile_id);
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let has_cert = members.iter().any(|&id| {
+                        vm.heap()
+                            .class_of(id)
+                            .is_some_and(|c| reg.certified.contains(&c))
+                    });
+                    if has_cert {
+                        let (_, y, _) = tile_xyz(tile_id);
+                        by_row.entry(y).or_default().push(tile_id);
+                    }
                 }
-                let turf_ok = map
-                    .class_of(tile_id)
-                    .is_some_and(|tc| schema.turf_exited_safe(vm, tc))
-                    && !schema.has_turf_exit_listener(vm, tile_id);
-                let area_ok = if turf_ok {
-                    match map.area_of(tile_id) {
-                        Some(area_id) => *area_clean_cache.entry(area_id).or_insert_with(|| {
-                            vm.heap()
-                                .class_of(area_id)
-                                .is_some_and(|ac| schema.area_exited_safe(vm, ac))
-                                && !schema.has_area_exit_listener(vm, area_id)
-                        }),
-                        None => false,
-                    }
-                } else {
-                    false
-                };
-                if !turf_ok || !area_ok {
-                    skipped += members.len();
-                    continue;
-                }
-                for id in members {
-                    let Some(class) = vm.heap().class_of(id) else {
-                        skipped += 1;
-                        continue;
-                    };
-                    if !certified.contains(&class) {
-                        skipped += 1;
-                        continue;
-                    }
-                    let mut listen_field = None;
-                    let eligible = {
-                        let counts = vm.world.ref_counts.borrow();
-                        schema.instance_eligible(
-                            vm,
-                            tile_id,
-                            id,
-                            &counts,
-                            &roots,
-                            &range_members,
-                            &walk_refs,
-                            &filter_owners,
-                            &mut own,
-                            &mut safe_listeners,
-                            &mut listen_field,
-                        )
-                    };
-                    if !eligible || vm.vars_view_holds(id, &roots) {
-                        skipped += 1;
-                        continue;
-                    }
-                    for &entry in &safe_listeners {
-                        remove_from_sigprocs
-                            .entry(entry)
-                            .or_default()
-                            .push(Val::object(id));
-                    }
-                    slice_delete.push((id, listen_field));
+            } else {
+                for tile_id in occupied {
+                    let (_, y, _) = tile_xyz(tile_id);
+                    by_row.entry(y).or_default().push(tile_id);
                 }
             }
         }
+        if by_row.is_empty() {
+            chunks_done += 1;
+            chunk_y += chunk_h;
+            continue;
+        }
+        if env.is_none() {
+            let Ok(roots) = vm.active_and_transient_roots(cx.frame) else {
+                return done_empty(cx, r.y + r.h);
+            };
+            let range_members: HashSet<u32> = vm.world.range_members.borrow().iter().copied().collect();
+            let walk_refs: HashSet<u32> = {
+                let walks = vm.lifecycle.walks.borrow();
+                let mut set = HashSet::with_capacity(walks.len() * 2);
+                for (&mover, walk) in walks.iter() {
+                    set.insert(mover);
+                    if walk.target.tag == 0x29 {
+                        set.insert(walk.target.data);
+                    }
+                }
+                set
+            };
+            let filter_owners = vm.world.filters.active_owners();
+            let screen_items: Option<HashSet<u32>> = fast_bulk.then(|| {
+                let mut set = HashSet::new();
+                let clients = vm.vm_clients.borrow();
+                if !clients.is_empty() {
+                    let lists = cx.frame.lists();
+                    for &client in clients.iter() {
+                        if let Some(screen) = vm.field_by_name(Val::object(client), "screen")
+                            && screen.tag == 0x28
+                        {
+                            lists.with_positions(screen.data, |items| {
+                                for &v in items {
+                                    if v.tag == 0x29 {
+                                        set.insert(v.data);
+                                    }
+                                }
+                            });
+                        }
+                    }
+                }
+                set
+            });
+            env = Some(BulkEnv {
+                roots,
+                range_members,
+                walk_refs,
+                filter_owners,
+                screen_items,
+            });
+        }
+        let env_ref = env.as_ref().unwrap();
+        for (row_y, row_tiles) in std::mem::take(&mut by_row) {
+            if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+                done = false;
+                next_y = row_y;
+                break 'chunks;
+            }
+            rows_done += 1;
+            {
+                let mut reg = vm.engine.bands.movables.borrow_mut();
+                let Registry {
+                    certified, schema, ..
+                } = &mut *reg;
+                let schema = schema.get_or_insert_with(|| MovableSchema::new(vm));
+                for tile_id in row_tiles {
+                    let members: smallvec::SmallVec<[u32; 4]> =
+                        vm.world.contents.borrow().get(tile_id).iter().copied().collect();
+                    if members.is_empty() {
+                        continue;
+                    }
+                    let turf_ok = map
+                        .class_of(tile_id)
+                        .is_some_and(|tc| schema.turf_exited_safe(vm, tc))
+                        && !schema.has_turf_exit_listener(vm, tile_id);
+                    let area_ok = if turf_ok {
+                        match map.area_of(tile_id) {
+                            Some(area_id) => *area_clean_cache.entry(area_id).or_insert_with(|| {
+                                vm.heap()
+                                    .class_of(area_id)
+                                    .is_some_and(|ac| schema.area_exited_safe(vm, ac))
+                                    && !schema.has_area_exit_listener(vm, area_id)
+                            }),
+                            None => false,
+                        }
+                    } else {
+                        false
+                    };
+                    if !turf_ok || !area_ok {
+                        skipped += members.len();
+                        continue;
+                    }
+                    for id in members {
+                        let Some(class) = vm.heap().class_of(id) else {
+                            skipped += 1;
+                            continue;
+                        };
+                        if !certified.contains(&class) {
+                            skipped += 1;
+                            continue;
+                        }
+                        let mut listen_field = None;
+                        let mut sigproc_field = None;
+                        let eligible = {
+                            let counts = vm.world.ref_counts.borrow();
+                            schema.instance_eligible(
+                                vm,
+                                tile_id,
+                                id,
+                                &counts,
+                                &env_ref.roots,
+                                &env_ref.range_members,
+                                &env_ref.walk_refs,
+                                &env_ref.filter_owners,
+                                &mut own,
+                                &mut safe_listeners,
+                                &mut listen_field,
+                                &mut sigproc_field,
+                            )
+                        };
+                        if !eligible || vm.vars_view_holds(id, &env_ref.roots) {
+                            skipped += 1;
+                            continue;
+                        }
+                        for &entry in &safe_listeners {
+                            remove_from_sigprocs
+                                .entry(entry)
+                                .or_default()
+                                .push(Val::object(id));
+                        }
+                        slice_delete.push((id, listen_field, sigproc_field));
+                    }
+                }
+            }
+        }
+        chunks_done += 1;
+        chunk_y += chunk_h;
     }
+    let screen_items = env.and_then(|e| e.screen_items);
     // Detach safe external singleton listeners BEFORE tombstoning the movables so
     // `lists.key(Val::object(id))` still observes each object's live class rank.
     if !remove_from_sigprocs.is_empty() {
@@ -1133,8 +1244,11 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
 
     let deleted = slice_delete.len();
-    for &(id, listen_field) in &slice_delete {
+    for &(id, listen_field, sigproc_field) in &slice_delete {
         if let Some(f) = listen_field {
+            vm.heap().set(id, f, Val::null());
+        }
+        if let Some(f) = sigproc_field {
             vm.heap().set(id, f, Val::null());
         }
         if screen_items.as_ref().is_none_or(|set| set.contains(&id)) {

@@ -841,37 +841,6 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let is_sig_field = |f: u32| listen_fields.contains(&f) || sigproc_fields.contains(&f);
     let sig_in_bound = map.bindings.any_tile_column_has_field(is_sig_field);
     let mut seen = HashSet::new();
-    if sig_in_bound {
-        map.bindings.visit_tile_rect_obligations(
-            r,
-            is_sig_field,
-            |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
-            |id| map.class_of(id),
-            |id, f, v| {
-                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-                    let (_, y, _) = tile_xyz(id);
-                    by_row.entry(y).or_default().push(id);
-                }
-            },
-        );
-    }
-    map.visit_unbound_fields(r, |id, _, f, v| {
-        if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-            let (_, y, _) = tile_xyz(id);
-            by_row.entry(y).or_default().push(id);
-        }
-    });
-    if by_row.is_empty() {
-        return Ok(BridgeOut::Value(api::make_assoc(
-            cx,
-            &[
-                ("scrubbed", Val::num(0.)),
-                ("skipped", Val::num(0.)),
-                ("done", Val::num(1.)),
-                ("next_y", Val::num((r.y + r.h) as f32)),
-            ],
-        )));
-    }
     struct TileClear {
         tile: u32,
         listen_field: Option<u32>,
@@ -922,14 +891,56 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut listeners_buf: Vec<u32> = Vec::new();
         let mut targets_buf: Vec<Val> = Vec::new();
         let mut rows_done = 0usize;
-        for (row_y, row_ids) in by_row {
-            if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+        let mut chunks_done = 0usize;
+        let chunk_rows: u16 = if crate::engine::rustdream_disabled("movable_bulk_fast") {
+            r.h.max(1)
+        } else {
+            16
+        };
+        let mut chunk_y = r.y;
+        let end_y = r.y + r.h;
+        'chunks: while chunk_y < end_y {
+            if (rows_done > 0 || chunks_done > 0) && budget.is_some_and(|lim| start.elapsed() >= lim) {
                 done = false;
-                next_y = row_y;
+                next_y = chunk_y;
                 break;
             }
-            rows_done += 1;
-            for id in row_ids {
+            let chunk_h = chunk_rows.min(end_y - chunk_y);
+            let chunk = Rect {
+                y: chunk_y,
+                h: chunk_h,
+                ..r
+            };
+            seen.clear();
+            by_row.clear();
+            if sig_in_bound {
+                map.bindings.visit_tile_rect_obligations(
+                    chunk,
+                    is_sig_field,
+                    |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
+                    |id| map.class_of(id),
+                    |id, f, v| {
+                        if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                            let (_, y, _) = tile_xyz(id);
+                            by_row.entry(y).or_default().push(id);
+                        }
+                    },
+                );
+            }
+            map.visit_unbound_fields(chunk, |id, _, f, v| {
+                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                    let (_, y, _) = tile_xyz(id);
+                    by_row.entry(y).or_default().push(id);
+                }
+            });
+            for (row_y, row_ids) in std::mem::take(&mut by_row) {
+                if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+                    done = false;
+                    next_y = row_y;
+                    break 'chunks;
+                }
+                rows_done += 1;
+                for id in row_ids {
                 let Some(tile_class) = map.class_of(id) else {
                     skipped += 1;
                     continue;
@@ -1205,7 +1216,10 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     sigproc_field: sigproc_pair.map(|(f, _)| f),
                     fast_unbound: can_fast_unset,
                 });
+                }
             }
+            chunks_done += 1;
+            chunk_y += chunk_h;
         }
     }
 
