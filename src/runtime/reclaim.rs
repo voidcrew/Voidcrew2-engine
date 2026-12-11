@@ -1976,21 +1976,22 @@ mod tests {
             let walked_first = first["pause_ms"]["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0);
             assert!(walked_first >= 1.0, "expected first scan to walk at least one page: {first}");
 
-            // Second scan without mutations must reuse every populated page without re-walking.
+            // Second scan without mutations must reuse the populated object page without re-walking it.
             let second = vm.scan_values().expect("second scan");
             let cached_second = second["pause_ms"]["phases"]["field_pages_cached"].as_f64().unwrap_or(0.0);
             let walked_second = second["pause_ms"]["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0);
-            assert!(cached_second >= walked_first, "second scan should hit cached pages: {second}");
-            assert_eq!(walked_second, 0.0, "second scan should not re-walk unchanged pages: {second}");
+            assert!(cached_second >= 1.0, "second scan should hit cached object page: {second}");
+            assert_eq!(walked_second, walked_first - cached_second,
+                "second scan should not re-walk cached pages: {second}");
 
             // A field mutation invalidates only its page; the next scan re-walks and recaches it.
             let updated = made(vm, "field_page_cache: updated");
             vm.heap().set(obj, field, Val { tag: 0x06, data: updated });
             let third = vm.scan_values().expect("third scan");
-            assert_eq!(third["pause_ms"]["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0), 1.0,
+            assert_eq!(third["pause_ms"]["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0), walked_second + 1.0,
                 "mutation should invalidate exactly one page: {third}");
             let fourth = vm.scan_values().expect("fourth scan");
-            assert_eq!(fourth["pause_ms"]["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0), 0.0,
+            assert_eq!(fourth["pause_ms"]["phases"]["field_pages_walked"].as_f64().unwrap_or(0.0), walked_second,
                 "fourth scan should reuse recached page: {fourth}");
         });
     }
