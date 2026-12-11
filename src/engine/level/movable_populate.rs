@@ -121,7 +121,6 @@ struct PopulateSchema {
     armor: Vec<u32>,
     smoothing_groups: Vec<u32>,
     can_smooth_with: Vec<u32>,
-    atom_colours: Vec<u32>,
     loc: Vec<u32>,
     turf_flags: Vec<u32>,
     planet_river: Vec<u32>,
@@ -178,7 +177,6 @@ impl PopulateSchema {
             armor: names(vm, "armor"),
             smoothing_groups: names(vm, "smoothing_groups"),
             can_smooth_with: names(vm, "canSmoothWith"),
-            atom_colours: names(vm, "atom_colours"),
             loc: names(vm, "loc"),
             turf_flags: names(vm, "turf_flags"),
             planet_river: names(vm, "planet_river"),
@@ -358,13 +356,12 @@ struct SpawnSpec {
     base_icon_state_field: u32,
     overlays_field: u32,
     managed_overlays_field: u32,
-    atom_colours_field: u32,
     static_fields: Vec<(u32, Val)>,
     static_icon_state: Option<Val>,
     icon_state_domain: Vec<Val>,
     sync_base_icon_state: bool,
     blocker: Option<BlockerSpec>,
-    atom_colours: Option<Vec<Val>>,
+    private_lists: Vec<(u32, Vec<Val>, Vec<(Val, Val)>)>,
 }
 
 impl SpawnSpec {
@@ -385,8 +382,12 @@ impl SpawnSpec {
                 visit(list);
             }
         }
-        if let Some(colors) = &self.atom_colours {
-            for &v in colors {
+        for (_, keys, assoc) in &self.private_lists {
+            for &v in keys {
+                visit(v);
+            }
+            for &(k, v) in assoc {
+                visit(k);
                 visit(v);
             }
         }
@@ -466,9 +467,12 @@ impl SpawnSpec {
             }
         }
 
-        if let Some(colors) = &self.atom_colours {
-            let list_id = vm.lists().create(colors.clone(), false);
-            fields_buf.push((self.atom_colours_field, Val { tag: 0x28, data: list_id }));
+        for (field, keys, assoc) in &self.private_lists {
+            let list_id = vm.lists().create(keys.clone(), false);
+            for &(k, v) in assoc {
+                vm.lists().set_assoc(list_id, k, v);
+            }
+            fields_buf.push((*field, Val { tag: 0x28, data: list_id }));
         }
 
         let id = cx.frame.heap().alloc(self.class, fields_buf);
@@ -685,28 +689,6 @@ fn build_spawn_spec(
         _ => return Err("overlays presence differs across probe samples".into()),
     };
 
-    let colors1 = schema.get_any(vm, id1, &schema.atom_colours).filter(|v| v.tag != 0);
-    let colors2 = schema.get_any(vm, id2, &schema.atom_colours).filter(|v| v.tag != 0);
-    let atom_colours = match (colors1, colors2) {
-        (None, None) => None,
-        (Some(c1), Some(c2)) => {
-            let lists = vm.lists();
-            if c1.tag != 0x28 || c2.tag != 0x28 || !lists.is_live(c1.data) || !lists.is_live(c2.data) {
-                return Err("atom_colours is not a live list".into());
-            }
-            let items1 = lists.items(c1.data);
-            let items2 = lists.items(c2.data);
-            if items1.len() > 16
-                || items1 != items2
-                || !items1.iter().all(|v| !matches!(v.tag, 0x28 | 0x29))
-            {
-                return Err("atom_colours differs or contains non-scalar entries".into());
-            }
-            Some(items1)
-        }
-        _ => return Err("atom_colours presence differs across probe samples".into()),
-    };
-
     let mut own1 = Vec::new();
     let mut own2 = Vec::new();
     vm.heap().own_fields(id1, &mut own1);
@@ -717,6 +699,7 @@ fn build_spawn_spec(
     }
 
     let mut static_fields = Vec::new();
+    let mut private_lists = Vec::new();
     let counts = vm.world.ref_counts.borrow();
     let lists = vm.lists();
     for f in union {
@@ -727,7 +710,6 @@ fn build_spawn_spec(
             || schema.base_icon_state.contains(&f)
             || schema.overlays.contains(&f)
             || schema.managed_overlays.contains(&f)
-            || schema.atom_colours.contains(&f)
         {
             continue;
         }
@@ -742,6 +724,37 @@ fn build_spawn_spec(
             continue;
         }
         if v1 != v2 {
+            if v1.tag == 0x28 && v2.tag == 0x28 {
+                if !lists.is_live(v1.data)
+                    || !lists.is_live(v2.data)
+                    || lists.is_alist(v1.data)
+                    || lists.is_alist(v2.data)
+                {
+                    return Err(format!("probe list field {} is not a live /list", vm.string_of(f)));
+                }
+                if counts.list(v1.data) > 1 || counts.list(v2.data) > 1 {
+                    return Err(format!("probe list field {} is externally referenced", vm.string_of(f)));
+                }
+                let items1 = lists.items(v1.data);
+                let items2 = lists.items(v2.data);
+                let assoc1 = lists.assoc_pairs(v1.data);
+                let assoc2 = lists.assoc_pairs(v2.data);
+                let scalar = |x: Val| !matches!(x.tag, 0x28 | 0x29);
+                if items1.len() <= 16
+                    && assoc1.len() <= 16
+                    && items1 == items2
+                    && assoc1 == assoc2
+                    && items1.iter().copied().all(scalar)
+                    && assoc1.iter().all(|&(k, v)| scalar(k) && scalar(v))
+                {
+                    private_lists.push((f, items1, assoc1));
+                    continue;
+                }
+                return Err(format!(
+                    "probe list field {} differs or contains non-scalar entries",
+                    vm.string_of(f)
+                ));
+            }
             return Err(format!(
                 "probe field {} differs across samples",
                 vm.string_of(f)
@@ -804,13 +817,12 @@ fn build_spawn_spec(
         base_icon_state_field,
         overlays_field: vm.special_list_ids()[0],
         managed_overlays_field: canonical_field(vm, class, "managed_overlays"),
-        atom_colours_field: canonical_field(vm, class, "atom_colours"),
         static_fields,
         static_icon_state,
         icon_state_domain: domain,
         sync_base_icon_state,
         blocker,
-        atom_colours,
+        private_lists,
     })
 }
 
@@ -1143,6 +1155,9 @@ mod tests {
                     visible: true,
                 },
             );
+            let colors_field = canonical_field(vm, class, "atom_colours");
+            let products_field = canonical_field(vm, class, "product_types");
+            let drop_path = Val { tag: 0x09, data: class };
             let mut spec = SpawnSpec {
                 class,
                 type_val: Val { tag: 0x09, data: class },
@@ -1153,7 +1168,6 @@ mod tests {
                 base_icon_state_field: canonical_field(vm, class, "base_icon_state"),
                 overlays_field: vm.special_list_ids()[0],
                 managed_overlays_field: canonical_field(vm, class, "managed_overlays"),
-                atom_colours_field: canonical_field(vm, class, "atom_colours"),
                 static_fields: vec![(canonical_field(vm, class, "flags_1"), Val::num(32.))],
                 static_icon_state: None,
                 icon_state_domain: vec![state_a, state_b],
@@ -1165,7 +1179,10 @@ mod tests {
                     write_managed: true,
                     cache: HashMap::new(),
                 }),
-                atom_colours: Some(vec![Val::null(), api::make_text(&cx, "#cce9eb")]),
+                private_lists: vec![
+                    (colors_field, vec![Val::null(), api::make_text(&cx, "#cce9eb")], vec![]),
+                    (products_field, vec![drop_path], vec![(drop_path, Val::num(10.))]),
+                ],
             };
 
             let tile_z1 = tile_id(2, 2, 1);
@@ -1195,11 +1212,17 @@ mod tests {
             assert_eq!(vm.appearance_field(managed, app_ids.dir), Val::num(2.));
             assert_eq!(vm.overlay_appearance(&frame, managed).0, flat);
 
-            let colors = vm.heap().get(id, spec.atom_colours_field).unwrap();
-            let colors2 = vm.heap().get(id2, spec.atom_colours_field).unwrap();
+            let colors = vm.heap().get(id, colors_field).unwrap();
+            let colors2 = vm.heap().get(id2, colors_field).unwrap();
             assert_eq!(colors.tag, 0x28);
             assert_ne!(colors.data, colors2.data, "atom_colours must be a private list per instance");
             assert_eq!(vm.lists().items(colors.data), vec![Val::null(), api::make_text(&cx, "#cce9eb")]);
+            let products = vm.heap().get(id, products_field).unwrap();
+            let products2 = vm.heap().get(id2, products_field).unwrap();
+            assert_eq!(products.tag, 0x28);
+            assert_ne!(products.data, products2.data, "product_types must be a private list per instance");
+            assert_eq!(vm.lists().items(products.data), vec![drop_path]);
+            assert_eq!(vm.lists().get(products.data, drop_path), Some(Val::num(10.)));
             assert_eq!(vm.world.ref_counts.borrow().object(id), 1);
             assert_eq!(vm.world.contents.borrow().get(tile_z1), &[id]);
         });

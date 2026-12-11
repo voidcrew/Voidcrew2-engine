@@ -1422,6 +1422,11 @@ impl Lists<'_> {
         self.positional_items(id)
     }
 
+    /// All `(key, value)` associations on `id`, in tree order.
+    pub(crate) fn assoc_pairs(&self, id: u32) -> Vec<(Val, Val)> {
+        self.assoc.borrow().get(id as usize).map(|a| a.iter().collect()).unwrap_or_default()
+    }
+
     pub(crate) fn len(&self, id: u32) -> usize {
         vm_count!(list_length);
         if let Some(p) = self.region_profile { p.list(id, false, "list.len"); }
