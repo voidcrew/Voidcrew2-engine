@@ -107,6 +107,13 @@ impl Rect {
             && (self.x..self.x + self.w).contains(&x)
             && (self.y..self.y + self.h).contains(&y)
     }
+    pub(crate) fn overlaps(self, other: Rect) -> bool {
+        self.z == other.z
+            && u32::from(self.x) < u32::from(other.x) + u32::from(other.w)
+            && u32::from(other.x) < u32::from(self.x) + u32::from(self.w)
+            && u32::from(self.y) < u32::from(other.y) + u32::from(other.h)
+            && u32::from(other.y) < u32::from(self.y) + u32::from(self.h)
+    }
     pub(crate) fn ids(self) -> impl Iterator<Item = u32> {
         (self.y..self.y + self.h)
             .flat_map(move |y| (self.x..self.x + self.w).map(move |x| tile_id(x, y, self.z)))

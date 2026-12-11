@@ -467,55 +467,159 @@ impl Install {
     }
 }
 
+struct WatchEntry {
+    id: u32,
+    rect: Rect,
+    checked: bool,
+    resized: bool,
+    dirty: BTreeSet<u32>,
+}
+
 #[derive(Default)]
 pub(crate) struct Watch {
     pub(crate) trace: std::cell::OnceCell<std::rc::Rc<crate::runtime::LightTrace>>,
-    checked: std::cell::Cell<bool>,
-    rect: std::cell::Cell<Option<Rect>>,
-    muted: std::cell::Cell<bool>,
-    resized: std::cell::Cell<bool>,
-    dirty: std::cell::RefCell<BTreeSet<u32>>,
+    count: std::cell::Cell<u32>,
+    checked_count: std::cell::Cell<u32>,
+    muted_id: std::cell::Cell<u32>,
+    muted_checked: std::cell::Cell<bool>,
+    entries: std::cell::RefCell<Vec<WatchEntry>>,
 }
 
 impl Watch {
     pub(crate) fn checked(&self) -> bool {
-        self.checked.get() && self.active()
+        self.checked_count.get() > u32::from(self.muted_checked.get())
     }
-    #[track_caller]
-    pub(crate) fn checked_region(&self, z: i32, x: i32, y: i32, w: i32, h: i32) {
-        let Some(rect) = self
-            .rect
-            .get()
-            .filter(|r| self.checked() && i32::from(r.z) == z)
-        else {
-            return;
-        };
-        let mut dirty = self.dirty.borrow_mut();
-        let left = x.max(i32::from(rect.x));
-        let right = x
-            .saturating_add(w)
-            .min(i32::from(rect.x) + i32::from(rect.w));
-        for row in y.max(i32::from(rect.y))
-            ..y.saturating_add(h)
-                .min(i32::from(rect.y) + i32::from(rect.h))
-        {
-            let ids = (left..right).map(|col| tile_id(col as u16, row as u16, rect.z));
-            if let Some(trace) = self.trace.get() {
-                for id in ids {
-                    if dirty.insert(id) {
-                        trace.write(id, "first_checked_region_write", None, None, true);
-                    }
-                }
-            } else {
-                dirty.extend(ids);
+    pub(crate) fn active_on_z(&self, z: u16) -> bool {
+        if !self.active() {
+            return false;
+        }
+        let muted = self.muted_id.get();
+        self.entries
+            .borrow()
+            .iter()
+            .any(|e| e.id != muted && e.rect.z == z)
+    }
+    fn register(&self, id: u32, rect: Rect, checked: bool) -> Result<(), String> {
+        let mut entries = self.entries.borrow_mut();
+        if entries.iter().any(|e| e.rect.overlaps(rect)) {
+            return Err("another band operation is active".into());
+        }
+        entries.push(WatchEntry {
+            id,
+            rect,
+            checked,
+            resized: false,
+            dirty: BTreeSet::new(),
+        });
+        self.count.set(self.count.get() + 1);
+        if checked {
+            self.checked_count.set(self.checked_count.get() + 1);
+        }
+        Ok(())
+    }
+    fn unregister(&self, id: u32) {
+        let mut entries = self.entries.borrow_mut();
+        if let Some(pos) = entries.iter().position(|e| e.id == id) {
+            let entry = entries.swap_remove(pos);
+            self.count.set(self.count.get().saturating_sub(1));
+            if entry.checked {
+                self.checked_count
+                    .set(self.checked_count.get().saturating_sub(1));
             }
         }
     }
-    pub(crate) fn was_resized(&self) -> bool {
-        self.resized.get()
+    pub(crate) fn was_resized(&self, id: u32) -> bool {
+        if id == 0 || self.count.get() == 0 {
+            return false;
+        }
+        self.entries
+            .borrow()
+            .iter()
+            .find(|e| e.id == id)
+            .is_some_and(|e| e.resized)
+    }
+    fn take_dirty(&self, id: u32) -> BTreeSet<u32> {
+        if id == 0 || self.count.get() == 0 {
+            return BTreeSet::new();
+        }
+        let mut entries = self.entries.borrow_mut();
+        if let Some(entry) = entries.iter_mut().find(|e| e.id == id) {
+            std::mem::take(&mut entry.dirty)
+        } else {
+            BTreeSet::new()
+        }
+    }
+    #[track_caller]
+    pub(crate) fn checked_region(&self, z: i32, x: i32, y: i32, w: i32, h: i32) {
+        if !self.checked() {
+            return;
+        }
+        let muted = self.muted_id.get();
+        let mut entries = self.entries.borrow_mut();
+        for entry in entries.iter_mut() {
+            if !entry.checked || entry.id == muted || i32::from(entry.rect.z) != z {
+                continue;
+            }
+            let rect = entry.rect;
+            let left = x.max(i32::from(rect.x));
+            let right = x
+                .saturating_add(w)
+                .min(i32::from(rect.x) + i32::from(rect.w));
+            if left >= right {
+                continue;
+            }
+            let bottom = y.max(i32::from(rect.y));
+            let top = y
+                .saturating_add(h)
+                .min(i32::from(rect.y) + i32::from(rect.h));
+            for row in bottom..top {
+                let ids = (left..right).map(|col| tile_id(col as u16, row as u16, rect.z));
+                if let Some(trace) = self.trace.get() {
+                    for id in ids {
+                        if entry.dirty.insert(id) {
+                            trace.write(id, "first_checked_region_write", None, None, true);
+                        }
+                    }
+                } else {
+                    entry.dirty.extend(ids);
+                }
+            }
+        }
+    }
+    #[track_caller]
+    pub(crate) fn write_rect(&self, rect: Rect) {
+        if !self.active() {
+            return;
+        }
+        let muted = self.muted_id.get();
+        let mut entries = self.entries.borrow_mut();
+        for entry in entries.iter_mut() {
+            if entry.id == muted || !entry.rect.overlaps(rect) {
+                continue;
+            }
+            let left = rect.x.max(entry.rect.x);
+            let right = (rect.x + rect.w).min(entry.rect.x + entry.rect.w);
+            let bottom = rect.y.max(entry.rect.y);
+            let top = (rect.y + rect.h).min(entry.rect.y + entry.rect.h);
+            for row in bottom..top {
+                for col in left..right {
+                    let id = tile_id(col, row, rect.z);
+                    let inserted = entry.dirty.insert(id);
+                    if let Some(trace) = self.trace.get() {
+                        let first = inserted && entry.checked;
+                        let event = if first {
+                            "first_checked_write"
+                        } else {
+                            "already_watched_or_unchecked"
+                        };
+                        trace.write(id, event, None, None, first);
+                    }
+                }
+            }
+        }
     }
     pub fn active(&self) -> bool {
-        self.rect.get().is_some() && !self.muted.get()
+        self.count.get() > u32::from(self.muted_id.get() != 0)
     }
     #[track_caller]
     pub fn write(&self, id: u32) {
@@ -524,20 +628,56 @@ impl Watch {
 
     #[track_caller]
     pub(crate) fn write_field(&self, id: u32, field: Option<u32>, value: Option<Val>) {
-        let in_watch = !self.muted.get() && self.rect.get().is_some_and(|r| r.contains(id));
-        let inserted = in_watch && self.dirty.borrow_mut().insert(id);
-        if let Some(trace) = self.trace.get() {
-            let first = inserted && self.checked.get();
-            let event = if first { "first_checked_write" }
-                else if in_watch { "already_watched_or_unchecked" }
-                else if self.muted.get() { "band_muted_write" }
-                else { "ordinary_write" };
+        let trace = self.trace.get();
+        if self.count.get() == 0 {
+            if let Some(trace) = trace {
+                trace.write(id, "ordinary_write", field, value, false);
+            }
+            return;
+        }
+        let muted = self.muted_id.get();
+        let mut in_watch = false;
+        let mut muted_hit = false;
+        let mut inserted_checked = false;
+        {
+            let mut entries = self.entries.borrow_mut();
+            for entry in entries.iter_mut() {
+                if !entry.rect.contains(id) {
+                    continue;
+                }
+                if entry.id == muted {
+                    muted_hit = true;
+                } else {
+                    in_watch = true;
+                    if entry.dirty.insert(id) && entry.checked {
+                        inserted_checked = true;
+                    }
+                }
+            }
+        }
+        if let Some(trace) = trace {
+            let first = inserted_checked;
+            let event = if first {
+                "first_checked_write"
+            } else if in_watch {
+                "already_watched_or_unchecked"
+            } else if muted_hit {
+                "band_muted_write"
+            } else {
+                "ordinary_write"
+            };
             trace.write(id, event, field, value, first);
         }
     }
     pub fn resize(&self) {
-        if self.active() {
-            self.resized.set(true);
+        if self.count.get() == 0 {
+            return;
+        }
+        let muted = self.muted_id.get();
+        for entry in self.entries.borrow_mut().iter_mut() {
+            if entry.id != muted {
+                entry.resized = true;
+            }
         }
     }
 }
@@ -569,7 +709,7 @@ pub(crate) struct Operation {
     previous: BTreeSet<u32>,
     pub(super) skipped: BTreeSet<usize>,
     pub(super) modified: BTreeSet<usize>,
-    watched: bool,
+    watch_id: u32,
     pub ms: f64,
     before: usize,
     freed: usize,
@@ -590,7 +730,7 @@ impl Operation {
             previous: BTreeSet::new(),
             skipped: BTreeSet::new(),
             modified: BTreeSet::new(),
-            watched: false,
+            watch_id: 0,
             freed: 0,
             ms: 0.,
         })
@@ -627,35 +767,37 @@ impl Operation {
             previous: BTreeSet::new(),
             skipped: BTreeSet::new(),
             modified: BTreeSet::new(),
-            watched: false,
+            watch_id: 0,
             freed: 0,
             ms: 0.,
         })
     }
 
-    pub fn watch(&mut self, vm: &Vm) -> Result<(), String> {
+    pub(crate) fn was_resized(&self, tiles: &TileMap) -> bool {
+        self.watch_id != 0 && tiles.band_watch.was_resized(self.watch_id)
+    }
+
+    pub fn watch(&mut self, vm: &Vm, id: u32) -> Result<(), String> {
         let tiles = self.rect.check(vm)?;
         let watch = &tiles.band_watch;
-        if watch.rect.get().is_some() {
-            return Err("another band operation is active".into());
-        }
+        watch.register(id, self.rect, self.checked)?;
         // Field assignments are journalled by the tile store. A listener may also
         // register through a previously allocated list, including a nested signal list.
         let mut watched = HashMap::<u32, Vec<u32>>::new();
         let fields = vm.string_ids("_listen_lookup");
         if !self.checked && !fields.is_empty() {
             let owners = tiles.listener_owners(self.rect, &fields);
-            for id in owners {
+            for owner in owners {
                 let mut pending: Vec<_> = fields
                     .iter()
-                    .filter_map(|&f| vm.heap().get(id, f))
+                    .filter_map(|&f| vm.heap().get(owner, f))
                     .collect();
                 let mut seen = HashSet::new();
                 while let Some(v) = pending.pop() {
                     if v.tag != 0x28 || !seen.insert(v.data) {
                         continue;
                     }
-                    watched.entry(v.data).or_default().push(id);
+                    watched.entry(v.data).or_default().push(owner);
                     for k in vm.lists().items(v.data) {
                         pending.push(k);
                         pending.extend(vm.lists().get(v.data, k));
@@ -664,24 +806,39 @@ impl Operation {
             }
         }
         if !watched.is_empty() {
-            vm.world.ref_counts.borrow_mut().band_lists = Some((watched, watch.clone()));
+            let mut counts = vm.world.ref_counts.borrow_mut();
+            let (lists, _) = counts
+                .band_lists
+                .get_or_insert_with(|| (HashMap::new(), watch.clone()));
+            for (list_id, owners) in watched {
+                let dst = lists.entry(list_id).or_default();
+                for owner in owners {
+                    dst.push((id, owner));
+                }
+            }
         }
-        watch.rect.set(Some(self.rect));
-        watch.checked.set(self.checked);
-        watch.resized.set(false);
-        self.watched = true;
+        self.watch_id = id;
         if self.install.is_none() {
             vm.world.light_suppress_region(self.rect);
         }
         Ok(())
     }
     pub fn close(&mut self, vm: &Vm) {
-        if self.watched {
+        if self.watch_id != 0 {
+            let id = std::mem::take(&mut self.watch_id);
             let w = &vm.world.tiles.as_ref().unwrap().band_watch;
-            w.rect.set(None);
-            w.dirty.borrow_mut().clear();
-            vm.world.ref_counts.borrow_mut().band_lists = None;
-            self.watched = false;
+            w.unregister(id);
+            let mut counts = vm.world.ref_counts.borrow_mut();
+            if let Some((lists, _)) = &mut counts.band_lists {
+                lists.retain(|_, owners| {
+                    owners.retain(|&(wid, _)| wid != id);
+                    !owners.is_empty()
+                });
+                if lists.is_empty() {
+                    counts.band_lists = None;
+                }
+            }
+            drop(counts);
             if self.install.is_none() && !self.skipped.is_empty() {
                 vm.world.light_requeue_region(self.rect);
             }
@@ -692,11 +849,11 @@ impl Operation {
     }
 
     pub(super) fn changes(&mut self, tiles: &TileMap) -> Vec<u32> {
-        if !self.watched {
+        if self.watch_id == 0 {
             return vec![];
         }
         let mut conflicts = Vec::new();
-        for id in std::mem::take(&mut *tiles.band_watch.dirty.borrow_mut()) {
+        for id in tiles.band_watch.take_dirty(self.watch_id) {
             let i = self.rect.offset(id);
             if i >= self.cursor {
                 if self.skipped.insert(i) {
@@ -724,7 +881,7 @@ impl Operation {
             return Err("row count must be positive".into());
         }
         let tiles = self.rect.check(vm)?;
-        if self.watched && tiles.band_watch.resized.get() {
+        if self.was_resized(tiles) {
             return Err("map resized during level operation".into());
         }
         Self::validate_proto(vm, self.proto)?;
@@ -739,12 +896,12 @@ impl Operation {
         if self.cursor == self.total() {
             return Ok(conflicts);
         }
-        let _mute = Mute::new(&tiles.band_watch, self.watched);
+        let _mute = Mute::new(&tiles.band_watch, self.watch_id, self.checked);
         let width = usize::from(self.rect.w);
         let last = (self.cursor + usize::from(max_rows) * width).min(self.total());
         if self.install.is_none() && !self.checked {
             for id in crate::engine::lighting::release_obligations(vm, self.span(self.cursor, last)) {
-                if !self.watched {
+                if self.watch_id == 0 {
                     return Err("lighting holder requires DM teardown before release".into());
                 }
                 if self.skipped.insert(self.rect.offset(id)) {
@@ -810,7 +967,7 @@ impl Operation {
                         &self.modified,
                     );
                 } else {
-                    if !self.watched && sub == self.rect {
+                    if self.watch_id == 0 && sub == self.rect {
                         self.before = tiles.level_bytes(sub.z);
                     }
                     self.before += tiles.replace_band_defer(sub, self.proto, None, &vm.engine.jobs);
@@ -913,7 +1070,7 @@ impl Operation {
             // A map can shrink and regrow while suspended. Only restore cells
             // that still carry the birth serial of this operation.
             for (&i, &(end, first)) in &self.births.0 {
-                if !tiles.band_watch.resized.get() {
+                if !self.was_resized(tiles) {
                     let sub = self.span(i, end);
                     sub.empty(vm)?;
                     surviving.push(sub);
@@ -946,7 +1103,7 @@ impl Operation {
                     surviving.push(sub);
                 }
             }
-            let _mute = Mute::new(&tiles.band_watch, self.watched);
+            let _mute = Mute::new(&tiles.band_watch, self.watch_id, self.checked);
             count = 0;
             for sub in surviving {
                 sub.scrub(vm, tiles, true, None);
@@ -967,15 +1124,32 @@ impl Operation {
     }
 }
 
-struct Mute<'a>(&'a Watch, bool);
+struct Mute<'a> {
+    watch: &'a Watch,
+    prev_id: u32,
+    prev_checked: bool,
+}
 impl<'a> Mute<'a> {
-    fn new(w: &'a Watch, mute: bool) -> Self {
-        Self(w, w.muted.replace(w.muted.get() || mute))
+    fn new(watch: &'a Watch, watch_id: u32, checked: bool) -> Self {
+        let (prev_id, prev_checked) = if watch_id != 0 {
+            (
+                watch.muted_id.replace(watch_id),
+                watch.muted_checked.replace(checked),
+            )
+        } else {
+            (watch.muted_id.get(), watch.muted_checked.get())
+        };
+        Self {
+            watch,
+            prev_id,
+            prev_checked,
+        }
     }
 }
 impl Drop for Mute<'_> {
     fn drop(&mut self) {
-        self.0.muted.set(self.1);
+        self.watch.muted_id.set(self.prev_id);
+        self.watch.muted_checked.set(self.prev_checked);
     }
 }
 

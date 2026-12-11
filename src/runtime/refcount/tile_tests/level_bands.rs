@@ -1110,3 +1110,103 @@ fn wp255_native_deletion_paths_keep_holder_index_and_live_counts_consistent() {
         assert_eq!(vm.lists().get(target_lookup, sig), Some(Val::null()));
     });
 }
+
+#[test]
+fn concurrent_disjoint_bands_commit_and_isolate_watches() {
+    with_tiles(|vm, tiles, proto| {
+        tiles.grow_z(3, proto);
+        bind(vm, "name", "u8");
+        let j1 = job(vm, 8, 6, 1);
+        let j2 = job(vm, 8, 6, 1);
+        let other = vm.heap().alloc(vm.world.default_area, &[]);
+        let args1 = target(vm, j1, 1, 1, proto.area, other);
+        let args2 = target(vm, j2, 1, 2, proto.area, other);
+
+        // Reference one-shot hashes.
+        call(vm, "rd_level_commit", &args1).unwrap();
+        call(vm, "rd_level_commit", &args2).unwrap();
+        let h1_ref = level::world_hash(vm, 1, 1, 1, 8, 6);
+        let h2_ref = level::world_hash(vm, 2, 1, 1, 8, 6);
+        level::release(vm, 1, 1, 1, 8, 6, proto).unwrap();
+        level::release(vm, 2, 1, 1, 8, 6, proto).unwrap();
+
+        // Open both disjoint Z-level bands simultaneously.
+        let b1 = call(vm, "rd_level_commit_begin", &args1).unwrap();
+        let b2 = call(vm, "rd_level_commit_begin", &args2).unwrap();
+        // Overlapping rect on z=1 must still be rejected.
+        assert!(call(vm, "rd_level_commit_begin", &args1).is_err());
+        // Disjoint rect on z=1 (x=10..=15) is allowed concurrently!
+        let mut args3 = args1.clone();
+        args3[3] = Val::num(10.);
+        let b3 = call(vm, "rd_level_commit_begin", &args3).unwrap();
+
+        // Both jobs are held while active; j1 is held twice (b1 and b3).
+        assert!(vm.engine.jobs.free(JobHandle(j1.as_f32() as u32)).is_err());
+        assert!(vm.engine.jobs.free(JobHandle(j2.as_f32() as u32)).is_err());
+
+        // Interleave stepping all three bands.
+        for _ in 0..3 {
+            let s1 = call(vm, "rd_level_band", &[b1, Val::num(2.)]).unwrap();
+            let s2 = call(vm, "rd_level_band", &[b2, Val::num(2.)]).unwrap();
+            let s3 = call(vm, "rd_level_band", &[b3, Val::num(2.)]).unwrap();
+            assert_eq!(vm.lists().len(field(vm, s1, "conflicts").data), 0);
+            assert_eq!(vm.lists().len(field(vm, s2, "conflicts").data), 0);
+            assert_eq!(vm.lists().len(field(vm, s3, "conflicts").data), 0);
+        }
+
+        // Finishing b1 leaves j1 still held by b3 until b3 finishes.
+        call(vm, "rd_level_finish", &[b1]).unwrap();
+        assert!(vm.engine.jobs.free(JobHandle(j1.as_f32() as u32)).is_err());
+        call(vm, "rd_level_finish", &[b3]).unwrap();
+        call(vm, "rd_level_finish", &[b2]).unwrap();
+        assert!(vm.engine.jobs.free(JobHandle(j1.as_f32() as u32)).is_ok());
+        assert!(vm.engine.jobs.free(JobHandle(j2.as_f32() as u32)).is_ok());
+
+        assert_eq!(level::world_hash(vm, 1, 1, 1, 8, 6), h1_ref);
+        assert_eq!(level::world_hash(vm, 2, 1, 1, 8, 6), h2_ref);
+    });
+}
+
+#[test]
+fn concurrent_commit_and_checked_release_stay_isolated() {
+    with_tiles(|vm, tiles, proto| {
+        tiles.grow_z(2, proto);
+        bind(vm, "name", "u8");
+        let j = job(vm, 8, 6, 1);
+        let other = vm.heap().alloc(vm.world.default_area, &[]);
+        let commit_args = target(vm, j, 1, 2, proto.area, other);
+        let rel_args = [
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(1.),
+            Val::num(8.),
+            Val::num(6.),
+            Val { tag: 10, data: proto.class },
+            Val::object(proto.area),
+        ];
+
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let rel = call(vm, "rd_level_release_checked_begin", &rel_args).unwrap();
+        assert!(rel.truthy());
+        let com = call(vm, "rd_level_commit_begin", &commit_args).unwrap();
+
+        // Interleave checked release on z=1 with commit + live tile write on z=2.
+        for row in 0..3 {
+            let sr = call(vm, "rd_level_band", &[rel, Val::num(2.)]).unwrap();
+            assert_eq!(field(vm, sr, "ready"), Val::num(1.));
+            assert_eq!(vm.lists().len(field(vm, sr, "conflicts").data), 0);
+            let sc = call(vm, "rd_level_band", &[com, Val::num(2.)]).unwrap();
+            assert_eq!(vm.lists().len(field(vm, sc, "conflicts").data), 0);
+            // External write on z=2 behind cursor must not taint z=1's checked watch.
+            vm.heap().set(tile_id(1, row * 2 + 1, 2), vm.name_id, Val::num(99.));
+        }
+
+        call(vm, "rd_level_finish", &[com]).unwrap();
+        let fin = call(vm, "rd_level_finish", &[rel]).unwrap();
+        assert_eq!(field(vm, fin, "ready"), Val::num(1.));
+        let cert = field(vm, fin, "certificate");
+        assert_eq!(field(vm, cert, "clean"), Val::num(1.));
+        assert_eq!(vm.lists().len(field(vm, cert, "written_behind").data), 0);
+        assert_eq!(vm.lists().len(field(vm, cert, "conflicts").data), 0);
+    });
+}

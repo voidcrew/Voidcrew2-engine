@@ -178,12 +178,12 @@ pub(crate) struct Sessions {
     pub(crate) cleanup: std::cell::RefCell<cleanup::Index>,
     pub(crate) movables: std::cell::RefCell<movable_unload::Registry>,
     next: std::cell::Cell<u32>,
-    current: std::cell::RefCell<Option<(u32, Session)>>,
+    active: std::cell::RefCell<BTreeMap<u32, Session>>,
 }
 
 impl Sessions {
     pub(crate) fn roots(&self, visit: &mut impl FnMut(Val)) -> Option<()> {
-        if let Some((_, s)) = &*self.current.try_borrow().ok()? {
+        for s in self.active.try_borrow().ok()?.values() {
             s.op.visit_roots(visit);
             if let Some(r) = &s.receipt {
                 for v in [r.air, r.lighting, r.sources, r.image_multiz, r.eager, r.masks] {
@@ -382,11 +382,11 @@ fn begin(cx: &BridgeCx, mut session: Session) -> BridgeResult {
         .checked_add(1)
         .filter(|&id| id <= 0xffffff)
         .ok_or("band handle space exhausted")?;
-    session.op.watch(cx.vm)?;
+    session.op.watch(cx.vm, id)?;
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.hold_level(job);
     }
-    sessions.current.replace(Some((id, session)));
+    sessions.active.borrow_mut().insert(id, session);
     sessions.next.set(id);
     Ok(BridgeOut::Value(Val::num(id as f32)))
 }
@@ -409,22 +409,14 @@ pub(super) fn checked_begin(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
 }
 fn handle(cx: &BridgeCx, a: &[Val]) -> Result<u32, String> {
     let n = u32::try_from(api::arg_int(cx, a, 0)?).map_err(|_| "invalid band handle")?;
-    if cx
-        .vm
-        .engine
-        .bands
-        .current
-        .borrow()
-        .as_ref()
-        .is_some_and(|(id, _)| *id == n)
-    {
+    if cx.vm.engine.bands.active.borrow().contains_key(&n) {
         Ok(n)
     } else {
         Err("unknown or closed level band handle".into())
     }
 }
 pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    handle(cx, a)?;
+    let id = handle(cx, a)?;
     let rows = word(cx, a, 1)?;
     let budget = if a.len() == 3 {
         let us = u64::try_from(api::arg_int(cx, a, 2)?)
@@ -435,8 +427,8 @@ pub(super) fn band(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         None
     };
-    let mut current = cx.vm.engine.bands.current.borrow_mut();
-    let (_, session) = current.as_mut().unwrap();
+    let mut active = cx.vm.engine.bands.active.borrow_mut();
+    let session = active.get_mut(&id).unwrap();
     if let Some((job, _)) = session.source {
         cx.vm.engine.jobs.status(job)?;
     }
@@ -486,13 +478,13 @@ fn set(cx: &BridgeCx, list: Val, name: &str, value: Val) {
         .set(list.data, api::make_text(cx, name), value);
 }
 pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    handle(cx, a)?;
+    let id = handle(cx, a)?;
     let max_rows = if a.len() == 2 { word(cx, a, 1)? } else { u16::MAX };
     if max_rows == 0 {
         return Err("certificate row count must be positive".into());
     }
-    let mut current = cx.vm.engine.bands.current.borrow_mut();
-    let (_, session) = current.as_ref().unwrap();
+    let mut active = cx.vm.engine.bands.active.borrow_mut();
+    let session = active.get(&id).unwrap();
     if session.op.cursor != session.op.total() {
         return Err("level bands unfinished".into());
     }
@@ -503,7 +495,7 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         if !cx.vm.engine.bands.cleanup.borrow_mut().sync(cx.vm)? {
             return Ok(cleanup::pending(cx));
         }
-        let session = &mut current.as_mut().unwrap().1;
+        let session = active.get_mut(&id).unwrap();
         let op = &mut session.op;
         let tiles = op.rect.check(cx.vm)?;
         op.changes(tiles);
@@ -516,12 +508,12 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     } else {
         None
     };
-    let (_, mut session) = current.take().unwrap();
-    drop(current);
+    let mut session = active.remove(&id).unwrap();
+    drop(active);
     if session.area_views.is_some() {
         let tiles = tiles(cx)?;
         session.op.changes(tiles);
-        if tiles.band_watch.was_resized() || !session.op.modified.is_empty() || !session.op.skipped.is_empty() {
+        if session.op.was_resized(tiles) || !session.op.modified.is_empty() || !session.op.skipped.is_empty() {
             session.area_views = None;
         }
     }
@@ -537,9 +529,9 @@ pub(super) fn finish(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     Ok(result)
 }
 pub(super) fn cancel(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
-    handle(cx, a)?;
-    let mut current = cx.vm.engine.bands.current.borrow_mut();
-    let op = &mut current.as_mut().unwrap().1.op;
+    let id = handle(cx, a)?;
+    let mut active = cx.vm.engine.bands.active.borrow_mut();
+    let op = &mut active.get_mut(&id).unwrap().op;
     match &a[1..] {
         [] => (),
         [_, v] => op.reset_to(
@@ -552,7 +544,7 @@ pub(super) fn cancel(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         _ => return Err("provide both release turf class and release area".into()),
     }
     let n = op.cancel(cx.vm)?;
-    if let Some((job, _)) = current.take().unwrap().1.source {
+    if let Some((job, _)) = active.remove(&id).unwrap().source {
         cx.vm.engine.jobs.unhold_level(job, cx.vm.now.get());
     }
     Ok(BridgeOut::Value(Val::num(n as f32)))

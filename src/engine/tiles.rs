@@ -1141,7 +1141,7 @@ impl TileMap {
         let Some(level) = levels.get_mut(zi) else { return };
         let mut counts = self.counts.borrow_mut();
         let has_listeners = !level.listeners.is_empty();
-        let watch_active = self.band_watch.active();
+        let watch_active = self.band_watch.active_on_z(z);
         for &(id, f1, f2) in clears {
             let mut removed_any = false;
             if let Some(fields) = level.fields.get_mut(&id) {
@@ -1430,7 +1430,7 @@ impl TileMap {
         if self.see_through.active() {
             self.see_through.bump();
         }
-        if self.band_watch.active() { for id in rect.ids() { self.band_watch.write(id); } }
+        self.band_watch.write_rect(rect);
         let (w, h, _) = self.dims();
         let whole = (rect.x, rect.y, rect.w, rect.h) == (1, 1, w, h);
         let mut dropped_pages = crate::engine::vars::DroppedPages::default();
