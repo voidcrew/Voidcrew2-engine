@@ -263,7 +263,11 @@ impl ByondApiState {
             let queue = self.queue.borrow().clone();
             let mut queues = QUEUES.lock().unwrap_or_else(|e| e.into_inner());
             queues.retain(|w| w.strong_count() > 0 && !w.upgrade().is_some_and(|q| Arc::ptr_eq(&q, &queue)));
-            queues.push(Arc::downgrade(&queue));
+            if crate::engine::handover::is_builder() {
+                queues.insert(0, Arc::downgrade(&queue));
+            } else {
+                queues.push(Arc::downgrade(&queue));
+            }
         }
     }
 

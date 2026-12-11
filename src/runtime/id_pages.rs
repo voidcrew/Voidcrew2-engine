@@ -169,7 +169,7 @@ impl IdBits {
         })
     }
 
-    pub(super) fn insert(&mut self, id: u32) {
+    pub(crate) fn insert(&mut self, id: u32) {
         let index = id as usize / 64;
         if index < self.direct_words {
             if self.direct.len() <= index { self.direct.resize(index + 1, 0); }

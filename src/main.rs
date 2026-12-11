@@ -2766,6 +2766,7 @@ fn main() {
             loop {
                 restart.requested = false;
                 let outcome = run(door.clone(), &mut restart);
+                engine::handover::pool::request_stop();
                 if !restart.requested { break outcome; }
                 runtime::byondapi::end_world();
             }
@@ -2794,6 +2795,69 @@ struct RoundRestart {
     generation: u32,
 }
 
+thread_local! {
+    /// The arguments of the world this thread runs, when they are not the process's own
+    /// (the builder world of the hand-over spike).
+    static WORLD_ARGS: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
+}
+
+fn world_args() -> Vec<String> {
+    WORLD_ARGS.with(|args| args.borrow().clone()).unwrap_or_else(|| env::args().collect())
+}
+
+/// Start a second world of the same compiled game on its own thread, with no listener and
+/// no players (WP-245 spike, `rd_ho_builder_start`). It takes the process arguments without
+/// the listener and without the boot limits, which measure the whole process and stay with
+/// the first world. It runs `ticks` world ticks after its Master finishes and then ends.
+pub(crate) fn start_builder_world(ticks: u64) -> Result<(), String> {
+    static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if STARTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        return Err("a builder world was already started".into());
+    }
+    engine::handover::pool::note_builder_spawned();
+    let mut args = Vec::new();
+    let mut process = env::args();
+    while let Some(arg) = process.next() {
+        match arg.as_str() {
+            "--listen" | "--boot-max-rss-mib" | "--boot-wall-limit" | "--jobs" | "--until-mc" | "--serve" => {
+                process.next();
+            }
+            "--boot" => {}
+            _ => args.push(arg),
+        }
+    }
+    args.extend(["--jobs", "1", "--boot", "--until-mc", "400000", "--serve"].map(String::from));
+    args.push(ticks.to_string());
+    let spawned = std::thread::Builder::new()
+        .name("rustyond-builder".to_string())
+        .stack_size(128 * 1024 * 1024)
+        .spawn(move || {
+            #[cfg(windows)]
+            unsafe {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetCurrentThread() -> *mut std::ffi::c_void;
+                    fn SetThreadPriority(hThread: *mut std::ffi::c_void, nPriority: i32) -> i32;
+                }
+                const THREAD_PRIORITY_BELOW_NORMAL: i32 = -1;
+                let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            }
+            crash_record::thread_role("builder");
+            engine::handover::set_builder();
+            WORLD_ARGS.with(|slot| *slot.borrow_mut() = Some(args));
+            let started = std::time::Instant::now();
+            let mut restart = RoundRestart::default();
+            let (code, reason) = run(None, &mut restart);
+            eprintln!("[builder] world ended after {:.1} s: {reason} ({code})", started.elapsed().as_secs_f64());
+            STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+    if let Err(e) = spawned {
+        STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &'static str) {
     #[cfg(native_sampling)]
     let _samples = runtime::native_samples::Session::from_env();
@@ -2807,9 +2871,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     #[cfg(feature = "vm-counters")]
     vm_counters::initialize();
     let started = std::time::Instant::now();
-    let mut tick_report = metrics::Reporter::from_env();
-    let mut census = engine::memory::Census::from_env();
-    let args: Vec<String> = env::args().collect();
+    let is_builder = engine::handover::is_builder();
+    let mut tick_report = (!is_builder).then(metrics::Reporter::from_env).flatten();
+    let mut census = (!is_builder).then(engine::memory::Census::from_env).flatten();
+    let args: Vec<String> = world_args();
     if args.len() < 2 {
         eprintln!("usage: {} <world.dmb> [--listen host:port] [--jobs N] [options]", args[0]);
         eprintln!("       {} planet-preview --help", args[0]);
@@ -5512,6 +5577,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                             restart.requested = true;
                             restart.generation += 1;
                             return (0, "DM world reboot requested");
+                        }
+                        // A builder world's shutdown() ends its world, not the process.
+                        if engine::handover::is_builder() && vm.shutdown_pending() && vm.shutdown_ready() {
+                            break;
                         }
                         if let Some(census) = &mut census { census.poll(&vm, None); }
                     }

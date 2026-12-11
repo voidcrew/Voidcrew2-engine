@@ -177,6 +177,10 @@ impl Vm<'_> {
         if !self.shutdown_ready() {
             return;
         }
+        // A builder world shares its process with the world that started it.
+        if crate::engine::handover::is_builder() {
+            return;
+        }
         crate::engine::report::end_of_run(self); // vc: engine::report
         // process::exit skips destructors: close the databases first.
         if let Some(profile) = &self.round_profile { profile.finish(self); }

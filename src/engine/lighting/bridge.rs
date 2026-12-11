@@ -44,6 +44,65 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
 pub(crate) const RECT_REFERENCE: BridgeEntry =
     entry("rd_test_light_reference_rects", 2, 2, publication::reference_rects);
 
+/// Hand-over: an atom's row in the source registry, as numbers
+/// (range, power, r, g, b, height, angle, dir, offset x, offset y).
+pub(crate) fn handover_source(vm: &Vm, id: u32) -> Option<[f32; 10]> {
+    let reg = vm.world.lighting.get()?.borrow();
+    let s = reg.sources.get(&id)?;
+    Some([s.range, s.power, s.rgb[0], s.rgb[1], s.rgb[2], s.height, s.angle, s.dir as f32, s.offset[0], s.offset[1]])
+}
+
+/// Hand-over: whether a tile takes light.
+pub(crate) fn handover_receiver(vm: &Vm, id: u32) -> bool {
+    vm.world.lighting.get().is_some_and(|r| r.borrow().receiver_at(id))
+}
+
+/// Hand-over: all active light source object IDs (for sound GC-root reachability).
+pub(crate) fn handover_source_ids(vm: &Vm) -> Vec<u32> {
+    vm.world.lighting.get().map_or_else(Vec::new, |r| r.borrow().sources.keys().copied().collect())
+}
+
+/// Hand-over: the same rows put into this world's registry, as `rd_light_region` and
+/// `rd_light_set` would. Replaced turfs that are not receivers have stale receiver marks cleared.
+/// The next publication casts the sources.
+pub(crate) fn handover_install(cx: &BridgeCx, replaced_turfs: &[u32], receivers: &[u32], sources: &[(u32, [f32; 10])]) {
+    for &(id, _) in sources {
+        watch_source(cx, id);
+    }
+    let receiver_set: std::collections::HashSet<u32> = receivers.iter().copied().collect();
+    let mut lights = registry(cx).borrow_mut();
+    for &id in replaced_turfs {
+        if !receiver_set.contains(&id) && lights.receiver_at(id) {
+            let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+            let p = (i32::from(x), i32::from(y), i32::from(z));
+            if let Some(tiles) = cx.vm.world.tiles.as_ref() {
+                tiles.band_watch.checked_region(p.2, p.0, p.1, 1, 1);
+            }
+            lights.region(p, p.0, p.1, false);
+        }
+    }
+    for &id in receivers {
+        let (x, y, z) = crate::engine::tiles::tile_xyz(id);
+        let p = (i32::from(x), i32::from(y), i32::from(z));
+        if let Some(tiles) = cx.vm.world.tiles.as_ref() {
+            tiles.band_watch.checked_region(p.2, p.0, p.1, 1, 1);
+        }
+        lights.region(p, p.0, p.1, true);
+    }
+    for &(id, r) in sources {
+        let src = Source {
+            range: r[0],
+            power: r[1],
+            rgb: [r[2], r[3], r[4]],
+            height: r[5],
+            angle: r[6],
+            dir: r[7] as i32,
+            offset: [r[8], r[9]],
+        };
+        lights.set(id, src);
+    }
+}
+
 fn publication_ms(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
     let ms = cx.vm.world.lighting.get().map_or(0., |r| r.borrow().last_publication_ms);
     Ok(BridgeOut::Value(Val::num(ms)))

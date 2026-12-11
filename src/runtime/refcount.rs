@@ -1696,6 +1696,7 @@ impl<'a> Vm<'a> {
         self.client_images.try_borrow().map_err(|_| "client_images")?.for_each_value(&mut visit);
         self.lifecycle.try_hook_roots(&mut visit).ok_or("lifecycle hooks")?;
         self.engine.bands.roots(&mut visit).ok_or("level operation")?;
+        self.engine.handover.try_visit_roots(&mut visit).ok_or("handover session")?;
         if let Some(liquids) = self.world.liquids.get() {
             liquids.try_borrow().map_err(|_| "liquids")?.looks.visit_roots(&mut visit);
         }
@@ -2637,6 +2638,8 @@ impl<'a> Vm<'a> {
         if hit.get() { return Some("regex cursor".into()); }
         let _ = self.world.byondapi.try_native_roots(&self.exec, &mut see);
         if hit.get() { return Some("native Byondapi reference".into()); }
+        let _ = self.engine.handover.try_visit_roots(&mut see);
+        if hit.get() { return Some("pending handover install session".into()); }
         let _ = self.world.animations.try_owner_roots(&mut see);
         let _ = self.world.animations.for_each_value(&mut see);
         if hit.get() { return Some("animation target or step".into()); }
@@ -2928,6 +2931,7 @@ impl<'a> Vm<'a> {
 
     fn for_each_borrowed_native_root(&self, mut visit: impl FnMut(Val)) -> Option<()> {
         self.engine.bands.roots(&mut visit)?;
+        self.engine.handover.try_visit_roots(&mut visit)?;
         if let Some(liquids) = self.world.liquids.get() {
             liquids.try_borrow().ok()?.looks.visit_roots(&mut visit);
         }
