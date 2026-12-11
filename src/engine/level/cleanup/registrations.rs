@@ -81,6 +81,29 @@ impl Journal {
         }
         true
     }
+
+    /// Prune empty lists reclaimed by list GC from `journal.lists` without
+    /// dirtying their former owners (unless an owner is currently mid-scan).
+    pub(crate) fn prune_empty_dead_lists(&self, ids: &[u32]) {
+        let mut c = self.changes.borrow_mut();
+        let Changes {
+            pending,
+            lists,
+            scanning_owner,
+            ..
+        } = &mut *c;
+        if lists.is_empty() {
+            return;
+        }
+        for &id in ids {
+            if let Some(owners) = lists.remove(&id)
+                && let Some(scanning) = *scanning_owner
+                && owners.contains(&scanning)
+            {
+                pending.insert(scanning);
+            }
+        }
+    }
 }
 
 #[derive(Default)]
@@ -144,7 +167,13 @@ impl TileCensus {
             }
         }
         for z in old_d + 1..=d {
-            self.pending.push_back(Rect { z, x: 1, y: 1, w, h });
+            let band: u16 = 64;
+            let mut y: u16 = 1;
+            while y <= h {
+                let bh = band.min(h - y + 1);
+                self.pending.push_back(Rect { z, x: 1, y, w, h: bh });
+                y += bh;
+            }
         }
     }
 
@@ -390,6 +419,7 @@ impl Index {
             self.journal.changes.borrow_mut().pending.insert(None);
         }
         let start = Instant::now();
+        let fast_skip_arena = !crate::engine::rustdream_disabled("cleanup_inc_sync");
         for unit in 0..4096 {
             if unit % 32 == 0 && unit != 0 && start.elapsed() >= Duration::from_millis(2) {
                 self.journal.changes.borrow_mut().scanning_owner =
@@ -410,7 +440,38 @@ impl Index {
                 }
                 continue;
             }
-            let owner = if self.objects < vm.heap().arena_len() {
+            let arena_len = vm.heap().arena_len();
+            if fast_skip_arena && self.objects < arena_len {
+                let mut skipped = 0u32;
+                let mut found: Option<u32> = None;
+                while self.objects < arena_len {
+                    let id = self.objects;
+                    self.objects += 1;
+                    if let Some(class) = vm.heap().class_of(id) {
+                        let special = self.special_class_flag(vm, class);
+                        let has_root = special != 0
+                            || self.roots.keys().any(|&f| {
+                                vm.heap()
+                                    .get(id, f)
+                                    .is_some_and(|v| v.tag == 0x28 || (v.tag == 0x29 && is_tile(v.data)))
+                            });
+                        if has_root {
+                            found = Some(id);
+                            break;
+                        }
+                    }
+                    skipped += 1;
+                    if skipped & 255 == 0 && start.elapsed() >= Duration::from_millis(2) {
+                        self.journal.changes.borrow_mut().scanning_owner = None;
+                        return Ok(false);
+                    }
+                }
+                if let Some(id) = found {
+                    self.scan = Some(self.start_owner(vm, Some(id)));
+                    continue;
+                }
+            }
+            let owner = if self.objects < arena_len {
                 self.objects += 1;
                 Some(self.objects - 1)
             } else if let Some(id) = self.cells.next_in_sync(vm, tiles, &self.roots) {
@@ -425,6 +486,25 @@ impl Index {
         }
         self.journal.changes.borrow_mut().scanning_owner = self.scan.as_ref().map(|s| s.owner);
         Ok(false)
+    }
+
+    fn special_class_flag(&mut self, vm: &Vm, class: u32) -> u32 {
+        *self.special_classes.entry(class).or_insert_with(|| {
+            let mut c = class as usize;
+            while let Some(path) = vm.class_paths.get(c) {
+                match path.as_str() {
+                    "/datum/component" | "/datum/element" => return COMPONENT,
+                    "/datum/excited_group" => return ATMOS,
+                    _ => (),
+                }
+                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
+                if parent == c {
+                    break;
+                }
+                c = parent;
+            }
+            0
+        })
     }
 
     fn start_owner(&mut self, vm: &Vm, owner: Owner) -> Scan {
@@ -444,22 +524,7 @@ impl Index {
             return scan;
         };
         scan.refs.birth = vm.heap().created_seq(id);
-        let special = *self.special_classes.entry(class).or_insert_with(|| {
-            let mut c = class as usize;
-            while let Some(path) = vm.class_paths.get(c) {
-                match path.as_str() {
-                    "/datum/component" | "/datum/element" => return COMPONENT,
-                    "/datum/excited_group" => return ATMOS,
-                    _ => (),
-                }
-                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
-                if parent == c {
-                    break;
-                }
-                c = parent;
-            }
-            0
-        });
+        let special = self.special_class_flag(vm, class);
         if special != 0 {
             self.journal.changes.borrow_mut().special.insert(id);
             let mut roots = Vec::new();
@@ -737,6 +802,75 @@ mod tests {
             assert!(index.journal.changes.borrow().pending.contains(&Some(listener)));
             while !index.sync(vm).unwrap() {}
             assert!(!index.by_tile.contains_key(&tile.data));
+        });
+    }
+
+    #[test]
+    fn detaching_empty_aliased_sublist_skips_dirty_until_mutated_or_prunes_on_reclaim() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let listener = vm.heap().alloc(0, &[]);
+            let movable = vm.heap().alloc(0, &[]);
+            let holder = vm.heap().alloc(0, &[]);
+            let field = vm.alloc_name("_signal_procs");
+            let local_field = vm.alloc_name("tmp_local");
+            let tile = Val::object(tile_id(2, 2, 1));
+            let sig_procs = vm.lists().create(vec![], false);
+            let tile_sub = vm.lists().create(vec![], false);
+            vm.lists().set(tile_sub, Val::num(1.), Val::num(2.));
+            let mob_sub = vm.lists().create(vec![Val::num(9.)], false);
+            vm.lists().set(mob_sub, Val::num(9.), Val::num(10.));
+            vm.lists().set(sig_procs, tile, Val { tag: 0x28, data: tile_sub });
+            vm.lists().set(sig_procs, Val::object(movable), Val { tag: 0x28, data: mob_sub });
+            vm.heap().set(listener, field, Val { tag: 0x28, data: sig_procs });
+
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(index.journal.changes.borrow().pending.is_empty());
+
+            // Simulate DM `UnregisterSignal`: local var holds `mob_sub` (refcount=2 -> 1).
+            vm.heap().set(holder, local_field, Val { tag: 0x28, data: mob_sub });
+            vm.lists().subtract_items(mob_sub, &[Val::num(9.)]);
+            vm.lists().subtract_items(sig_procs, &[Val::object(movable)]);
+            assert!(
+                index.journal.changes.borrow().pending.is_empty(),
+                "detaching empty aliased target_procs must not dirty singleton owner"
+            );
+            assert!(
+                index.journal.changes.borrow().lists.contains_key(&mob_sub),
+                "aliased empty sublist must stay watched until reclaimed"
+            );
+
+            // Releasing the local ref and reclaiming the empty list prunes it cleanly without dirtying.
+            vm.heap().set(holder, local_field, Val::null());
+            let mut dropped_items = Vec::new();
+            let mut dropped_assoc = Vec::new();
+            vm.lists().reclaim(&[mob_sub], &mut dropped_items, &mut dropped_assoc);
+            assert!(
+                index.journal.changes.borrow().pending.is_empty(),
+                "reclaiming an empty dead sublist must not dirty former owner"
+            );
+            assert!(
+                !index.journal.changes.borrow().lists.contains_key(&mob_sub),
+                "reclaimed empty sublist must be removed from journal.lists"
+            );
+
+            // Conversely, if an aliased empty sublist IS later mutated before reclaim, it must dirty owner.
+            let movable2 = vm.heap().alloc(0, &[]);
+            let mob2_sub = vm.lists().create(vec![Val::num(11.)], false);
+            vm.lists().set(mob2_sub, Val::num(11.), Val::num(12.));
+            vm.lists().set(sig_procs, Val::object(movable2), Val { tag: 0x28, data: mob2_sub });
+            while !index.sync(vm).unwrap() {}
+            assert!(index.journal.changes.borrow().pending.is_empty());
+
+            vm.heap().set(holder, local_field, Val { tag: 0x28, data: mob2_sub });
+            vm.lists().subtract_items(mob2_sub, &[Val::num(11.)]);
+            vm.lists().subtract_items(sig_procs, &[Val::object(movable2)]);
+            assert!(index.journal.changes.borrow().pending.is_empty());
+            vm.lists().append(mob2_sub, &[tile], &[]);
+            assert!(
+                index.journal.changes.borrow().pending.contains(&Some(listener)),
+                "mutating a still-aliased detached sublist must dirty its watched owner"
+            );
         });
     }
 

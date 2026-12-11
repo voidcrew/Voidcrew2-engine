@@ -39,6 +39,15 @@ const SAFE_MOVABLE_SIGNAL_ELEMENTS: &[&str] = &[
     "/datum/element/slapcrafting",
     "/datum/element/can_barricade",
     "/datum/element/climbable",
+    "/datum/element/watery_tile",
+];
+
+/// Turf `COMSIG_ATOM_EXITED` singleton elements whose exit handler is either a
+/// no-op on `/obj` (`swimming_tile`) or only unregisters a signal already cleared
+/// by `SAFE_MOVABLE_SIGNAL_ELEMENTS` (`watery_tile`).
+const SAFE_TURF_EXIT_ELEMENTS: &[&str] = &[
+    "/datum/element/watery_tile",
+    "/datum/element/swimming_tile",
 ];
 
 const FORBIDDEN_FIELDS: &[&str] = &[
@@ -160,6 +169,7 @@ struct MovableSchema {
     listen_lookup: Vec<u32>,
     signal_procs: Vec<u32>,
     safe_signal_elements: HashSet<u32>,
+    safe_turf_exit_elements: HashSet<u32>,
     element_detach_ids: Vec<u32>,
     decal_detached_ids: Vec<u32>,
     datum_flags: Vec<u32>,
@@ -217,12 +227,20 @@ impl MovableSchema {
             .position(|p| p == "/matrix")
             .map(|i| i as u32);
         let mut safe_signal_elements = HashSet::new();
+        let mut safe_turf_exit_elements = HashSet::new();
         if !crate::engine::rustdream_disabled("movable_bulk_fast") {
             for &path in SAFE_MOVABLE_SIGNAL_ELEMENTS {
                 if let Some(c) = vm.class_paths.iter().position(|p| p == path)
                     && vm.destructor(c).is_none()
                 {
                     safe_signal_elements.insert(c as u32);
+                }
+            }
+            for &path in SAFE_TURF_EXIT_ELEMENTS {
+                if let Some(c) = vm.class_paths.iter().position(|p| p == path)
+                    && vm.destructor(c).is_none()
+                {
+                    safe_turf_exit_elements.insert(c as u32);
                 }
             }
         }
@@ -234,6 +252,7 @@ impl MovableSchema {
             listen_lookup: names(vm, "_listen_lookup"),
             signal_procs: names(vm, "_signal_procs"),
             safe_signal_elements,
+            safe_turf_exit_elements,
             element_detach_ids: vm.string_ids("element_detach"),
             decal_detached_ids: vm.string_ids("turf_decal_detached"),
             datum_flags: names(vm, "datum_flags"),
@@ -348,14 +367,42 @@ impl MovableSchema {
             if v.tag != 0x28 || !lists.is_live(v.data) {
                 return true;
             }
-            let blocked = lists.with_positions(v.data, |keys| {
-                keys.iter().any(|&k| {
-                    is_text_val(vm, k, &self.atom_exited_ids, "atom_exited")
-                        || is_text_val(vm, k, &self.atom_abs_exited_ids, "atom_abstract_exited")
-                })
-            });
-            if blocked {
-                return true;
+            let lid = v.data;
+            let keys = lists.items(lid);
+            for k in keys {
+                if is_text_val(vm, k, &self.atom_abs_exited_ids, "atom_abstract_exited") {
+                    return true;
+                }
+                if !is_text_val(vm, k, &self.atom_exited_ids, "atom_exited") {
+                    continue;
+                }
+                if self.safe_turf_exit_elements.is_empty() {
+                    return true;
+                }
+                let Some(lval) = lists.get(lid, k) else {
+                    return true;
+                };
+                let safe = if lval.tag == 0x29 {
+                    vm.heap()
+                        .class_of(lval.data)
+                        .is_some_and(|c| self.safe_turf_exit_elements.contains(&c))
+                } else if lval.tag == 0x28 && lists.is_live(lval.data) && !lists.is_alist(lval.data) {
+                    lists.with_positions(lval.data, |items| {
+                        !items.is_empty()
+                            && items.iter().all(|&item| {
+                                item.tag == 0x29
+                                    && vm
+                                        .heap()
+                                        .class_of(item.data)
+                                        .is_some_and(|c| self.safe_turf_exit_elements.contains(&c))
+                            })
+                    })
+                } else {
+                    false
+                };
+                if !safe {
+                    return true;
+                }
             }
         }
         false
@@ -873,7 +920,9 @@ fn validate_probe_report_inner(
                     || (target == "/list"
                         && matches!(
                             site.as_str(),
-                            "/datum/proc/UnregisterSignal" | "/datum/proc/_clear_signal_refs"
+                            "/datum/proc/UnregisterSignal"
+                                | "/datum/proc/_clear_signal_refs"
+                                | "/proc/rd_clear_signal_refs"
                         )))
             {
                 continue;

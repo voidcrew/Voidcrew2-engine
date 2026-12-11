@@ -1110,13 +1110,14 @@ impl Lists<'_> {
         let mut assoc_store = self.assoc.borrow_mut();
         let mut table = self.counts.borrow_mut();
         let cleanup = table.cleanup.clone();
+        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
         let mut collected = 0usize;
         let mut live_ids = smallvec::SmallVec::<[u32; 64]>::new();
+        let mut empty_dead_ids = smallvec::SmallVec::<[u32; 64]>::new();
         for &id in ids {
             if dead.contains(id) {
                 continue;
             }
-            live_ids.push(id);
             collected += 1;
             table.mark_list_dirty(id);
             assoc_only.remove(id);
@@ -1127,7 +1128,11 @@ impl Lists<'_> {
             args_lists.remove(id);
             verb_lists.remove(id);
             let alist = alists.remove(&id);
+            let mut had_entries = false;
             if let Some(items) = items_store.take(id as usize) {
+                if !items.is_empty() {
+                    had_entries = true;
+                }
                 for &v in &items {
                     table.remove(v);
                 }
@@ -1136,6 +1141,9 @@ impl Lists<'_> {
                 }
             }
             if let Some(assoc) = assoc_store.take(id as usize) {
+                if !assoc.is_empty() {
+                    had_entries = true;
+                }
                 for (key, value) in assoc.iter() {
                     if alist {
                         table.remove(key);
@@ -1146,6 +1154,11 @@ impl Lists<'_> {
                     dropped_assoc.push(assoc);
                 }
             }
+            if inc_sync && !had_entries {
+                empty_dead_ids.push(id);
+            } else {
+                live_ids.push(id);
+            }
             table.forget_text_target(Val { tag: 0x28, data: id });
             table.forget_dead_list(id);
             self.text_refs
@@ -1155,6 +1168,9 @@ impl Lists<'_> {
         drop(table);
         if let Some(journal) = cleanup {
             journal.list_writes(&live_ids);
+            if !empty_dead_ids.is_empty() {
+                journal.prune_empty_dead_lists(&empty_dead_ids);
+            }
         }
         collected
     }
@@ -1997,6 +2013,11 @@ impl Lists<'_> {
                 if self.counts.borrow().list(v.data) == 0 && self.list_has_no_tiles_or_sublists(v.data)
                 {
                     dead_sublists.push(v.data);
+                } else if self.len(v.data) == 0 && self.list_has_no_tiles_or_sublists(v.data) {
+                    // Empty sublist still referenced by a local var (e.g. `target_procs` in
+                    // DM `UnregisterSignal`): skip dirtying `id` and leave `v.data` watched in
+                    // `journal.lists` so any later mutation dirties the owner, while empty GC
+                    // reclaim prunes `v.data` cleanly without dirtying.
                 } else {
                     needs_dirty = true;
                     break;
