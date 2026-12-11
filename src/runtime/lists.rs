@@ -1052,7 +1052,12 @@ impl Lists<'_> {
     /// The owner of this list went away: empty it and mark it dead.
     pub(crate) fn kill(&self, id: u32) {
         probe::list(id);
-        RefCounts::guard_dirty(self.counts, false, id);
+        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
+        if inc_sync {
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+        } else {
+            RefCounts::guard_dirty(self.counts, false, id);
+        }
         self.filters.forget_list(id);
         self.clear_assoc_only(id);
         self.native_adj.borrow_mut().remove(id);
@@ -1062,7 +1067,10 @@ impl Lists<'_> {
         let alist = self.is_alist(id);
         let items = self.items.borrow_mut().take(id as usize);
         let assoc = self.assoc.borrow_mut().take(id as usize);
+        let had_entries = items.as_ref().is_some_and(|i| !i.is_empty())
+            || assoc.as_ref().is_some_and(|a| !a.is_empty());
         let mut table = self.counts.borrow_mut();
+        let cleanup = inc_sync.then(|| table.cleanup.clone()).flatten();
         if let Some(items) = items {
             for v in items { table.remove(v); }
         }
@@ -1074,6 +1082,14 @@ impl Lists<'_> {
         }
         table.forget_text_target(Val { tag: 0x28, data: id });
         table.forget_dead_list(id);
+        drop(table);
+        if let Some(journal) = cleanup {
+            if had_entries {
+                journal.list_write(id);
+            } else {
+                journal.prune_empty_dead_lists(&[id]);
+            }
+        }
         self.mark_dead(id);
     }
 
@@ -1086,7 +1102,7 @@ impl Lists<'_> {
 
     /// Batch-collect unreachable ordinary lists under single store borrows,
     /// returning spilled backing storage so callers can drop it off-thread.
-    pub(super) fn collect_ordinary_batch(
+    pub(crate) fn collect_ordinary_batch(
         &self,
         ids: &[u32],
         dropped_items: &mut Vec<Positions>,

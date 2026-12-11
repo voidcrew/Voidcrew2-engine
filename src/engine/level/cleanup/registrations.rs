@@ -844,7 +844,7 @@ mod tests {
             vm.heap().set(holder, local_field, Val::null());
             let mut dropped_items = Vec::new();
             let mut dropped_assoc = Vec::new();
-            vm.lists().reclaim(&[mob_sub], &mut dropped_items, &mut dropped_assoc);
+            vm.lists().collect_ordinary_batch(&[mob_sub], &mut dropped_items, &mut dropped_assoc);
             assert!(
                 index.journal.changes.borrow().pending.is_empty(),
                 "reclaiming an empty dead sublist must not dirty former owner"
