@@ -117,7 +117,7 @@ const SYSTEMS: &[System] = &[System {
     entries: template::spawn::entries,
 }, System {
     name: "grid",
-    version: 1,
+    version: 2,
     entries: grid::bridge_entries,
 }, System {
     name: "lighting",
