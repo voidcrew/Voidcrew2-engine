@@ -19,12 +19,13 @@ naming that uses them, as a turf appearance or as a member of one (with the numb
 `reports` (same need) goes through the client's reports of dropped appearances and counts the ids it reported
 while it kept, unreported, an appearance whose body lists them as an overlay or underlay: named again, such an
 appearance is drawn without them unless they are sent again. Reports less than 0.1 s apart count as one.
-`repairs` lists the client's second reports of an appearance that bodies sent lately list: `looks_repaired` (it
-was sent again, then those bodies, and the map cells showing them were named again) or, with the repair switched
-off by RUSTYOND_DEBUG_MISSED_LOOKS=stock, `looks_unrepaired` (the same bodies and cells, left as DD leaves them).
-With RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS each answer shows twice: `looks_repair_held` when it is worked out and
-`looks_repaired` when it is sent. `summary` also counts `looks_again`: map frames before which turf appearances
-the client held were sent again whole, because it had dropped something they list.
+`repairs` lists what followed the client's reports where the map on its screen needed something it then lacked:
+`looks_repaired` (the cells of its map cache whose turf appearance it was counted as not holding whole: what was
+missing was sent, then the turf appearance, and the cells were named again) or, with the repair switched off by
+RUSTYOND_DEBUG_MISSED_LOOKS=stock, `looks_unrepaired` (the same cells, left as DD leaves them). With
+RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS an answer shows twice: `looks_repair_held` when the report arrives and
+`looks_repaired` when the answer is sent. `summary` also counts `looks_again`: map frames before which turf
+appearances the client held were sent again whole, because it had dropped something they list.
 Times are printed as seconds within the current thousand (`386.715`), the same in every command.
 A folder means its largest link file (the player's; the others are refused or short connections).
 """
@@ -130,8 +131,8 @@ def summary(path):
     print(f"  map frames: {dict(grids)}")
     print(f"  cells named: {namings} namings, {cells} cells, {members} overlay/underlay members; appearances printed {looks_sent}")
     print(f"  faults: {sum(faults.values())} {dict(faults)}")
-    print(f"  repairs (turfs sent again whole before a map frame; second reports of an appearance a body sent lately "
-          f"lists): {dict((k, v) for k, v in mended.items() if v)}")
+    print(f"  repairs (turfs sent again whole before a map frame; map cells made whole again after a report): "
+          f"{dict((k, v) for k, v in mended.items() if v)}")
     return sum(faults.values())
 
 
@@ -145,7 +146,7 @@ def repairs(path, limit):
                 if named:
                     print("   ", named)
             shown += 1
-    print(f"{shown} second reports named something a body sent lately lists")
+    print(f"{shown} times a report left map cells naming a turf appearance the client was counted as not holding whole")
 
 
 def faults(path, limit):

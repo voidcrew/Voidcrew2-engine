@@ -15,10 +15,9 @@ appearance that lists one overlay. The client:
      (a: nothing), stands a second, reports b's overlay a second time, walks 30 tiles away so the turfs leave its
      map, and walks back;
   3. then does what a real client does where it goes on drawing a turf without an overlay: it reports c's turf
-     appearance dropped, jumps away and back, so the server sends that turf appearance again on its own, and
-     at once reports c's overlay twice. A real client does this when it had dropped the overlay just before
-     it read the turf appearance: it builds the turf appearance without the overlay and lists the overlay a
-     second time.
+     appearance dropped, jumps away and back, and at once reports c's overlay twice. A real client does this
+     when it had dropped the overlay just before it read the turf appearance: it builds the turf appearance
+     without the overlay and lists the overlay, sometimes twice.
 
 It prints, for each server, the appearance bodies of the marked turfs that arrived in each phase, in order.
 dd.exe is the oracle: nothing here is recorded in the repository. `--ours` is played twice and the script exits 1
@@ -27,11 +26,15 @@ unless both hold:
   * with RUSTYOND_DEBUG_MISSED_LOOKS=stock it sends again exactly what dd.exe sends again, each overlay before the
     turf appearance that lists it. The phase is not compared after the first report: dd.exe's own timing decides
     whether a body goes out on the way out or on the way back, and it differs from run to run;
-  * by default it sends that and two things more, each an overlay and then the turf appearance that lists it:
-    b's, when the map names b's turf again on the walk back (the client holds b's turf appearance and reported
-    its overlay dropped: `MapLink::ensure_turf_look`), and c's, after the two reports of c's overlay in step 3
-    (`MapLink::repair_looks`). dd.exe sends neither, ever. The second report of b's overlay in step 2 is
-    answered by neither server: b's turf appearance was sent long before, so the client built it whole.
+  * by default it keeps whole what the client's map shows, which dd.exe never does. After each report it sends
+    again, while the client stands still, every marked turf appearance on its map that it now counts as not
+    held whole, after the overlay it lists if that is not held (`MapLink::repair_screen`): after the first
+    report b's overlay and turf appearance, c's turf appearance, d's overlay and turf appearance; after the
+    report of c's turf appearance in step 3 that appearance; after the reports of c's overlay that overlay and
+    c's turf appearance. A turf appearance answered once is not answered again before the map is next sent for
+    another reason, so the second report of b's overlay sends nothing; b's overlay and turf appearance go out
+    when the walk back names b's turf again (`MapLink::ensure_turf_look`). Nothing else is sent again: what
+    dd.exe sends again on the walk back and after the jump back, the client already has.
 """
 import argparse
 import json
@@ -133,8 +136,7 @@ def second_script(ids):
         for _ in range(STEPS):
             lines += [f"walk {direction}", "idle 0.1"]
         lines += ["idle 1", f"mark {mark}"]
-    # Step 3. The two reports of the overlay must follow the turf appearance closely: the engine answers a second
-    # report only for bodies it sent in the two seconds before.
+    # Step 3.
     turf_c, member_c = le32(ids["c"][0]), le32(ids["c"][1])
     lines += [f"raw 0073 {turf_c}", "idle 0.5", "topic ?jump=70", "idle 1.5", "mark rebuilt", "topic ?jump=12", "idle 0.7",
               "mark missed", f"raw 0073 {member_c}", f"raw 0073 {member_c}", "idle 1.5", "mark end"]
@@ -211,18 +213,25 @@ def main():
     for failure in failures:
         print(f"FAIL: {failure}")
     if not failures:
-        print("PASS: under DD's rule the engine sends again what dd.exe sends again; by default it also sends member b "
-              "and then turf b when the map names turf b again, and member c and then turf c after member c is "
-              "reported twice just behind turf c, both of which dd.exe leaves out")
+        print("PASS: under DD's rule the engine sends again what dd.exe sends again; by default it sends again, right "
+              "after each report, what the client's map shows of the reported appearances, each overlay before the "
+              "turf appearance that lists it, and member b and then turf b when the walk names turf b again")
     return 1 if failures else 0
 
 
 OURS_STOCK = "ours, DD's rule"
 OURS = "ours"
-REPAIR = ["member c", "turf c"]
-WHOLE = ("member b", "turf b")
 BEFORE = ("arrived", "jumped")
 AFTER = ("reported", "again", "away", "back", "done", "rebuilt", "missed")
+# What the engine sends again by default, phase by phase (the walk away and back counts as one phase).
+DEFAULT = {
+    "reported": ["member b", "turf b", "turf c", "member d", "turf d"],
+    "again": [],
+    "walk": ["member b", "turf b"],
+    "done": ["turf c"],
+    "rebuilt": [],
+    "missed": ["member c", "turf c"],
+}
 
 
 def after_report(sent):
@@ -247,19 +256,16 @@ def resend_problem(stock, ours):
 
 
 def repair_problem(stock, ours):
-    """Why `ours` is not `stock` plus member b and turf b when turf b is named again, and member c and turf c
-    after the two reports of member c; or None."""
-    if ours["missed"] != REPAIR:
-        return (f"the engine did not send member c and then turf c once after member c was reported twice "
-                f"(it sent {ours['missed'] or 'nothing'})")
-    # Turf b is named again where the walk brings it back onto the client's map.
-    walk = ours["away"] + ours["back"]
-    if walk.count("member b") != 1 or walk.count("turf b") != 1 or walk.index("member b") > walk.index("turf b"):
-        return (f"the engine did not send member b and then turf b once when the walk named turf b again "
-                f"(it sent {walk or 'nothing'} on the walk)")
-    rest = {mark: [name for name in sent if name not in WHOLE] for mark, sent in ours.items()}
-    problem = resend_problem(stock, {**rest, "missed": []})
-    return f"apart from those two answers, {problem}" if problem else None
+    """Why `ours` did not send again exactly what the default rule says (`DEFAULT`); or None."""
+    for mark in BEFORE:
+        if ours[mark] != stock[mark]:
+            return f"the engine sent {ours[mark] or 'nothing'} where dd.exe sent {stock[mark] or 'nothing'} (phase {mark})"
+    sent = {**ours, "walk": ours["away"] + ours["back"]}
+    for phase, want in DEFAULT.items():
+        if sent[phase] != want:
+            return (f"by default the engine should send again {want or 'nothing'} in phase '{phase}'; "
+                    f"it sent {sent[phase] or 'nothing'}")
+    return None
 
 
 if __name__ == "__main__":

@@ -402,11 +402,12 @@ impl MapLink {
         }
     }
 
-    /// Trace only: the client reported a second time appearances that `looks` bodies sent
-    /// lately list, and `cells` of its map cache show one of those bodies. `stage` says
-    /// what `repair_looks` did: sent them again (`looks_repaired`), left them because the
-    /// repair is switched off (`looks_unrepaired`, `RUSTYOND_DEBUG_MISSED_LOOKS=stock`), or
-    /// is holding the answer (`looks_repair_held`, `RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS`).
+    /// Trace only: after a report from the client, `cells` of its map cache name a turf
+    /// appearance it is counted as not holding whole. `stage` says what `repair_screen`
+    /// did: sent `looks` bodies and named the cells again (`looks_repaired`), left them
+    /// because the repair is switched off (`looks_unrepaired`,
+    /// `RUSTYOND_DEBUG_MISSED_LOOKS=stock`), or is holding the answer
+    /// (`looks_repair_held`, `RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS`).
     pub(super) fn trace_repaired(&mut self, world: &WireWorld, stage: &'static str, looks: usize,
         cells: &[(u32, u32, u32)], bytes: usize) {
         let Some(trace) = &mut self.trace else { return };

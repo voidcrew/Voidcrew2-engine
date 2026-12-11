@@ -291,7 +291,7 @@ impl MapLink {
     }
 
     pub(super) fn send_cell(&mut self, looks: &Looks, cell: u32, appid: u32, area: u32, area_appid: Option<u32>) {
-        self.ensure_look(looks, appid);
+        self.ensure_cell_look(looks, appid);
         let binding = area_appid.filter(|_| self.areas_bound.insert(area)).map(|area_appid| {
             self.ensure_look(looks, area_appid);
             (area, area_appid)
@@ -438,7 +438,7 @@ impl Server {
         }
         if let Some(world) = self.world.as_ref() {
             for c in &mut self.clients {
-                c.repair_looks(world);
+                c.repair_screen(world);
             }
         }
         if self.capture_serial {
