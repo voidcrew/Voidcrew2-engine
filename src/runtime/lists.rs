@@ -2145,8 +2145,10 @@ impl Lists<'_> {
                 .any(|v| v.tag == 0x29 && crate::engine::tiles::is_tile(v.data));
         // Pass 1: associative tables (keys removed, values nulled).
         let assoc_hits: Vec<u32> = {
-            let dead = self.dead.borrow();
-            let native_adj = self.native_adj.borrow();
+            let dead_guard = self.dead.borrow();
+            let dead: &IdBits = &dead_guard;
+            let native_adj_guard = self.native_adj.borrow();
+            let native_adj: &IdBits = &native_adj_guard;
             let rows = self.assoc.borrow();
             let active_slice = active.as_slice();
             rows.find_matching_ids(|id, row| {
@@ -2175,8 +2177,10 @@ impl Lists<'_> {
         }
         // Pass 2: positional vectors (matching slots nulled, keeping length).
         let mut item_hits: Vec<u32> = {
-            let dead = self.dead.borrow();
-            let native_adj = self.native_adj.borrow();
+            let dead_guard = self.dead.borrow();
+            let dead: &IdBits = &dead_guard;
+            let native_adj_guard = self.native_adj.borrow();
+            let native_adj: &IdBits = &native_adj_guard;
             let rows = self.items.borrow();
             let active_slice = active.as_slice();
             rows.find_matching_ids(|id, items| {
