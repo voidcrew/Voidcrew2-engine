@@ -243,8 +243,13 @@ pub(super) struct ValidationSummary {
     pub(super) missing_materials: BTreeSet<String>,
     pub(super) missing_material_combos: BTreeMap<String, Value>,
     pub(super) missing_fantasy_affixes: bool,
+    pub(super) missing_orion_events: bool,
+    pub(super) missing_chameleon_outfits: bool,
+    pub(super) missing_radio_frequencies: BTreeSet<String>,
     pub(super) missing_human_npc_singletons: BTreeSet<String>,
     pub(super) missing_elements: Vec<Value>,
+    pub(super) missing_immerse_overlays: Vec<(Val, String, Option<Value>)>,
+    pub(super) pending_immerse_overlays: usize,
     pub(super) auto_static_globals: u64,
     pub(super) auto_cache_entries: u64,
 }
@@ -264,13 +269,23 @@ impl ValidationSummary {
             || !self.missing_materials.is_empty()
             || !self.missing_material_combos.is_empty()
             || self.missing_fantasy_affixes
+            || self.missing_orion_events
+            || self.missing_chameleon_outfits
+            || !self.missing_radio_frequencies.is_empty()
             || !self.missing_human_npc_singletons.is_empty()
             || !self.missing_elements.is_empty()
+            || !self.missing_immerse_overlays.is_empty()
+            || self.pending_immerse_overlays > 0
     }
 
     pub(super) fn to_json(&self) -> Value {
         let refusals: serde_json::Map<String, Value> =
             self.refusals.iter().map(|(k, &v)| (k.clone(), json!(v))).collect();
+        let immerse_json: Vec<Value> = self
+            .missing_immerse_overlays
+            .iter()
+            .map(|(_, okey, ekey)| json!({"overlay_key": okey, "element_key": ekey}))
+            .collect();
         json!({
             "ok": !self.has_refusals(),
             "refused": self.has_refusals(),
@@ -283,8 +298,13 @@ impl ValidationSummary {
                 "materials": self.missing_materials.iter().cloned().collect::<Vec<_>>(),
                 "material_combos": self.missing_material_combos.values().cloned().collect::<Vec<_>>(),
                 "fantasy_affixes": self.missing_fantasy_affixes,
+                "orion_events": self.missing_orion_events,
+                "chameleon_outfits": self.missing_chameleon_outfits,
+                "radio_frequencies": self.missing_radio_frequencies.iter().cloned().collect::<Vec<_>>(),
                 "human_npc_singletons": self.missing_human_npc_singletons.iter().cloned().collect::<Vec<_>>(),
                 "elements": self.missing_elements,
+                "immerse_overlays": immerse_json,
+                "pending_immerse_overlays": self.pending_immerse_overlays,
                 "auto_static_globals": self.auto_static_globals,
                 "auto_cache_entries": self.auto_cache_entries,
             }
@@ -304,12 +324,30 @@ impl ValidationSummary {
             .values()
             .map(|v| json_to_dm_val(cx, v))
             .collect();
+        let radio_frequencies: Vec<Val> = self
+            .missing_radio_frequencies
+            .iter()
+            .map(|s| api::make_text(cx, s))
+            .collect();
         let human_npc_singletons: Vec<Val> = self
             .missing_human_npc_singletons
             .iter()
             .map(|s| api::make_text(cx, s))
             .collect();
         let elements: Vec<Val> = self.missing_elements.iter().map(|v| json_to_dm_val(cx, v)).collect();
+        let immerse_overlays: Vec<Val> = self
+            .missing_immerse_overlays
+            .iter()
+            .map(|(elem_val, okey, _)| {
+                api::make_assoc(
+                    cx,
+                    &[
+                        ("element", *elem_val),
+                        ("overlay_key", api::make_text(cx, okey)),
+                    ],
+                )
+            })
+            .collect();
         api::make_assoc(
             cx,
             &[
@@ -318,8 +356,12 @@ impl ValidationSummary {
                 ("materials", api::make_list(cx, &materials)),
                 ("material_combos", api::make_list(cx, &material_combos)),
                 ("fantasy_affixes", api::make_num(if self.missing_fantasy_affixes { 1.0 } else { 0.0 })),
+                ("orion_events", api::make_num(if self.missing_orion_events { 1.0 } else { 0.0 })),
+                ("chameleon_outfits", api::make_num(if self.missing_chameleon_outfits { 1.0 } else { 0.0 })),
+                ("radio_frequencies", api::make_list(cx, &radio_frequencies)),
                 ("human_npc_singletons", api::make_list(cx, &human_npc_singletons)),
                 ("elements", api::make_list(cx, &elements)),
+                ("immerse_overlays", api::make_list(cx, &immerse_overlays)),
                 ("auto_static_globals", api::make_num(self.auto_static_globals as f64)),
                 ("auto_cache_entries", api::make_num(self.auto_cache_entries as f64)),
             ],

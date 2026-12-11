@@ -55,6 +55,7 @@ pub(crate) struct Marks {
 }
 
 pub(super) struct PreTurfState {
+    pub(super) turf_class: u32,
     pub(super) overlays_len: usize,
     pub(super) managed_overlays: Val,
     pub(super) baseturfs: Val,
@@ -494,11 +495,11 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                         prot.insert(v.data);
                     }
                     if sig_field_ids.contains(&fid) {
-                        for (_, sub) in lists.values_of(v.data) {
+                        lists.for_each_assoc(v.data, |_, sub| {
                             if sub.tag == LIST && sub.data >= marks.lists {
                                 prot.insert(sub.data);
                             }
-                        }
+                        });
                     }
                 }
             }
@@ -530,16 +531,17 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     }
                 }
                 Node::List(l, class, field) => {
-                    let items = lists.with_positions(l, <[Val]>::to_vec);
-                    w.list_items += items.len() as u64;
-                    for v in items {
-                        edge(&mut w, &mut work, class, field, v, true);
-                    }
-                    for (k, v) in lists.values_of(l) {
+                    lists.with_positions(l, |items| {
+                        w.list_items += items.len() as u64;
+                        for &v in items {
+                            edge(&mut w, &mut work, class, field, v, true);
+                        }
+                    });
+                    lists.for_each_assoc(l, |k, v| {
                         w.list_items += 1;
                         edge(&mut w, &mut work, class, field, k, true);
                         edge(&mut w, &mut work, class, field, v, true);
-                    }
+                    });
                 }
             }
         }
@@ -583,10 +585,7 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                     && v.data >= marks.lists
                     && !opts.singleton_lists.contains(&v.data)
                     && lists.is_live(v.data)
-                    && {
-                        lists.with_positions(v.data, |items| items.iter().any(|&item| owned_value(&w, item)))
-                            || lists.values_of(v.data).into_iter().any(|(k, x)| owned_value(&w, k) || owned_value(&w, x))
-                    }
+                    && lists.any_entry(v.data, |item| owned_value(&w, item))
             });
             if points_in {
                 w.owned.insert(id);
@@ -626,15 +625,14 @@ pub(super) fn walk_with_options(cx: &BridgeCx, area: &Area, marks: Marks, opts: 
                 }
             });
             if !foreign {
-                for (k, x) in lists.values_of(l) {
+                lists.for_each_assoc(l, |k, x| {
                     if owned_value(&w, k) || owned_value(&w, x) {
                         points_in = true;
                     }
                     if has_foreign_obj(&w, k) || has_foreign_obj(&w, x) {
                         foreign = true;
-                        break;
                     }
-                }
+                });
             }
             if points_in && !foreign {
                 w.owned_lists.insert(l);
@@ -1113,6 +1111,7 @@ pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         pre_turfs.insert(
                             tid,
                             PreTurfState {
+                                turf_class: heap.class_of(tid).unwrap_or(NONE),
                                 overlays_len,
                                 managed_overlays,
                                 baseturfs,
@@ -2741,5 +2740,100 @@ mod tests {
         ];
         let spans = crate::engine::lighting::bridge::handover_coalesce_spans(&tiles);
         assert_eq!(spans, vec![(1, 2, 2, 4), (1, 2, 7, 7), (1, 3, 1, 2), (2, 1, 1, 1)]);
+    }
+
+    #[test]
+    fn baseturfs_rebase_matches_load_on_top_open_closed_helper_and_override() {
+        with_test_vm(|vm| {
+            let add_class = |vm: &mut crate::runtime::Vm<'_>, path: &str| -> u32 {
+                let id = vm.class_paths.len() as u32;
+                vm.class_paths.push(path.to_owned());
+                id
+            };
+            let pad_sand = add_class(vm, "/turf/open/misc/asteroid/sand/beach");
+            let live_water = add_class(vm, "/turf/open/water/beach");
+            let live_rock = add_class(vm, "/turf/closed/mineral/volcanic");
+            let live_basalt = add_class(vm, "/turf/open/misc/asteroid/basalt");
+            let ruin_plating = add_class(vm, "/turf/open/floor/plating");
+            let space_turf = add_class(vm, "/turf/open/space");
+            let helper_lava = add_class(vm, "/turf/open/lava/smooth");
+
+            let string_lists_id = vm.lists().create(Vec::new(), false);
+            add_global(vm, "string_lists", Val { tag: LIST, data: string_lists_id });
+
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            let globals = vm.engine.handover.globals_map(&cx);
+            let pad_prefix = vec![pad_sand, pad_sand];
+            let mk_list = |classes: &[u32]| -> Val {
+                let vals: Vec<Val> = classes.iter().map(|&c| Val { tag: 0x20, data: c }).collect();
+                Val { tag: LIST, data: vm.lists().create(vals, false) }
+            };
+            let read_classes = |v: Val| -> Vec<u32> {
+                vm.lists().with_positions(v.data, |items| items.iter().map(|x| x.data).collect())
+            };
+
+            // 1. Open live turf: [live_bt, live_type] replaces [pad_sand, pad_sand].
+            let cap_open = mk_list(&[pad_sand, pad_sand, ruin_plating]);
+            let res_open = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                Val { tag: 0x20, data: live_basalt },
+                cap_open,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(read_classes(res_open), vec![live_basalt, live_water, ruin_plating]);
+            // Second call returns the exact same interned GLOB.string_lists entry!
+            let res_open2 = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                Val { tag: 0x20, data: live_basalt },
+                cap_open,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(res_open, res_open2, "rebased baseturfs must intern via GLOB.string_lists");
+
+            // 2. Closed live turf: does NOT append live_rock, keeps only [live_basalt, ruin_plating].
+            let res_closed = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_rock),
+                Val { tag: 0x20, data: live_basalt },
+                cap_open,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(read_classes(res_closed), vec![live_basalt, ruin_plating]);
+
+            // 3. baseturf_helper bottom insert: strips blacklisted space from live prefix and keeps helper bottom.
+            let cap_helper = mk_list(&[helper_lava, pad_sand, pad_sand, ruin_plating]);
+            let res_helper = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                mk_list(&[space_turf, live_basalt]),
+                cap_helper,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(read_classes(res_helper), vec![helper_lava, live_basalt, live_water, ruin_plating]);
+
+            // 4. Explicit .dmm override (no pad_prefix present): kept verbatim.
+            let cap_override = mk_list(&[helper_lava, ruin_plating]);
+            let res_override = transfer::rebase_baseturfs_val(
+                &cx,
+                &globals,
+                Some(live_water),
+                Val { tag: 0x20, data: live_basalt },
+                cap_override,
+                &pad_prefix,
+                false,
+            );
+            assert_eq!(res_override, cap_override);
+        });
     }
 }

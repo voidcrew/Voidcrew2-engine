@@ -553,9 +553,16 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
                 objs.insert(v.data);
                 mark_sig_lists(v.data, &mut lists);
                 heap.own_fields(v.data, &mut elem_fields);
-                for &(_, fv) in &elem_fields {
+                for &(fid, fv) in &elem_fields {
                     if fv.tag == LIST && fv.data != NONE && list_store.is_live(fv.data) {
                         lists.insert(fv.data);
+                        if cx.vm.string_of(fid) == "generated_visual_overlays" {
+                            list_store.for_each_assoc(fv.data, |_, ov| {
+                                if ov.tag == OBJ {
+                                    objs.insert(ov.data);
+                                }
+                            });
+                        }
                     } else if fv.tag == OBJ
                         && (heap.kind_of(fv.data) == 0x0d
                             || heap.class_of(fv.data).is_some_and(|c| cx.vm.is_image_family(c)))
@@ -728,11 +735,60 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
         && list_store.is_live(al.data)
     {
         lists.insert(al.data);
-        for v in list_store.with_positions(al.data, <[Val]>::to_vec) {
+        list_store.with_positions(al.data, |items| {
+            for &v in items {
+                if v.tag == OBJ {
+                    objs.insert(v.data);
+                }
+            }
+        });
+    }
+    // 11. /obj/machinery/computer/arcade/orion_trail.orion_events -> lazy static weighted event singletons
+    if let Some(oe) = global_val("orion_events")
+        && oe.tag == LIST
+        && list_store.is_live(oe.data)
+    {
+        lists.insert(oe.data);
+        list_store.with_positions(oe.data, |items| {
+            for &v in items {
+                if v.tag == OBJ {
+                    objs.insert(v.data);
+                }
+            }
+        });
+        list_store.for_each_assoc(oe.data, |k, v| {
+            if k.tag == OBJ {
+                objs.insert(k.data);
+            }
             if v.tag == OBJ {
                 objs.insert(v.data);
             }
-        }
+        });
+    }
+    // 12. /datum/action/chameleon_outfit.standard_outfit_options -> lazy static job outfit singletons
+    if let Some(soo) = global_val("standard_outfit_options")
+        && soo.tag == LIST
+        && list_store.is_live(soo.data)
+    {
+        lists.insert(soo.data);
+        list_store.for_each_assoc(soo.data, |_, v| {
+            if v.tag == OBJ {
+                objs.insert(v.data);
+            }
+        });
+    }
+    // 13. SSradio.frequencies -> lazy /datum/radio_frequency singletons
+    if let Some(ssr) = global_val("SSradio")
+        && let Some(freqs) = field_val(ssr, "frequencies")
+        && freqs.tag == LIST
+        && list_store.is_live(freqs.data)
+    {
+        lists.insert(freqs.data);
+        list_store.for_each_assoc(freqs.data, |_, v| {
+            if v.tag == OBJ {
+                objs.insert(v.data);
+            }
+        });
     }
     (objs, lists)
 }
@@ -846,13 +902,15 @@ fn live_outside_roots(
                 }
             }
             Node::List(l) => {
-                for v in lists.with_positions(l, <[Val]>::to_vec) {
-                    push_val(v, &mut live_objs, &mut live_lists, &mut work);
-                }
-                for (k, v) in lists.values_of(l) {
+                lists.with_positions(l, |items| {
+                    for &v in items {
+                        push_val(v, &mut live_objs, &mut live_lists, &mut work);
+                    }
+                });
+                lists.for_each_assoc(l, |k, v| {
                     push_val(k, &mut live_objs, &mut live_lists, &mut work);
                     push_val(v, &mut live_objs, &mut live_lists, &mut work);
-                }
+                });
             }
             Node::Res(_) => {}
         }
@@ -991,7 +1049,7 @@ fn reach(
                     }
                 }
                 Node::List(l) => {
-                    for (k, v) in lists.values_of(l) {
+                    lists.for_each_assoc(l, |k, v| {
                         if stable_key(k)
                             && let Some(c) = node_of(v)
                             && !from.contains_key(&c)
@@ -999,16 +1057,14 @@ fn reach(
                             from.insert(c, (Some(n), Step::Key(k)));
                             sure.push_back(c);
                         }
-                    }
+                    });
                     refs.clear();
                     lists.with_positions(l, |items| {
-                        refs.extend(
-                            items
-                                .iter()
-                                .copied()
-                                .enumerate()
-                                .filter(|(_, item)| matches!(item.tag, OBJ | LIST)),
-                        );
+                        for (i, &item) in items.iter().enumerate() {
+                            if matches!(item.tag, OBJ | LIST) {
+                                refs.push((i, item));
+                            }
+                        }
                     });
                     for &(i, item) in &refs {
                         if let Some(c) = node_of(item)
@@ -1186,7 +1242,12 @@ fn holder_meta(
 }
 
 /// Build an optional create-or-alias (`coa`) descriptor for an outside singleton or static global.
-fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
+fn build_coa(
+    cap: &mut Cap,
+    from: &HashMap<Node, (Option<Node>, Step)>,
+    n: Node,
+    steps: &[Value],
+) -> Option<Value> {
     let cx = cap.cx;
     let heap = cx.frame.heap();
     let lists = cx.frame.lists();
@@ -1197,6 +1258,14 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
     }
     let gname = s0.get(1)?.as_str()?;
     let gslot = s0.get(2)?.as_u64()? as usize;
+
+    // 0. Lazy DM-constructed global singleton tables (orion_events, standard_outfit_options).
+    if gname == "orion_events" && (steps.len() == 1 || steps.len() == 2) {
+        return Some(json!({"kind": "orion_events"}));
+    }
+    if gname == "standard_outfit_options" && (steps.len() == 1 || steps.len() == 2) {
+        return Some(json!({"kind": "chameleon_outfits"}));
+    }
 
     // 1. Direct static global pure-constant list or image (e.g. proc-local var/static/list/..., atvcover)
     if steps.len() == 1 {
@@ -1502,6 +1571,65 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
         }));
     }
 
+    // 8b. g:SSradio / f:frequencies / k:<freq> -> lazy /datum/radio_frequency singleton
+    if gname == "SSradio"
+        && steps.len() == 3
+        && step_field_name(1).as_deref() == Some("frequencies")
+        && step_tag(2) == Some("k")
+        && matches!(n, Node::Obj(_))
+    {
+        let key_val = steps[2].as_array()?.get(1)?;
+        let freq_str = match key_val.as_array() {
+            Some(a) if a.first().and_then(Value::as_str) == Some("k") => {
+                a.get(2).and_then(Value::as_u64).map(|id| cx.vm.string_of(id as u32))
+            }
+            Some(a) if a.first().and_then(Value::as_str) == Some("s") => {
+                a.get(2).and_then(Value::as_u64).and_then(|i| cap.strings.get(i as usize).cloned())
+            }
+            Some(a) if a.first().and_then(Value::as_str) == Some("n") => {
+                a.get(1).and_then(Value::as_f64).map(|f| format!("{f}"))
+            }
+            _ => None,
+        };
+        if let Some(freq_str) = freq_str {
+            return Some(json!({"kind": "radio_frequency", "freq": freq_str}));
+        }
+    }
+
+    // 8c. g:SSdcs / f:elements_by_type / k:<ekey> / f:generated_visual_overlays / k:<okey>
+    // -> cached /atom/movable/immerse_overlay flyweight on /datum/element/immerse
+    if gname == "SSdcs"
+        && steps.len() == 5
+        && step_field_name(1).as_deref() == Some("elements_by_type")
+        && step_tag(2) == Some("k")
+        && step_field_name(3).as_deref() == Some("generated_visual_overlays")
+        && step_tag(4) == Some("k")
+        && matches!(n, Node::Obj(_))
+    {
+        let okey_val = steps[4].as_array()?.get(1)?;
+        let okey_str = match okey_val.as_array() {
+            Some(a) if a.first().and_then(Value::as_str) == Some("k") => {
+                a.get(2).and_then(Value::as_u64).map(|id| cx.vm.string_of(id as u32))
+            }
+            Some(a) if a.first().and_then(Value::as_str) == Some("s") => {
+                a.get(2).and_then(Value::as_u64).and_then(|i| cap.strings.get(i as usize).cloned())
+            }
+            _ => None,
+        };
+        if let Some(okey_str) = okey_str
+            && let Some((Some(list_node), _)) = from.get(&n)
+            && let Some((Some(elem_node), _)) = from.get(list_node)
+            && matches!(elem_node, Node::Obj(_))
+        {
+            let elem_ext = cap.ext(*elem_node);
+            return Some(json!({
+                "kind": "immerse_overlay",
+                "element_ext": elem_ext,
+                "overlay_key": okey_str,
+            }));
+        }
+    }
+
     // 9. Pure-value list inside an element (e.g. /datum/element/decal.pic.color referenced by key).
     if gname == "SSdcs"
         && steps.len() >= 4
@@ -1572,7 +1700,7 @@ fn name_rows(
         if let Some(c) = hc {
             cap.used_classes.insert(c);
         }
-        let coa = build_coa(cap, n, &steps);
+        let coa = build_coa(cap, from, n, &steps);
         found += 1;
         by_index += u64::from(positional);
         let mut row = Map::new();
@@ -2001,13 +2129,49 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let light_counts = (light_sources.len(), light_receivers.len());
     let encoded = ms(started);
 
-    // Sound GC-root reachability proof for all live outside objects and lists.
-    let (live_outside_objs, live_outside_lists) = live_outside_roots(cx, &w.owned, &w.owned_lists, &anchors);
-    let mut dead_garbage_objs_skipped = 0u64;
-    let mut dead_garbage_lists_skipped = 0u64;
+    // Extract builder pad's pre-mark baseturfs so live installs rebase load_on_top chains onto
+    // the live planet's ground turf (open or closed) identically to normal DM load_on_top().
+    let (pad_baseturfs_prefix, pad_baseturfs_raw) = {
+        let pre_turfs = cx.vm.engine.handover.pre_turf_state.borrow();
+        let mut prefix = Vec::new();
+        let mut raw = Vec::new();
+        for &id in &w.order {
+            if is_tile(id)
+                && let Some(pre) = pre_turfs.get(&id)
+                && pre.turf_class != NONE
+            {
+                raw = extract_baseturf_classes(cx, pre.baseturfs);
+                prefix = raw.clone();
+                if !is_closed_turf_class(cx, pre.turf_class) {
+                    prefix.push(pre.turf_class);
+                }
+                break;
+            }
+        }
+        if prefix.is_empty() {
+            for &(_, _, _, tid) in &noop_coords {
+                if let Some(pre) = pre_turfs.get(&tid)
+                    && pre.turf_class != NONE
+                {
+                    raw = extract_baseturf_classes(cx, pre.baseturfs);
+                    prefix = raw.clone();
+                    if !is_closed_turf_class(cx, pre.turf_class) {
+                        prefix.push(pre.turf_class);
+                    }
+                    break;
+                }
+            }
+        }
+        (prefix, raw)
+    };
 
     // Inbound registrations: separate `_listen_lookup` and `_signal_procs` into structured
     // signal tables (`in_listen`, `in_sig_procs`), and scan remaining live outside fields & lists.
+    // Sound GC-root reachability (`live_outside_roots`) is computed lazily only when an outside
+    // holder referencing owned objects/lists is not already proven live in `from`.
+    let mut lazy_live: Option<(HashSet<u32>, HashSet<u32>)> = None;
+    let mut dead_garbage_objs_skipped = 0u64;
+    let mut dead_garbage_lists_skipped = 0u64;
     let listen_ids: HashSet<u32> = cx.vm.string_ids("_listen_lookup").into_iter().collect();
     let sig_proc_ids: HashSet<u32> = cx.vm.string_ids("_signal_procs").into_iter().collect();
     let gc_destroyed_ids: HashSet<u32> = cx.vm.string_ids("gc_destroyed").into_iter().collect();
@@ -2023,35 +2187,59 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         _ => false,
     };
     let mut in_fields = Vec::new();
+    let mut suspect_objs: Vec<u32> = Vec::new();
     let mut ids = Vec::new();
     heap.visit_live_rows(|id, _| ids.push(id));
     if let Some(tile_map) = cx.frame.world.tiles.as_deref() {
         ids.extend(tile_map.ids());
     }
-    for id in ids {
-        if w.owned.contains(&id) || heap.class_of(id).is_none() {
-            continue;
+    let listen_list_touches_owned = |lid: u32| -> bool {
+        if w.owned_lists.contains(&lid) {
+            return true;
         }
-        if !live_outside_objs.contains(&id) {
-            // Check if this dead datum even references anything owned (count only if so).
-            heap.own_fields(id, &mut scratch);
-            if scratch.iter().any(|&(_, v)| owned_value(v)) {
-                if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
-                    qdeleted_outside_skipped += 1;
-                } else {
-                    dead_garbage_objs_skipped += 1;
-                }
+        let mut hit = false;
+        lists.for_each_assoc(lid, |_, lv| {
+            if hit {
+                return;
             }
-            continue;
-        }
-        heap.own_fields(id, &mut scratch);
-        if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
-            if scratch.iter().any(|&(_, v)| owned_value(v)) {
-                qdeleted_outside_skipped += 1;
+            if lv.tag == OBJ && w.owned.contains(&lv.data) {
+                hit = true;
+            } else if lv.tag == LIST && lv.data != NONE && lists.is_live(lv.data) {
+                lists.with_positions(lv.data, |items| {
+                    if items.iter().any(|item| item.tag == OBJ && w.owned.contains(&item.data)) {
+                        hit = true;
+                    }
+                });
             }
-            continue;
+        });
+        hit
+    };
+    let sig_proc_list_touches_owned = |lid: u32| -> bool {
+        if w.owned_lists.contains(&lid) {
+            return true;
         }
-        for &(field, v) in &scratch {
+        let mut hit = false;
+        lists.for_each_assoc(lid, |target, tp_val| {
+            if !hit
+                && target.tag == OBJ
+                && w.owned.contains(&target.data)
+                && tp_val.tag == LIST
+                && tp_val.data != NONE
+                && lists.is_live(tp_val.data)
+            {
+                hit = true;
+            }
+        });
+        hit
+    };
+    let mut process_live_obj = |id: u32,
+                                scratch: &[(u32, Val)],
+                                cap: &mut Cap,
+                                signal_handled_lists: &mut HashSet<u32>,
+                                in_listen: &mut Vec<Value>,
+                                in_sig_procs: &mut Vec<Value>,
+                                in_fields: &mut Vec<Value>| {
+        for &(field, v) in scratch {
             if vis_locs_ids.contains(&field) {
                 if v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
                     signal_handled_lists.insert(v.data);
@@ -2060,6 +2248,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
             // Handle `_listen_lookup` on outside target -> owned listener(s)
             if listen_ids.contains(&field) && v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
+                if !listen_list_touches_owned(v.data) {
+                    continue;
+                }
                 let mut touched = false;
                 for (sig, lv) in lists.values_of(v.data) {
                     if lv.tag == OBJ && w.owned.contains(&lv.data) {
@@ -2086,6 +2277,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
             // Handle `_signal_procs` on outside listener -> owned target(s)
             if sig_proc_ids.contains(&field) && v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
+                if !sig_proc_list_touches_owned(v.data) {
+                    continue;
+                }
                 let mut touched = false;
                 for (target, tp_val) in lists.values_of(v.data) {
                     if target.tag == OBJ
@@ -2120,6 +2314,92 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 in_fields.push(json!([cap.ext(Node::Obj(id)), cap.field(field), cap.value(v)]));
             }
         }
+    };
+    for id in ids {
+        if w.owned.contains(&id) || heap.class_of(id).is_none() {
+            continue;
+        }
+        heap.own_fields(id, &mut scratch);
+        let mut interesting = false;
+        let mut direct_owned = false;
+        for &(field, v) in &scratch {
+            if owned_value(v) {
+                interesting = true;
+                direct_owned = true;
+                break;
+            }
+            if vis_locs_ids.contains(&field)
+                && v.tag == LIST
+                && v.data != NONE
+                && lists.is_live(v.data)
+                && lists.any_entry(v.data, owned_value)
+            {
+                interesting = true;
+                break;
+            }
+            if listen_ids.contains(&field)
+                && v.tag == LIST
+                && v.data != NONE
+                && lists.is_live(v.data)
+                && listen_list_touches_owned(v.data)
+            {
+                interesting = true;
+                break;
+            }
+            if sig_proc_ids.contains(&field)
+                && v.tag == LIST
+                && v.data != NONE
+                && lists.is_live(v.data)
+                && sig_proc_list_touches_owned(v.data)
+            {
+                interesting = true;
+                break;
+            }
+        }
+        if !interesting {
+            continue;
+        }
+        if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
+            if direct_owned || scratch.iter().any(|&(_, v)| owned_value(v)) {
+                qdeleted_outside_skipped += 1;
+            }
+            continue;
+        }
+        if from.contains_key(&Node::Obj(id)) {
+            process_live_obj(
+                id,
+                &scratch,
+                &mut cap,
+                &mut signal_handled_lists,
+                &mut in_listen,
+                &mut in_sig_procs,
+                &mut in_fields,
+            );
+        } else {
+            suspect_objs.push(id);
+        }
+    }
+    if !suspect_objs.is_empty() {
+        let (live_outside_objs, _) = lazy_live
+            .get_or_insert_with(|| live_outside_roots(cx, &w.owned, &w.owned_lists, &anchors));
+        for id in suspect_objs {
+            heap.own_fields(id, &mut scratch);
+            if !live_outside_objs.contains(&id) {
+                if scratch.iter().any(|&(_, v)| owned_value(v)) {
+                    dead_garbage_objs_skipped += 1;
+                }
+                continue;
+            }
+            process_live_obj(
+                id,
+                &scratch,
+                &mut cap,
+                &mut signal_handled_lists,
+                &mut in_listen,
+                &mut in_sig_procs,
+                &mut in_fields,
+            );
+        }
     }
 
     // Capture post-mark overlay/trait/lighting/signal deltas applied onto /turf/template_noop tiles.
@@ -2137,7 +2417,6 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let light_color_id = cx.vm.string_ids("light_color").first().copied();
         let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
         let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-        let excited_id = cx.vm.string_ids("excited").first().copied();
         let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
         let mut noop_new_listeners: HashSet<(u32, u32)> = HashSet::new();
         let mut sorted_noops: Vec<u32> = noop_turfs.iter().copied().collect();
@@ -2290,11 +2569,10 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 .map_or(0, |v| v.as_f32() as u32);
             let added_tflags = cur_tflags & !pre_tflags;
             let new_tflags_val = if added_tflags != 0 { json!(added_tflags) } else { Value::Null };
-            let pre_excited = pre.is_some_and(|p| p.excited);
-            let cur_excited = excited_id
-                .and_then(|fid| heap.get(tid, fid))
-                .is_some_and(|v| v.truthy());
-            let new_excited_val = if cur_excited && !pre_excited { json!(true) } else { Value::Null };
+            // Never carry `excited = 1` onto live noop turfs: a noop tile on an open builder pad
+            // can land on a closed live rock/mineral turf where `excited` is meaningless, and
+            // `builder_border_finish` re-activates live open edge turfs natively.
+            let new_excited_val = Value::Null;
             let pre_er = pre.map_or(0.0, |p| p.explosive_resistance);
             let cur_er = exp_res_id
                 .and_then(|fid| heap.get(tid, fid))
@@ -2395,31 +2673,29 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut in_lists = Vec::new();
     let mut entry_count = 0u64;
     for l in 0..slots as u32 {
-        if !lists.is_live(l) || w.owned_lists.contains(&l) || signal_handled_lists.contains(&l) {
+        if !lists.is_live(l)
+            || w.owned_lists.contains(&l)
+            || signal_handled_lists.contains(&l)
+            || !lists.any_entry(l, owned_value)
+        {
             continue;
+        }
+        if !from.contains_key(&Node::List(l)) {
+            let (_, live_outside_lists) = lazy_live
+                .get_or_insert_with(|| live_outside_roots(cx, &w.owned, &w.owned_lists, &anchors));
+            if !live_outside_lists.contains(&l) {
+                dead_garbage_lists_skipped += 1;
+                continue;
+            }
         }
         let pairs = lists.values_of(l);
         let mut keyed: HashSet<(u8, u32)> = HashSet::new();
         let mut entries = Vec::new();
         for &(k, v) in &pairs {
             if owned_value(k) || owned_value(v) {
-                if !live_outside_lists.contains(&l) {
-                    dead_garbage_lists_skipped += 1;
-                    entries.clear();
-                    break;
-                }
                 keyed.insert((k.tag, k.data));
                 entries.push(json!(["a", cap.value(k), cap.value(v)]));
             }
-        }
-        if !live_outside_lists.contains(&l) {
-            // Check positional items only to count dead garbage list if it held owned values.
-            if entries.is_empty()
-                && lists.with_positions(l, |items| items.iter().any(|&item| owned_value(item)))
-            {
-                dead_garbage_lists_skipped += 1;
-            }
-            continue;
         }
         let plain: Vec<Val> = lists.with_positions(l, |items| {
             items
@@ -2531,6 +2807,8 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "planes": area.0.iter().map(|r| json!([r.x1 - r.x0 + 1, r.y1 - r.y0 + 1])).collect::<Vec<_>>(),
         "origin_z": first.z,
         "ground_area": ground_area_name,
+        "pad_baseturfs_prefix": pad_baseturfs_prefix,
+        "pad_baseturfs_raw": pad_baseturfs_raw,
         "time": time,
         "tick": cx.vm.now.get(),
         "anchors": anchors.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
@@ -3530,14 +3808,20 @@ fn validate_and_resolve(
     }
     let mut dep_q: Vec<usize> = active_exts.iter().copied().collect();
     while let Some(idx) = dep_q.pop() {
-        if let Some(row) = ext_rows.get(idx)
-            && let Some(steps) = row["p"].as_array()
-        {
-            let mut found_deps = Vec::new();
-            for step in steps {
-                collect_x_deps(step, &mut found_deps);
+        if let Some(row) = ext_rows.get(idx) {
+            if let Some(steps) = row["p"].as_array() {
+                let mut found_deps = Vec::new();
+                for step in steps {
+                    collect_x_deps(step, &mut found_deps);
+                }
+                for dep in found_deps {
+                    if active_exts.insert(dep) {
+                        dep_q.push(dep);
+                    }
+                }
             }
-            for dep in found_deps {
+            if let Some(eext) = row.get("coa").and_then(|c| c.get("element_ext")).and_then(Value::as_u64) {
+                let dep = eext as usize;
                 if active_exts.insert(dep) {
                     dep_q.push(dep);
                 }
@@ -3656,6 +3940,75 @@ fn validate_and_resolve(
                         summary.refuse("missing_fantasy_affixes");
                     }
                     coa_handled.insert(i);
+                }
+                Some("orion_events") => {
+                    summary.missing_orion_events = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_orion_events");
+                    }
+                    coa_handled.insert(i);
+                }
+                Some("chameleon_outfits") => {
+                    summary.missing_chameleon_outfits = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_chameleon_outfits");
+                    }
+                    coa_handled.insert(i);
+                }
+                Some("radio_frequency") => {
+                    if let Some(freq) = coa["freq"].as_str() {
+                        summary.missing_radio_frequencies.insert(freq.to_owned());
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
+                        if !allow_dm_coa_pending && rules.strict {
+                            summary.refuse(format!("missing_radio_frequency: {freq}"));
+                        }
+                        coa_handled.insert(i);
+                    }
+                }
+                Some("immerse_overlay") => {
+                    if let Some(okey) = coa["overlay_key"].as_str()
+                        && let Some(eext) = coa["element_ext"].as_u64()
+                    {
+                        let elem_val = inst.exts.get(eext as usize).copied().unwrap_or_else(Val::null);
+                        if elem_val.tag == OBJ {
+                            let ekey_json = ext_rows
+                                .get(eext as usize)
+                                .and_then(|er| er.get("coa"))
+                                .and_then(|ec| ec.get("key"))
+                                .and_then(|kv| {
+                                    inst.key_deps_ready(kv).then(|| {
+                                        let v = inst.val(kv);
+                                        if matches!(v.tag, 0x06 | 0x0d) {
+                                            Value::String(cx.vm.string_of(v.data))
+                                        } else {
+                                            Value::Null
+                                        }
+                                    })
+                                });
+                            summary
+                                .missing_immerse_overlays
+                                .push((elem_val, okey.to_owned(), ekey_json));
+                        } else {
+                            // Parent /datum/element/immerse is being created in this COA round;
+                            // request a follow-up COA round once the element is populated.
+                            summary.pending_immerse_overlays += 1;
+                        }
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
+                        if !allow_dm_coa_pending && rules.strict {
+                            summary.refuse(format!("missing_immerse_overlay: {okey}"));
+                        }
+                        coa_handled.insert(i);
+                    }
                 }
                 Some("shared_particle") => {
                     if let Some(key) = coa["key"].as_str() {
@@ -3915,6 +4268,126 @@ fn new_inst<'c, 'v, 'a>(
         exts: Vec::new(),
         problems: BTreeMap::new(),
     }
+}
+
+/// Extract the sequence of `/turf` class IDs from a turf's `baseturfs` field (bare typepath or list).
+fn extract_baseturf_classes(cx: &BridgeCx, val: Val) -> Vec<u32> {
+    match val.tag {
+        0x20 => vec![val.data],
+        LIST if val.data != NONE && cx.frame.lists().is_live(val.data) => {
+            cx.frame.lists().with_positions(val.data, |items| {
+                items.iter().filter(|v| v.tag == 0x20).map(|v| v.data).collect()
+            })
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_closed_turf_class(cx: &BridgeCx, class: u32) -> bool {
+    super::rules::class_matches(&class_name(cx, class), "/turf/closed")
+}
+
+fn is_blacklisted_baseturf(cx: &BridgeCx, class: u32) -> bool {
+    let cname = class_name(cx, class);
+    super::rules::class_matches(&cname, "/turf/open/space")
+        || super::rules::class_matches(&cname, "/turf/baseturf_bottom")
+}
+
+fn doc_class_vec(doc: &Value, key: &str) -> Vec<u32> {
+    doc[key]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+        .unwrap_or_default()
+}
+
+/// Intern a baseturf class chain in `GLOB.string_lists[paths.join("-")]`, matching
+/// `code/__HELPERS/string_lists.dm:baseturfs_string_list()`.
+fn intern_baseturfs_list(cx: &BridgeCx, globals: &HashMap<String, usize>, classes: &[u32]) -> Val {
+    let lists = cx.frame.lists();
+    let vals: Vec<Val> = classes.iter().map(|&c| Val { tag: 0x20, data: c }).collect();
+    if let Some(&sl_slot) = globals.get("string_lists") {
+        let sl_val = cx.frame.world.globals.borrow().get(sl_slot).copied().unwrap_or_else(Val::null);
+        if sl_val.tag == LIST && sl_val.data != NONE && lists.is_live(sl_val.data) {
+            let key_str: String = classes
+                .iter()
+                .map(|&c| class_name(cx, c))
+                .collect::<Vec<_>>()
+                .join("-");
+            let key_val = api::make_text(cx, &key_str);
+            if let Some(existing) = lists.get(sl_val.data, key_val)
+                && existing.tag == LIST
+                && existing.data != NONE
+                && lists.is_live(existing.data)
+            {
+                return existing;
+            }
+            let lid = lists.create(vals, false);
+            let lv = Val { tag: LIST, data: lid };
+            lists.set(sl_val.data, key_val, lv);
+            return lv;
+        }
+    }
+    Val { tag: LIST, data: lists.create(vals, false) }
+}
+
+/// Rebase a captured turf's `baseturfs` list from the builder scratch pad's prefix onto the live
+/// turf's ground stack (`old_bt` + `old_class` when open), preserving `baseturf_helper` bottom
+/// inserts and explicit `.dmm` overrides identically to normal `load_on_top()`.
+pub(super) fn rebase_baseturfs_val(
+    cx: &BridgeCx,
+    globals: &HashMap<String, usize>,
+    old_class: Option<u32>,
+    old_bt: Val,
+    cap_bt: Val,
+    pad_prefix: &[u32],
+    is_noop: bool,
+) -> Val {
+    let lists = cx.frame.lists();
+    if pad_prefix.is_empty() || cap_bt.tag != LIST || cap_bt.data == NONE || !lists.is_live(cap_bt.data) {
+        return cap_bt;
+    }
+    let cap_classes = extract_baseturf_classes(cx, cap_bt);
+    if cap_classes.len() < pad_prefix.len() {
+        return cap_bt;
+    }
+    let Some(k) = (0..=cap_classes.len() - pad_prefix.len())
+        .find(|&pos| cap_classes[pos..pos + pad_prefix.len()] == *pad_prefix)
+    else {
+        return cap_bt;
+    };
+    let mut live_prefix = extract_baseturf_classes(cx, old_bt);
+    if !is_noop
+        && let Some(oc) = old_class
+        && !is_closed_turf_class(cx, oc)
+    {
+        live_prefix.push(oc);
+    }
+    if live_prefix.is_empty() {
+        return cap_bt;
+    }
+    let suffix = &cap_classes[k + pad_prefix.len()..];
+    let mut out = Vec::with_capacity(k + live_prefix.len() + suffix.len());
+    if k == 0 {
+        out.extend_from_slice(&live_prefix);
+        out.extend_from_slice(suffix);
+    } else {
+        // A baseturf_helper stripped blacklisted space/baseturf_bottom and prepended `head` at bottom.
+        let filtered_live: Vec<u32> = live_prefix
+            .into_iter()
+            .filter(|&c| !is_blacklisted_baseturf(cx, c))
+            .collect();
+        if !filtered_live.is_empty() && filtered_live[0] == cap_classes[k - 1] {
+            out.extend_from_slice(&filtered_live);
+        } else {
+            out.extend_from_slice(&cap_classes[..k]);
+            out.extend_from_slice(&filtered_live);
+        }
+        out.extend_from_slice(suffix);
+    }
+    if out == cap_classes {
+        return cap_bt;
+    }
+    intern_baseturfs_list(cx, globals, &out)
 }
 
 /// Write a global variable slot with full refcount and dirty-guard barriers.
@@ -4500,11 +4973,20 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     // 3. Turfs take their class and area, retiring stale snapshots/filters/vertical/lighting cleanly.
     let ground_area_name = doc["ground_area"].as_str().unwrap_or("ground_area");
     let ground_area_anchor = anchors.get(ground_area_name).copied();
+    let pad_baseturfs_prefix = doc_class_vec(&doc, "pad_baseturfs_prefix");
+    let pad_baseturfs_raw = doc_class_vec(&doc, "pad_baseturfs_raw");
+    let baseturfs_field_id = cx.vm.string_ids("baseturfs").first().copied();
+    let mut old_turf_base: HashMap<u32, (Option<u32>, Val)> = HashMap::with_capacity(turfs.len());
     let mut area_changes: Vec<(u32, Val, Val)> = Vec::new();
     let mut replaced_turfs: Vec<u32> = Vec::with_capacity(turfs.len());
     for &(i, id, class) in &turfs {
         let o = &objects[i];
         let old_area = heap.own(id, loc_field).unwrap_or_else(Val::null);
+        let old_class = heap.class_of(id);
+        let old_bt = baseturfs_field_id
+            .and_then(|fid| heap.get(id, fid))
+            .unwrap_or_else(Val::null);
+        old_turf_base.insert(id, (old_class, old_bt));
         let mut area_value = Val::null();
         for pair in o[3].as_array().unwrap_or(&empty) {
             if inst.field(&pair[0]) == Some(loc_field) {
@@ -4595,7 +5077,6 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let light_color_id = cx.vm.string_ids("light_color").first().copied();
         let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
         let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-        let excited_id = cx.vm.string_ids("excited").first().copied();
         let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
         for row in rows("noop_deltas") {
             let plane = row[0].as_u64().unwrap_or(0) as usize;
@@ -4665,7 +5146,16 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 && !bt_val.is_null()
                 && let Some(btid) = baseturfs_id
             {
-                let nb = inst.decode_coa_val(bt_val);
+                let old_bt = heap.get(tid, btid).unwrap_or_else(Val::null);
+                let nb = rebase_baseturfs_val(
+                    cx,
+                    &globals,
+                    heap.class_of(tid),
+                    old_bt,
+                    inst.decode_coa_val(bt_val),
+                    &pad_baseturfs_raw,
+                    true,
+                );
                 if nb.tag != 0 {
                     heap.set(tid, btid, nb);
                 }
@@ -4743,11 +5233,6 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             {
                 let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0, |v| v.as_f32() as u32);
                 heap.set(tid, fid, Val::num((cur | (add_flags as u32)) as f32));
-            }
-            if row.get(10).and_then(Value::as_bool) == Some(true)
-                && let Some(fid) = excited_id
-            {
-                heap.set(tid, fid, Val::num(1.0));
             }
             if let Some(delta_er) = row.get(11).and_then(Value::as_f64)
                 && let Some(fid) = exp_res_id
@@ -4864,6 +5349,13 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 continue;
             }
             let mut v = inst.val(&pair[1]);
+            if is_tile(id)
+                && baseturfs_field_id == Some(field)
+                && !pad_baseturfs_prefix.is_empty()
+                && let Some(&(old_class, old_bt)) = old_turf_base.get(&id)
+            {
+                v = rebase_baseturfs_val(cx, &globals, old_class, old_bt, v, &pad_baseturfs_prefix, false);
+            }
             if v.tag == NUM && time_fields.contains(&field) && v.as_f32() > 0.0 {
                 v = Val::num(v.as_f32() + time_shift);
             }
@@ -5511,6 +6003,8 @@ pub(crate) struct InstallSession {
     time_shift: f32,
     origin_z: i32,
     target_z: i32,
+    pad_baseturfs_prefix: Vec<u32>,
+    pad_baseturfs_raw: Vec<u32>,
     field_actions: Vec<Option<RuleAction>>,
     list_actions: Vec<Option<(RuleAction, bool)>>,
     listen_actions: Vec<Option<RuleAction>>,
@@ -5799,6 +6293,8 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     let origin_z = doc["origin_z"].as_i64().unwrap_or(0) as i32;
     let target_z = planes[0].2;
+    let pad_baseturfs_prefix = doc_class_vec(&doc, "pad_baseturfs_prefix");
+    let pad_baseturfs_raw = doc_class_vec(&doc, "pad_baseturfs_raw");
     let time_shift = (now - doc["time"].as_f64().unwrap_or(0.0)) as f32;
     let globals = cx.vm.engine.handover.globals_map(cx);
 
@@ -5885,6 +6381,8 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         time_shift,
         origin_z,
         target_z,
+        pad_baseturfs_prefix,
+        pad_baseturfs_raw,
         field_actions: fa,
         list_actions: la,
         listen_actions: lia,
@@ -6527,11 +7025,16 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
     'commit: loop {
         match session.phase {
             SessionPhase::CommitTurfs => {
+                let baseturfs_field_id = cx.vm.string_ids("baseturfs").first().copied();
                 while session.cursor < session.turfs.len() {
                     let (i, id, class) = session.turfs[session.cursor];
                     session.cursor += 1;
                     let o = &objects[i];
                     let old_area = heap.own(id, loc_field).unwrap_or_else(Val::null);
+                    let old_class = heap.class_of(id);
+                    let old_bt = baseturfs_field_id
+                        .and_then(|fid| heap.get(id, fid))
+                        .unwrap_or_else(Val::null);
                     let mut area_value = Val::null();
                     for pair in o[3].as_array().unwrap_or(&empty) {
                         if inst.field(&pair[0]) == Some(loc_field) {
@@ -6585,6 +7088,17 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             continue;
                         }
                         let mut v = inst.val(&pair[1]);
+                        if baseturfs_field_id == Some(field) && !session.pad_baseturfs_prefix.is_empty() {
+                            v = rebase_baseturfs_val(
+                                cx,
+                                &globals,
+                                old_class,
+                                old_bt,
+                                v,
+                                &session.pad_baseturfs_prefix,
+                                false,
+                            );
+                        }
                         if v.tag == NUM && time_fields.contains(&field) && v.as_f32() > 0.0 {
                             v = Val::num(v.as_f32() + time_shift);
                         }
@@ -6773,7 +7287,6 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                                 let light_color_id = cx.vm.string_ids("light_color").first().copied();
                                 let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
                                 let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-                                let excited_id = cx.vm.string_ids("excited").first().copied();
                                 let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
                                 while session.cursor < nd_rows.len() {
                                     let row = &nd_rows[session.cursor];
@@ -6850,7 +7363,16 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                                         && !bt_val.is_null()
                                         && let Some(btid) = baseturfs_id
                                     {
-                                        let nb = inst.decode_coa_val(bt_val);
+                                        let old_bt = heap.get(tid, btid).unwrap_or_else(Val::null);
+                                        let nb = rebase_baseturfs_val(
+                                            cx,
+                                            &globals,
+                                            heap.class_of(tid),
+                                            old_bt,
+                                            inst.decode_coa_val(bt_val),
+                                            &session.pad_baseturfs_raw,
+                                            true,
+                                        );
                                         if nb.tag != 0 {
                                             heap.set(tid, btid, nb);
                                         }
@@ -6922,11 +7444,6 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                                     {
                                         let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0, |v| v.as_f32() as u32);
                                         heap.set(tid, fid, Val::num((cur | (add_flags as u32)) as f32));
-                                    }
-                                    if row.get(10).and_then(Value::as_bool) == Some(true)
-                                        && let Some(fid) = excited_id
-                                    {
-                                        heap.set(tid, fid, Val::num(1.0));
                                     }
                                     if let Some(delta_er) = row.get(11).and_then(Value::as_f64)
                                         && let Some(fid) = exp_res_id
