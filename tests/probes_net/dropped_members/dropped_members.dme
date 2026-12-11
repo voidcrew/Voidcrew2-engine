@@ -1,0 +1,53 @@
+// What does a server send when a client reports appearances dropped (0x0073) and the turfs
+// that use them are named again? Played by tests/probes_net/check_dropped_members.py.
+//
+// Four marked turfs stand in a row, each with a turf appearance of its own ("turf a".."turf d")
+// that lists one overlay of its own (icon_state "member a".."member d"). The scripted client
+// first jumps far away and back without reporting anything (`?jump=X`), then reports some of
+// those appearances dropped, walks away until the row has left its map, and walks back, so
+// the server names the four turf appearances again each time.
+
+/world
+	name = "Dropped members"
+	maxx = 80
+	maxy = 9
+	maxz = 1
+	view = 2
+	mob = /mob/player
+	turf = /turf/plain
+	fps = 20
+
+/world/New()
+	..()
+	for (var/tx in 10 to 13)
+		new /turf/marked(locate(tx, 5, 1))
+
+/turf/plain
+	icon = 'tile.dmi'
+	name = "plain"
+
+/turf/marked
+	icon = 'tile.dmi'
+
+/turf/marked/New()
+	..()
+	var/kind = ascii2text(87 + x) // "a" at x = 10
+	name = "turf [kind]"
+	var/image/member = image(icon = 'tile.dmi', icon_state = "member [kind]")
+	member.pixel_x = 8
+	overlays += member
+
+/mob/player
+	icon = 'tile.dmi'
+	name = "player"
+
+/mob/player/Login()
+	..()
+	loc = locate(12, 5, 1)
+	world.log << "PROBE: login at [x],[y]"
+
+/client/Topic(href, href_list[])
+	..()
+	if (href_list["jump"])
+		mob.loc = locate(text2num(href_list["jump"]), 5, 1)
+		world.log << "PROBE: jumped to [mob.x],[mob.y]"

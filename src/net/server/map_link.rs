@@ -337,9 +337,24 @@ impl MapLink {
         needed.push(world.client_appid);
         needed.sort_unstable();
         needed.dedup();
+        // The turfs of the cells the grid is about to name go out whole (`ensure_turf_look`);
+        // for a client that has reported nothing this is the same loop as before.
+        let turfs: HashSet<u32> = if self.drops_reported {
+            let cells = world.cache_gain(x, y, viewport, (u16::MAX, u16::MAX));
+            world.cell_appids(&cells, z).0.into_iter().collect()
+        } else {
+            HashSet::new()
+        };
+        let mut whole = HashMap::new();
         for id in needed {
-            self.ensure_appid(world, id);
+            if turfs.contains(&id) {
+                self.ensure_turf_look(&world.appearances, id, &mut whole);
+            } else {
+                self.ensure_appid(world, id);
+            }
         }
+        self.trace_turfs_again();
+        self.note_map_frame();
         // The client is already in the world; send the new viewport rather than
         // waiting for it to move again. A direction-only change still needs the
         // world state so the sprite turns.
@@ -347,6 +362,9 @@ impl MapLink {
             self.send(S2C_BOUNDS, &bounds);
         }
         self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, viewport));
+        if self.trace.is_some() {
+            self.trace_named_cells(world, world.cache_gain(x, y, viewport, (u16::MAX, u16::MAX)), z);
+        }
         let mut bound = std::mem::take(&mut self.areas_bound);
         let area_grid = world.turf_grid_body_bound(x, y, z, viewport, &mut bound);
         self.areas_bound = bound;
@@ -455,6 +473,7 @@ impl MapLink {
                 if oz == z && (ox, oy, z, w, h) != (oox, ooy, oz, ow, oh) {
                     let mut cells = Vec::new();
                     let mut bindings = Vec::new();
+                    let mut whole = HashMap::new();
                     for cy in oy..oy.saturating_add(h).min(world.height) {
                         for cx in ox..ox.saturating_add(w).min(world.width) {
                             let was_in = cx >= oox
@@ -471,7 +490,7 @@ impl MapLink {
                                 + u32::from(cx);
                             let appid = world.turf_appid(cx, cy, z);
                             let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
-                            self.ensure_appid(world, appid);
+                            self.ensure_turf_look(&world.appearances, appid, &mut whole);
                             if area != 0xffff
                                 && self.areas_bound.insert(area)
                                 && let Some(area_appid) = world.area_appids.get(area)
@@ -482,6 +501,8 @@ impl MapLink {
                             cells.push((cell, appid, area));
                         }
                     }
+                    self.trace_turfs_again();
+                    self.note_map_frame();
                     for body in WireWorld::cell_refresh_bodies(&cells, &bindings) {
                         self.send(S2C_CELL_REFRESH, &body);
                     }
@@ -499,9 +520,12 @@ impl MapLink {
         // active terrain animations at their new flat cell IDs.
         let cells = world.cache_gain(x, y, viewport, (u16::MAX, u16::MAX));
         let (turfs, areas) = world.cell_appids(&cells, z);
+        let mut whole = HashMap::new();
         for id in turfs {
-            self.ensure_appid(world, id);
+            self.ensure_turf_look(&world.appearances, id, &mut whole);
         }
+        self.trace_turfs_again();
+        self.note_map_frame();
         self.send(S2C_MAPGRID_RESIZE, &world.map_grid_body_with(x, y, z, viewport));
         for id in areas {
             self.ensure_appid(world, id);
@@ -555,6 +579,7 @@ impl MapLink {
             // Recycled numeric IDs need their new body even when the ID did not change.
             self.ensure_appid(world, appid);
             if previous == Some((appid, area)) && self.cache == self.vis_cache_seen { continue; }
+            self.ensure_cell_look(&world.appearances, appid);
             if let Some(area_appid) = world.area_appids.get(area)
                 && self.areas_bound.insert(area)
             {

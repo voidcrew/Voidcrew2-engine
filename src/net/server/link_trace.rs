@@ -59,6 +59,39 @@ fn topic_type(href: &str) -> &'static str {
     ].into_iter().find_map(|(field, label)| (Some(field) == kind).then_some(label)).unwrap_or("other")
 }
 
+/// What the client of a traced link holds of the appearances it was sent, as far as the
+/// engine can know: the body last sent under each id (as a hash), less what the client
+/// reported dropped (`0x0073`). The link's own `sent_appids` is not consulted, so a
+/// disagreement between the two shows.
+#[derive(Default)]
+struct ClientLooks {
+    sent: HashMap<u32, u64>,
+    dropped: HashSet<u32>,
+}
+
+/// Totals for one naming of map cells to the client.
+#[derive(Default)]
+pub(super) struct NamedLooks {
+    cells: usize,
+    members: usize,
+    faults: usize,
+    // With `RUSTYOND_LINK_TRACE_LOOKS`: each cell and the turf appearance named for it.
+    named: String,
+}
+
+fn body_hash(body: &[u8]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    body.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// FNV-1a of an icon state name. The trace prints numbers only; a reader who knows the
+/// candidate names can hash them the same way.
+fn state_hash(state: &str) -> u32 {
+    state.bytes().fold(0x811c_9dc5u32, |hash, byte| (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193))
+}
+
 pub(super) struct LinkTrace {
     file: Option<File>,
     // Constructor-time skin commands can be released ahead of other UI.
@@ -66,13 +99,18 @@ pub(super) struct LinkTrace {
     held: HashMap<u16, VecDeque<String>>,
     plane_masters: HashSet<u32>,
     last_queued_end: u64,
+    client: ClientLooks,
+    // `RUSTYOND_LINK_TRACE_LOOKS`: also print every appearance sent and every cell named.
+    looks_detail: bool,
 }
 
 impl LinkTrace {
     pub(super) fn open(dir: &Path, connection: u64) -> io::Result<Self> {
         let name = format!("link-{}-{}-{connection}.log", unix_us(), std::process::id());
         let file = OpenOptions::new().write(true).create_new(true).open(dir.join(name))?;
-        let mut trace = Self { file: Some(file), held: HashMap::new(), plane_masters: HashSet::new(), last_queued_end: 0 };
+        let mut trace = Self { file: Some(file), held: HashMap::new(), plane_masters: HashSet::new(), last_queued_end: 0,
+            client: ClientLooks::default(),
+            looks_detail: std::env::var_os("RUSTYOND_LINK_TRACE_LOOKS").is_some_and(|v| !v.is_empty()) };
         trace.line("open", "");
         Ok(trace)
     }
@@ -89,6 +127,93 @@ impl LinkTrace {
         self.line("world_reboot", "");
         self.held.clear();
         self.plane_masters.clear();
+        self.client = ClientLooks::default();
+    }
+
+    /// A `0x0073`: the client dropped `ids`. `lacking` counts those not sent again yet.
+    pub(super) fn appearances_dropped(&mut self, ids: &[u8]) {
+        if self.file.is_none() { return; }
+        for id in ids.chunks_exact(4).filter_map(le32) {
+            self.client.sent.remove(&id);
+            self.client.dropped.insert(id);
+        }
+        self.line("appearance_dropped", &format!("ids={} lacking={}", ids.len() / 4, self.client.dropped.len()));
+        if self.looks_detail { self.id_list("appearance_dropped_ids", ids); }
+    }
+
+    fn id_list(&mut self, stage: &'static str, ids: &[u8]) {
+        let list = ids.chunks_exact(4).filter_map(le32).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        self.line(stage, &format!("ids={list}"));
+    }
+
+    /// A `0x000c`/`0x0023`: the client asked for these appearance bodies.
+    pub(super) fn appearances_requested(&mut self, ids: &[u8]) {
+        if self.file.is_none() { return; }
+        self.line("appearance_request", &format!("ids={}", ids.len() / 4));
+        if self.looks_detail { self.id_list("appearance_request_ids", ids); }
+    }
+
+    /// Why the client cannot draw appearance `id` as the engine now has it, if it cannot.
+    fn fault(&self, looks: &Looks, id: u32) -> Option<&'static str> {
+        if self.client.dropped.contains(&id) { return Some("dropped"); }
+        // Without a body there is nothing the engine could have sent.
+        let body = looks.get(&id)?;
+        match self.client.sent.get(&id) {
+            None => Some("unsent"),
+            Some(sent) if *sent != body_hash(body) => Some("outdated"),
+            Some(_) => None,
+        }
+    }
+
+    /// A map cell was just named to the client. Count its turf appearance and each overlay
+    /// or underlay of it, and report those the client cannot draw as the engine has them:
+    /// dropped by the client and not sent again, never sent, or sent with another body.
+    pub(super) fn named_cell(&mut self, looks: &Looks, cell: &str, turf: u32, sum: &mut NamedLooks) {
+        if self.file.is_none() { return; }
+        sum.cells += 1;
+        if self.looks_detail {
+            if !sum.named.is_empty() { sum.named.push(' '); }
+            sum.named.push_str(&format!("{cell}:{turf}"));
+        }
+        if turf == 0xffff { return; }
+        if let Some(why) = self.fault(looks, turf) {
+            sum.faults += 1;
+            self.line("look_fault", &format!("cell={cell} turf_appearance={turf} why={why}"));
+        }
+        let Some(body) = looks.get(&turf) else { return };
+        for member in crate::net::appearance::referenced_appids(body) {
+            sum.members += 1;
+            if let Some(why) = self.fault(looks, member) {
+                sum.faults += 1;
+                self.line("look_fault", &format!("cell={cell} turf_appearance={turf} member={member} why={why}"));
+            }
+        }
+    }
+
+    /// The totals of one naming; `always` is false for a single changed cell, which is
+    /// only worth a line when something is wrong with it.
+    pub(super) fn named(&mut self, sum: &NamedLooks, always: bool) {
+        if always || sum.faults != 0 || self.looks_detail {
+            self.line("looks_named", &format!("cells={} members={} faults={}{}{}", sum.cells, sum.members, sum.faults,
+                if sum.named.is_empty() { "" } else { " named=" }, sum.named));
+        }
+    }
+
+    /// With `RUSTYOND_LINK_TRACE_LOOKS`: the drawing fields and members of a sent appearance.
+    fn look_sent(&mut self, id: u32, body: &[u8]) {
+        use crate::net::appearance::{referenced_appids, wide_verb_ids, AppearanceRecord};
+        let wide = wide_verb_ids();
+        let Some(head) = AppearanceRecord::decode_head(body, wide) else {
+            self.line("look", &format!("id={id} bytes={} unread=1", body.len()));
+            return;
+        };
+        let vars = AppearanceRecord::decode(body, wide).map(|record| (record.vars.pixel, record.vars.plane));
+        let vars_read = u8::from(vars.is_some());
+        let (pixel, plane) = vars.unwrap_or(([0; 4], 0));
+        let members = referenced_appids(body).iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        self.line("look", &format!(
+            "id={id} bytes={} icon={} state={} dir={} layer={} vars={vars_read} plane={plane} pixel={},{} members={members}",
+            body.len(), head.icon, state_hash(&head.icon_state), head.dir, head.layer, pixel[0], pixel[1]));
     }
 
     pub(super) fn topic(&mut self, href: &str, early: bool) {
@@ -182,6 +307,23 @@ impl LinkTrace {
 
     pub(super) fn frame(&mut self, typ: u16, body: &[u8], size: Option<usize>, queue_end: Option<u64>) {
         if self.file.is_none() { return; }
+        if typ == S2C_APPEARANCE && let Some(id) = body.get(..4).and_then(le32) {
+            // A body that names a member the client does not hold arrives incomplete.
+            for member in crate::net::appearance::referenced_appids(body) {
+                if member == id || member == 0xffff || member == u32::MAX { continue; }
+                let why = if self.client.dropped.contains(&member) {
+                    "dropped"
+                } else if !self.client.sent.contains_key(&member) {
+                    "unsent"
+                } else {
+                    continue;
+                };
+                self.line("look_sent_fault", &format!("id={id} member={member} why={why}"));
+            }
+            self.client.dropped.remove(&id);
+            self.client.sent.insert(id, body_hash(body));
+            if self.looks_detail { self.look_sent(id, body); }
+        }
         if let Some(detail) = self.describe(typ, body, size) {
             if let Some(end) = queue_end {
                 self.last_queued_end = end;
@@ -207,6 +349,12 @@ impl LinkTrace {
     }
 }
 
+/// A map cell and the turf appearance named for it, as `looks_named` prints them: `x,y,z:id`.
+fn cell_words(world: &WireWorld, cell: u32, turf: u32) -> String {
+    let (width, height) = (u32::from(world.width).max(1), u32::from(world.height).max(1));
+    format!("{},{},{}:{turf}", cell % width, cell / width % height, cell / width / height)
+}
+
 /// A view as the trace prints it: size, margins, centre, mob and eye ids. Numbers only.
 pub(super) fn view_words(view: Option<&ClientView>) -> String {
     view.map_or_else(|| "none".to_owned(), |v| format!(
@@ -225,6 +373,52 @@ pub(super) fn bounds_words(told: Option<&[u8; 20]>) -> String {
 }
 
 impl MapLink {
+    /// Trace only: map cells were just named to the client. Check each turf appearance and
+    /// its overlays against what the client holds (`LinkTrace::named_cell`).
+    pub(super) fn trace_named_cells(&mut self, world: &WireWorld, cells: impl IntoIterator<Item = (u16, u16)>, z: u16) {
+        let Some(trace) = &mut self.trace else { return };
+        let mut sum = NamedLooks::default();
+        for (x, y) in cells {
+            trace.named_cell(&world.appearances, &format!("{x},{y},{z}"), world.turf_appid(x, y, z), &mut sum);
+        }
+        trace.named(&sum, true);
+    }
+
+    /// Trace only: one cell (by its grid index) was given a new turf appearance.
+    pub(super) fn trace_named_cell(&mut self, looks: &Looks, cell: u32, appid: u32) {
+        let Some(trace) = &mut self.trace else { return };
+        let mut sum = NamedLooks::default();
+        trace.named_cell(looks, &format!("#{cell}"), appid, &mut sum);
+        trace.named(&sum, false);
+    }
+
+    /// Trace only: `looks_again turfs=N` when a map frame named N turf appearances the
+    /// client held and `ensure_turf_look` sent them again, with what they list, because the
+    /// client had dropped something they list.
+    pub(super) fn trace_turfs_again(&mut self) {
+        let again = std::mem::take(&mut self.turfs_again);
+        if again > 0 && let Some(trace) = &mut self.trace {
+            trace.line("looks_again", &format!("turfs={again}"));
+        }
+    }
+
+    /// Trace only: after a report from the client, `cells` of its map cache name a turf
+    /// appearance it is counted as not holding whole. `stage` says what `repair_screen`
+    /// did: sent `looks` bodies and named the cells again (`looks_repaired`), left them
+    /// because the repair is switched off (`looks_unrepaired`,
+    /// `RUSTYOND_DEBUG_MISSED_LOOKS=stock`), or is holding the answer
+    /// (`looks_repair_held`, `RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS`).
+    pub(super) fn trace_repaired(&mut self, world: &WireWorld, stage: &'static str, looks: usize,
+        cells: &[(u32, u32, u32)], bytes: usize) {
+        let Some(trace) = &mut self.trace else { return };
+        let mut named = String::new();
+        if trace.looks_detail && !cells.is_empty() {
+            named.push_str(" named=");
+            named.push_str(&cells.iter().map(|&(cell, turf, _)| cell_words(world, cell, turf)).collect::<Vec<_>>().join(" "));
+        }
+        trace.line(stage, &format!("looks={looks} cells={} bytes={bytes}{named}", cells.len()));
+    }
+
     pub(super) fn trace_world(&mut self, stage: &'static str) {
         self.trace_note(stage, String::new);
     }
@@ -336,6 +530,61 @@ mod tests {
             "queued area_grid", "queued worldstate", "world_burst_end",
             "winget_reply control=mapwindow;other request=7 bytes=14", "topic ready", "topic other", "socket_written through=",
             "queued plane_master_appearance", "queued hud plane_master_placements=1", "queued hud plane_master_placements=0",
+        ] {
+            rest = rest.split_once(event).unwrap_or_else(|| panic!("missing {event} in {text}")).1;
+        }
+    }
+
+    #[test]
+    fn named_cells_are_checked_against_what_the_client_holds() {
+        let dir = std::env::temp_dir().join(format!("rustyond-link-looks-{}-{}", std::process::id(), unix_us()));
+        std::fs::create_dir(&dir).unwrap();
+        let body = |id: u32, state: &str, overlays: Vec<u32>| {
+            let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+            record.id = id;
+            record.icon_state = state.to_string();
+            record.overlays = overlays;
+            record.encode([32; 2])
+        };
+        let (turf, changed, dropped, unsent, held) = (70u32, 71u32, 72u32, 73u32, 74u32);
+        let mut rows = std::collections::BTreeMap::new();
+        for (id, state) in [(changed, "first"), (dropped, "dropped"), (unsent, "unsent"), (held, "held")] {
+            rows.insert(id, body(id, state, vec![]));
+        }
+        rows.insert(turf, body(turf, "turf", vec![changed, dropped, unsent, held]));
+        let mut trace = LinkTrace::open(&dir, 1).unwrap();
+        for id in [changed, dropped, held, turf] {
+            trace.frame(S2C_APPEARANCE, &rows[&id], None, Some(0));
+        }
+        trace.appearances_dropped(&dropped.to_le_bytes());
+        // The engine gave one member another body without sending it again.
+        rows.insert(changed, body(changed, "second", vec![]));
+        let looks = Looks::from(rows);
+        let mut sum = NamedLooks::default();
+        trace.named_cell(&looks, "4,5,6", turf, &mut sum);
+        trace.named(&sum, true);
+        // Sent again, the dropped member is no longer a fault.
+        trace.frame(S2C_APPEARANCE, looks.get(&dropped).unwrap(), None, Some(0));
+        let mut again = NamedLooks::default();
+        trace.named_cell(&looks, "4,5,6", turf, &mut again);
+        trace.named(&again, true);
+        drop(trace);
+
+        let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let mut rest = text.as_str();
+        for event in [
+            "look_sent_fault id=70 member=73 why=unsent",
+            "appearance_dropped ids=1 lacking=1",
+            "look_fault cell=4,5,6 turf_appearance=70 member=71 why=outdated",
+            "look_fault cell=4,5,6 turf_appearance=70 member=72 why=dropped",
+            "look_fault cell=4,5,6 turf_appearance=70 member=73 why=unsent",
+            "looks_named cells=1 members=4 faults=3",
+            "look_fault cell=4,5,6 turf_appearance=70 member=71 why=outdated",
+            "look_fault cell=4,5,6 turf_appearance=70 member=73 why=unsent",
+            "looks_named cells=1 members=4 faults=2",
         ] {
             rest = rest.split_once(event).unwrap_or_else(|| panic!("missing {event} in {text}")).1;
         }

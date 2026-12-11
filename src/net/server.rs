@@ -137,6 +137,58 @@ fn wire_log_enabled() -> bool {
     crate::net::trace("net")
 }
 
+/// `RUSTYOND_DEBUG_DROP_DELAY_MS`: forget the appearances of a client's `0x0073` only this
+/// long after it arrives. The engine then names appearances the client has already freed,
+/// which is what happens for a moment when such a report and a map burst cross on the wire:
+/// the switch makes that moment last, so the client's reaction can be watched. Debug only.
+fn debug_drop_delay() -> Option<Duration> {
+    static DELAY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        std::env::var("RUSTYOND_DEBUG_DROP_DELAY_MS").ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|ms| *ms > 0)
+            .map(Duration::from_millis)
+    })
+}
+
+/// What to do for a client that has dropped an appearance which the turf of a map cell
+/// needs, its own or one it lists: after each of the client's reports
+/// (`MapLink::repair_screen`), and when a map frame names the cell
+/// (`MapLink::ensure_turf_look`).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum MissedLooks {
+    /// Nothing in either case, as DD does.
+    Stock,
+    /// Send the turf's appearance again after what it lists; after a report, without
+    /// naming the cells again.
+    Resend,
+    /// After a report also name again the map cells that show it (the default).
+    Repair,
+}
+
+/// `RUSTYOND_DEBUG_MISSED_LOOKS=stock|resend`: see `MissedLooks`. Debug only: for watching
+/// what a client draws under each rule with one build.
+fn missed_looks() -> MissedLooks {
+    static MODE: std::sync::OnceLock<MissedLooks> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("RUSTYOND_DEBUG_MISSED_LOOKS").as_deref() {
+        Ok("stock") => MissedLooks::Stock,
+        Ok("resend") => MissedLooks::Resend,
+        _ => MissedLooks::Repair,
+    })
+}
+
+/// `RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS`: let `MapLink::repair_screen` answer a report only
+/// this long after it arrives. A real client can then be pictured drawing a turf without
+/// its overlay and, on the same visit, drawing it whole once the answer arrives. Debug only.
+fn missed_looks_delay_ms() -> u32 {
+    static DELAY: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *DELAY.get_or_init(|| {
+        std::env::var("RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS").ok()
+            .and_then(|value| value.parse::<u32>().ok())
+            .unwrap_or(0)
+    })
+}
+
 mod capture;
 mod ui_trace;
 mod link_trace;
@@ -990,6 +1042,26 @@ struct MapLink {
     /// can be replaced after login, and a viewport can move outside the cache
     /// footprint the snapshot was built around; both need fresh `0x0026`s.
     sent_appids: HashSet<u32>,
+    /// The link's age in milliseconds at the start of the current map tick.
+    tick_age_ms: u32,
+    /// The client has reported an appearance dropped (`0x0073`) at least once. A real
+    /// client does within seconds; a scripted one never does, and then `ensure_turf_look`
+    /// has nothing to check.
+    drops_reported: bool,
+    /// A `0x0073` has arrived since `repair_screen` last went over the map cache.
+    screen_stale: bool,
+    /// Appearances `repair_screen` has sent again since a map frame last named cells for
+    /// another reason. Until the next such frame a report of one of them is not a reason
+    /// to answer again: the report was written before the answer arrived, and a client that
+    /// kept reporting what it was just sent could otherwise be answered in a loop.
+    screen_repaired: HashSet<u32>,
+    /// Trace only: turf appearances `ensure_turf_look` sent again since the last trace line.
+    turfs_again: u32,
+    /// `RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS` only: the link age at which `repair_screen`
+    /// may answer the reports it is holding.
+    screen_due: Option<u32>,
+    /// `RUSTYOND_DEBUG_DROP_DELAY_MS` only: `0x0073` id lists waiting to be applied.
+    held_drops: VecDeque<(Instant, Vec<u8>)>,
     /// Live `/client/mob` identity last published with `0x0009`. The boot
     /// snapshot's player body is only a placeholder until the VM creates the
     /// real mob, so name/verb refreshes must follow `client.mob` changes.
@@ -1257,6 +1329,13 @@ impl MapLink {
             self_bare_pending: false,
             areas_bound: HashSet::new(),
             sent_appids: HashSet::new(),
+            tick_age_ms: 0,
+            drops_reported: false,
+            turfs_again: 0,
+            screen_stale: false,
+            screen_repaired: HashSet::new(),
+            screen_due: None,
+            held_drops: VecDeque::new(),
             identity_mob: None,
             identity_appid: None,
             identity_body: None,
@@ -1572,6 +1651,210 @@ impl MapLink {
         self.ensure_look(&world.appearances, appid);
     }
 
+    /// `RUSTYOND_DEBUG_DROP_DELAY_MS` only: forget the appearances of each held `0x0073`
+    /// whose delay has passed.
+    fn apply_held_drops(&mut self, now: Instant) {
+        while self.held_drops.front().is_some_and(|(due, _)| *due <= now) {
+            let Some((_, ids)) = self.held_drops.pop_front() else { break };
+            self.client_dropped(&ids);
+            self.trace_here("appearance_dropped_applied", |_| format!("ids={}", ids.len() / 4));
+        }
+    }
+
+    /// The client says it dropped these appearances (`0x0073`, a list of u32 ids). Each is
+    /// sent again the next time it is named, on its own or as an overlay or underlay; what
+    /// the map on its screen needs of them is sent again at the next map tick
+    /// (`repair_screen`).
+    fn client_dropped(&mut self, ids: &[u8]) {
+        if ids.len() >= 4 {
+            self.drops_reported = true;
+            self.screen_stale = true;
+        }
+        for appid in ids.chunks_exact(4).filter_map(le32) {
+            self.sent_appids.remove(&appid);
+        }
+    }
+
+    /// After a report from the client (`0x0073`): make whole again what the map on its
+    /// screen shows.
+    ///
+    /// A real client drops appearances it has not used for a few map loads, and reports
+    /// them only after the next frames it reads. A turf appearance in those frames is built
+    /// without each overlay or underlay it lists that the client had dropped by then, and
+    /// the client draws the turf so, a quarter of its ground missing, for as long as it
+    /// keeps that appearance: DD sends an appearance only when the client lacks that
+    /// appearance itself, so nothing ever corrects it. Once the report is in, the link's
+    /// books show it: a cell of the map cache names a turf appearance that the client is
+    /// counted as not holding, or that lists one it is counted as not holding. Each such
+    /// turf appearance goes out again after what it lists that is not held, and its cells
+    /// are named again (`0x00f1`): the frames of a first sight. Every tile seen drawn
+    /// without a quarter was such a cell when it was pictured.
+    ///
+    /// Most such cells still draw whole, since the client reports an appearance dropped
+    /// while cells built with it keep it; the answer is the same for all of them, because
+    /// the reports do not tell the two apart.
+    ///
+    /// The client writes some reports before an answer reaches it, so they list what the
+    /// answer has just sent. An appearance sent by an answer therefore counts as held here
+    /// until the next map frame sent for another reason (`screen_repaired`); a cell is
+    /// answered again only when it lacks something no answer has sent since that frame.
+    fn repair_screen(&mut self, world: &WireWorld) {
+        if !self.screen_stale {
+            return;
+        }
+        if !self.sent_refresh {
+            self.screen_stale = false;
+            return;
+        }
+        let delay = missed_looks_delay_ms();
+        let now = self.tick_age_ms;
+        if delay > 0 && missed_looks() != MissedLooks::Stock {
+            match self.screen_due {
+                None => {
+                    self.screen_due = Some(now.wrapping_add(delay));
+                    let cells = self.cells_lacking(world);
+                    self.trace_repaired(world, "looks_repair_held", 0, &cells, 0);
+                    return;
+                }
+                Some(due) if now.wrapping_sub(due) >= u32::MAX / 2 => return,
+                Some(_) => self.screen_due = None,
+            }
+        }
+        self.screen_stale = false;
+        let cells = self.cells_lacking(world);
+        if cells.is_empty() {
+            return;
+        }
+        if missed_looks() == MissedLooks::Stock {
+            self.trace_repaired(world, "looks_unrepaired", 0, &cells, 0);
+            return;
+        }
+        let before = self.out.len();
+        let mut whole = HashMap::new();
+        let mut named = Vec::with_capacity(cells.len());
+        for &(cell, appid, area) in &cells {
+            if self.ensure_whole(&world.appearances, appid, &mut whole, 0) {
+                named.push((cell, appid, area));
+            }
+        }
+        let looks = whole.values().filter(|sent| **sent).count();
+        self.screen_repaired.extend(whole.iter().filter(|(_, sent)| **sent).map(|(appid, _)| *appid));
+        if missed_looks() == MissedLooks::Repair {
+            for body in WireWorld::cell_refresh_bodies(&named, &[]) {
+                self.send(S2C_CELL_REFRESH, &body);
+            }
+        }
+        let bytes = self.out.len().saturating_sub(before);
+        self.trace_repaired(world, "looks_repaired", looks, &named, bytes);
+    }
+
+    /// The cells of the map cache whose turf appearance the client is counted as not
+    /// holding whole (`look_lacking`), as `0x00f1` records: (flat cell, turf appearance,
+    /// area).
+    fn cells_lacking(&self, world: &WireWorld) -> Vec<(u32, u32, u32)> {
+        let mut cells = Vec::new();
+        let mut lacking = HashMap::new();
+        if let Some((ox, oy, z, w, h)) = self.cache {
+            for y in oy..oy.saturating_add(h).min(world.height) {
+                for x in ox..ox.saturating_add(w).min(world.width) {
+                    let appid = world.turf_appid(x, y, z);
+                    if self.look_lacking(&world.appearances, appid, &mut lacking, 0) {
+                        let cell = (u32::from(z) * u32::from(world.height) + u32::from(y)) * u32::from(world.width)
+                            + u32::from(x);
+                        let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
+                        cells.push((cell, appid, area));
+                    }
+                }
+            }
+        }
+        cells
+    }
+
+    /// Whether the client is counted as not holding `appid` or an appearance it lists, to
+    /// any depth; what `repair_screen` has sent since the last map frame counts as held.
+    /// `lacking` remembers the answers of one pass.
+    fn look_lacking(&self, looks: &Looks, appid: u32, lacking: &mut HashMap<u32, bool>, depth: u8) -> bool {
+        if appid == 0xffff {
+            return false;
+        }
+        if let Some(known) = lacking.get(&appid) {
+            return *known;
+        }
+        let Some(body) = looks.get(&appid) else { return false };
+        let mut lacks = !self.sent_appids.contains(&appid) && !self.screen_repaired.contains(&appid);
+        // Appearances nest a level or two; the limit only guards against a loop.
+        if !lacks && depth < 8 {
+            lacks = referenced_appids(body).iter()
+                .any(|child| *child != appid && self.look_lacking(looks, *child, lacking, depth + 1));
+        }
+        lacking.insert(appid, lacks);
+        lacks
+    }
+
+    /// Publish the appearance of a turf that a map frame is about to name.
+    ///
+    /// DD sends an appearance when the client lacks that appearance, and so does
+    /// `ensure_look`. A turf on the map is kept to the rule of `repair_screen` as well: no
+    /// cell names a turf appearance while the client is counted as not holding one that it
+    /// lists. So when the link counts the turf's appearance as held and one it lists, at
+    /// any depth, as not held, what is not held goes out and then each body that lists it,
+    /// as on a first sight. DD sends nothing then.
+    ///
+    /// `whole` is the memory of one pass over the cells of a frame: which appearances were
+    /// looked at, and whether their body went out.
+    fn ensure_turf_look(&mut self, looks: &Looks, appid: u32, whole: &mut HashMap<u32, bool>) {
+        if !self.drops_reported || missed_looks() == MissedLooks::Stock {
+            self.ensure_look(looks, appid);
+            return;
+        }
+        let held = self.sent_appids.contains(&appid) && !whole.contains_key(&appid);
+        if self.ensure_whole(looks, appid, whole, 0) && held {
+            self.turfs_again += 1;
+        }
+    }
+
+    /// `ensure_turf_look` for a frame that names one cell.
+    fn ensure_cell_look(&mut self, looks: &Looks, appid: u32) {
+        self.ensure_turf_look(looks, appid, &mut HashMap::new());
+        self.trace_turfs_again();
+    }
+
+    /// A map frame is naming cells for a reason of its own: what `repair_screen` sent
+    /// before it may be sent again after it.
+    fn note_map_frame(&mut self) {
+        self.screen_repaired.clear();
+    }
+
+    /// Send `appid` unless the client holds it whole: its own body and every appearance it
+    /// lists, to any depth. Returns whether its body went out (now or earlier in this pass).
+    fn ensure_whole(&mut self, looks: &Looks, appid: u32, whole: &mut HashMap<u32, bool>, depth: u8) -> bool {
+        if appid == 0xffff {
+            return false;
+        }
+        if let Some(sent) = whole.get(&appid) {
+            return *sent;
+        }
+        let Some(body) = looks.get(&appid) else { return false };
+        let (children, verbs) = referenced_appids_and_verbs(body);
+        let mut listed_sent = false;
+        // Appearances nest a level or two; the limit only guards against a loop.
+        if depth < 8 {
+            for child in children {
+                if child != appid {
+                    listed_sent |= self.ensure_whole(looks, child, whole, depth + 1);
+                }
+            }
+        }
+        let send = listed_sent || !self.sent_appids.contains(&appid);
+        if send {
+            self.ensure_verbs(&verbs);
+            self.send(S2C_APPEARANCE, body);
+            self.sent_appids.insert(appid);
+        }
+        whole.insert(appid, send);
+        send
+    }
+
     fn ensure_look(&mut self, looks: &Looks, appid: u32) {
         if appid == 0xffff || self.sent_appids.contains(&appid) {
             return;
@@ -1733,9 +2016,12 @@ impl MapLink {
         let (ox, oy, w, h) = world.cache_rect(x, y, view);
         let cells = world.cache_gain(x, y, view, (u16::MAX, u16::MAX));
         let (turfs, areas) = world.cell_appids(&cells, z);
+        let mut whole = HashMap::new();
         for id in turfs {
-            self.ensure_appid(world, id);
+            self.ensure_turf_look(&world.appearances, id, &mut whole);
         }
+        self.trace_turfs_again();
+        self.note_map_frame();
         self.send(S2C_MAPGRID, &world.map_grid_body_with(x, y, z, view));
         for id in areas {
             self.ensure_appid(world, id);
@@ -1746,6 +2032,7 @@ impl MapLink {
         self.cache = Some((ox, oy, z, w, h));
         self.cache_centre = Some((x, y, z));
         self.sync_remote_anchors(world, Some(&area_grid));
+        self.trace_named_cells(world, cells, z);
     }
 
     /// Keep the map cache around a moving eye, as DD's per-tick turf pass does:
@@ -1769,9 +2056,12 @@ impl MapLink {
         }
         let cells = world.cache_gain(x, y, view, (oox, ooy));
         let (turfs, areas) = world.cell_appids(&cells, z);
+        let mut whole = HashMap::new();
         for id in turfs {
-            self.ensure_appid(world, id);
+            self.ensure_turf_look(&world.appearances, id, &mut whole);
         }
+        self.trace_turfs_again();
+        self.note_map_frame();
         let mut bound = std::mem::take(&mut self.areas_bound);
         let (map, area_grid) = world.cache_delta_bodies(x, y, z, view, (oox, ooy), &mut bound);
         self.areas_bound = bound;
@@ -1786,6 +2076,7 @@ impl MapLink {
         if crate::net::trace("map") {
             self.log(format!("cache follows eye to ({x},{y},{z}): {} new cells", cells.len()));
         }
+        self.trace_named_cells(world, cells, z);
     }
 
     /// For a test link marked refreshed without a world burst: record the bounds that
@@ -3967,7 +4258,8 @@ impl Server {
                 + vec_bytes(&c.anim_pending) + map_bytes(&c.vis_sent)
                 + (c.sent_appids.capacity() + c.areas_bound.capacity() + c.declared_ordinals.capacity()
                     + c.anim_delivered.capacity() + c.terrain_animations_seen.capacity()
-                    + c.vis_required.capacity() + c.vis_touched.capacity()) * size_of::<u32>()
+                    + c.vis_required.capacity() + c.vis_touched.capacity()
+                    + c.screen_repaired.capacity()) * size_of::<u32>()
         }).sum();
         Some(serde_json::json!({"cells": w.total_cells(), "objects": w.objects.len(),
             "appearances": w.appearances.len(), "bytes": bytes,
@@ -4890,6 +5182,9 @@ impl Server {
                 client.trace_note("snapshot_replaced", String::new);
                 client.view_sent = None;
                 client.sent_appids.clear();
+                client.screen_repaired.clear();
+                client.screen_stale = false;
+                client.screen_due = None;
                 client.reset_records();
                 client.cache = None;
                 client.cache_centre = None;
@@ -7025,13 +7320,14 @@ impl Server {
                         self.clients[i].publish_scene(world, move |c, world| {
                             let mut cells = Vec::new();
                             let mut bindings = Vec::new();
+                            let mut whole = HashMap::new();
                             for row in bottom..top {
                                 for col in left..right {
                                     let cell = (u32::from(cz) * u32::from(world.height) + u32::from(row))
                                         * u32::from(world.width) + u32::from(col);
                                     let app = world.turf_appid(col, row, cz);
                                     let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
-                                    c.ensure_appid(world, app);
+                                    c.ensure_turf_look(&world.appearances, app, &mut whole);
                                     if area != 0xffff && c.areas_bound.insert(area)
                                         && let Some(id) = world.area_appids.get(area) {
                                         c.ensure_appid(world, id);
@@ -7040,6 +7336,7 @@ impl Server {
                                     cells.push((cell, app, area));
                                 }
                             }
+                            c.trace_turfs_again();
                             for body in WireWorld::cell_refresh_bodies(&cells, &bindings) {
                                 c.send(S2C_CELL_REFRESH, &body);
                             }
@@ -11144,14 +11441,22 @@ impl Server {
             C2S_IDLE_REPLY => { /* 0x90 answers our 0x8f */ }
             C2S_APPEARANCE_REQUEST | C2S_APPEARANCE_REQUEST_ONE => {
                 let ids = if typ == C2S_APPEARANCE_REQUEST_ONE { body.get(..4).unwrap_or(&[]) } else { body };
+                if let Some(trace) = &mut self.clients[idx].trace { trace.appearances_requested(ids); }
                 self.resend_appearances(idx, ids);
             }
             C2S_APPEARANCE_DROPPED => {
-                // The client freed these; resend each the next time it is named.
-                let limit = self.config.client_limits.max_ids_per_message;
+                // The client freed these; resend each the next time it is named. DD forgets
+                // every id listed, and so must this: an id left marked as sent is never sent
+                // again, so a turf whose appearance was forgotten would go out naming an
+                // overlay the client no longer holds, and the client draws the turf without
+                // it. The frame size bounds the list, and forgetting sends nothing, so
+                // `max_ids_per_message` (a cap on answers) does not apply.
                 let c = &mut self.clients[idx];
-                for appid in body.chunks_exact(4).take(limit).filter_map(le32) {
-                    c.sent_appids.remove(&appid);
+                if let Some(trace) = &mut c.trace { trace.appearances_dropped(body); }
+                if let Some(delay) = debug_drop_delay() {
+                    c.held_drops.push_back((Instant::now() + delay, body.to_vec()));
+                } else {
+                    c.client_dropped(body);
                 }
             }
             C2S_RESYNC_MOB => self.answer_poll(idx, Table::Mob, body.get(..4).unwrap_or(&[])),
@@ -17945,8 +18250,10 @@ mod tests {
         assert_eq!(seen, (1u32..=80).collect::<Vec<_>>());
     }
 
+    /// `0x0073` is not an id list the server answers, so `max_ids_per_message` does not cut
+    /// it: DD forgets every appearance the client says it freed.
     #[test]
-    fn appearance_dropped_respects_max_ids_per_message() {
+    fn appearance_dropped_forgets_every_listed_id() {
         let mut limits = ClientLimits::default();
         limits.max_ids_per_message = 4;
         let config = ServerConfig {
@@ -17959,7 +18266,7 @@ mod tests {
         let mut client = MockClient::login(&mut server, addr);
         let conn = server.take_logins().pop().unwrap().connection;
         assert!(server.bind_vm_client(conn, 1));
-        for id in 1u32..=8 {
+        for id in 1u32..=9 {
             server.clients[0].sent_appids.insert(id);
         }
         let mut body = Vec::new();
@@ -17967,13 +18274,247 @@ mod tests {
             body.extend_from_slice(&id.to_le_bytes());
         }
         client.send(&mut server, C2S_APPEARANCE_DROPPED, &body);
-        assert_eq!(server.clients[0].sent_appids.len(), 4);
-        for id in 1u32..=4 {
-            assert!(!server.clients[0].sent_appids.contains(&id));
+        for id in 1u32..=8 {
+            assert!(!server.clients[0].sent_appids.contains(&id), "appearance {id} is still marked as sent");
         }
-        for id in 5u32..=8 {
-            assert!(server.clients[0].sent_appids.contains(&id));
+        assert!(server.clients[0].sent_appids.contains(&9), "an appearance the client did not list was forgotten");
+    }
+
+    /// The fault a cut-off `0x0073` caused: the client frees a turf's appearance and one of
+    /// its overlays, listing them far apart. When the turf is named again its appearance
+    /// goes out again, and the overlay must go out before it (DD sends an appearance's
+    /// members first); with the overlay still marked as sent the client drew the turf
+    /// without that overlay.
+    #[test]
+    fn overlay_dropped_late_in_a_long_list_is_sent_again_with_its_turf() {
+        let mut limits = ClientLimits::default();
+        limits.max_ids_per_message = 4;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (turf, kept, dropped) = (7001u32, 7002u32, 7003u32);
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.set_appearance_body(kept, layered_body(kept, "quarter kept", vec![], vec![]));
+        world.set_appearance_body(dropped, layered_body(dropped, "quarter dropped", vec![], vec![]));
+        world.set_appearance_body(turf, layered_body(turf, "sand", vec![kept, dropped], vec![]));
+        server.set_world(world);
+        let (mut c, _peer) = loopback_client();
+        let key = 0x7373_0001;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+        let sent_ids = |server: &mut Server| -> Vec<u32> {
+            let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+            server.clients[0].out.clear();
+            appearances(&frames).into_iter().map(|(id, _)| id).collect()
+        };
+
+        let world = server.world.as_ref().unwrap();
+        server.clients[0].ensure_appid(world, turf);
+        assert_eq!(sent_ids(&mut server), vec![kept, dropped, turf]);
+
+        // The turf's appearance is first in the list; the overlay comes after more ids
+        // than `max_ids_per_message`.
+        let list: Vec<u8> = [turf, 11, 12, 13, 14, 15, 16, dropped].into_iter()
+            .flat_map(|id: u32| id.to_le_bytes())
+            .collect();
+        server.receive_command(0, C2S_APPEARANCE_DROPPED, list).unwrap();
+        assert!(!server.clients[0].intake.blocked());
+
+        let world = server.world.as_ref().unwrap();
+        server.clients[0].ensure_appid(world, turf);
+        assert_eq!(sent_ids(&mut server), vec![dropped, turf],
+            "the dropped overlay goes out again before the turf appearance that names it; the kept one does not");
+    }
+
+    /// What the real client did on the beach planet where turfs stayed drawn without
+    /// quarters of their ground: it had dropped an overlay, read a turf appearance that
+    /// lists it, built that without the overlay, and only then reported the overlay
+    /// dropped. After a report, every cell of the map cache whose turf appearance the
+    /// client is counted as not holding whole gets that appearance again, after what it
+    /// lists that is not held, and is named again.
+    #[test]
+    fn report_of_an_overlay_the_map_shows_sends_its_turfs_whole_and_names_their_cells() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let (turf, far_turf, kept, dropped, thing, plain) = (7201u32, 7202u32, 7203u32, 7204u32, 7205u32, 7206u32);
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.set_appearance_body(kept, layered_body(kept, "quarter kept", vec![], vec![]));
+        world.set_appearance_body(dropped, layered_body(dropped, "quarter dropped", vec![], vec![]));
+        world.set_appearance_body(turf, layered_body(turf, "sand", vec![kept, dropped], vec![]));
+        world.set_appearance_body(far_turf, layered_body(far_turf, "grass", vec![kept, dropped], vec![]));
+        world.set_appearance_body(thing, layered_body(thing, "thing", vec![], vec![dropped]));
+        world.set_appearance_body(plain, layered_body(plain, "rock", vec![kept], vec![]));
+        let width = u32::from(world.width);
+        let cell = |x: u32, y: u32| y * width + x;
+        // The map cache is the 5x3 cells from (2, 1). Every cell of it shows `plain`, but
+        // for two that show `turf`; `far_turf` is on a cell outside it.
+        for y in 1..4 {
+            for x in 2..7 {
+                world.set_turf_appid(cell(x, y) as usize, plain);
+            }
         }
+        for (x, y, id) in [(3, 2, turf), (5, 2, turf), (9, 2, far_turf)] {
+            world.set_turf_appid(cell(x, y) as usize, id);
+        }
+        server.set_world(world);
+        let (mut c, _peer) = loopback_client();
+        let key = 0x7373_0003;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.sent_refresh = true;
+        c.cache = Some((2, 1, 0, 5, 3));
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+        // Each appearance sent (with its id) and each cell refresh (with its number of cells).
+        let frames = |server: &mut Server| -> Vec<(u16, u32)> {
+            let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+            server.clients[0].out.clear();
+            frames.iter().filter(|(typ, _)| matches!(*typ, S2C_APPEARANCE | S2C_CELL_REFRESH))
+                .map(|(typ, body)| (*typ, if *typ == S2C_APPEARANCE { le32(body).unwrap() } else {
+                    u32::from(u16::from_le_bytes([body[0], body[1]]))
+                }))
+                .collect()
+        };
+        let name = |server: &mut Server, id: u32| {
+            let world = server.world.as_ref().unwrap();
+            server.clients[0].ensure_appid(world, id);
+        };
+        let repair = |server: &mut Server| {
+            let world = server.world.as_ref().unwrap();
+            server.clients[0].repair_screen(world);
+        };
+        let report = |server: &mut Server, ids: &[u32]| {
+            let list: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            server.receive_command(0, C2S_APPEARANCE_DROPPED, list).unwrap();
+        };
+        let look = |id: u32| (S2C_APPEARANCE, id);
+
+        for id in [plain, turf, far_turf, thing] {
+            name(&mut server, id);
+        }
+        assert_eq!(frames(&mut server), vec![look(kept), look(plain), look(dropped), look(turf), look(far_turf), look(thing)]);
+        repair(&mut server);
+        assert!(frames(&mut server).is_empty(), "without a report there is nothing to repair");
+
+        // An appearance that no cell of the map cache needs: DD's case, nothing is sent.
+        report(&mut server, &[far_turf, thing, 31, 32]);
+        repair(&mut server);
+        assert!(frames(&mut server).is_empty(), "a report of what the map does not show is not answered");
+
+        // An overlay of a turf the map shows.
+        report(&mut server, &[dropped]);
+        assert!(frames(&mut server).is_empty(), "the answer waits for the map tick");
+        assert!(!server.clients[0].sent_appids.contains(&dropped));
+        repair(&mut server);
+        assert_eq!(frames(&mut server), vec![look(dropped), look(turf), (S2C_CELL_REFRESH, 2)],
+            "the overlay once, then the turf appearance that lists it, then the two cells that show it; not the \
+             overlay the client kept, the cells whose turf does not list it, or what is outside the map cache");
+        assert!(server.clients[0].sent_appids.contains(&dropped));
+        repair(&mut server);
+        assert!(frames(&mut server).is_empty(), "a report is answered once");
+
+        // The same report again, before any map frame: it was written before the answer
+        // arrived, so nothing is sent a second time.
+        report(&mut server, &[dropped]);
+        repair(&mut server);
+        assert!(frames(&mut server).is_empty(), "what an answer sent is not answered again before a map frame");
+        // Another overlay of the same turf is a new reason, map frame or not.
+        report(&mut server, &[kept]);
+        repair(&mut server);
+        assert_eq!(frames(&mut server), vec![look(kept), look(plain), look(dropped), look(turf), (S2C_CELL_REFRESH, 15)],
+            "both overlays are counted as dropped now, and every cell of the cache shows a turf that lists one");
+        report(&mut server, &[kept, dropped, turf, plain]);
+        repair(&mut server);
+        assert!(frames(&mut server).is_empty(), "all of it was sent by an answer since the last map frame");
+
+        // After a map frame sent for another reason those reports count: the client is
+        // sent everything it listed that the map shows.
+        server.clients[0].note_map_frame();
+        report(&mut server, &[31]);
+        repair(&mut server);
+        assert_eq!(frames(&mut server), vec![look(kept), look(plain), look(dropped), look(turf), (S2C_CELL_REFRESH, 15)]);
+
+        // The turf's own appearance reported dropped while the map shows it.
+        server.clients[0].note_map_frame();
+        report(&mut server, &[turf]);
+        repair(&mut server);
+        assert_eq!(frames(&mut server), vec![look(turf), (S2C_CELL_REFRESH, 2)]);
+    }
+
+    /// The same rule when a map frame names a cell: the client holds the turf's appearance,
+    /// has reported an overlay it lists dropped, and the map names the cell again. DD sends
+    /// nothing then, since the client has the turf's appearance. A turf named on the map
+    /// goes out whole instead.
+    #[test]
+    fn turf_named_again_after_its_overlay_was_dropped_goes_out_whole() {
+        let config = ServerConfig { listen: "127.0.0.1:0".parse().unwrap(), ..ServerConfig::default() };
+        let mut server = Server::bind(config).unwrap();
+        let (turf, other_turf, kept, dropped, nested, holder) = (7201u32, 7202u32, 7203u32, 7204u32, 7205u32, 7206u32);
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.set_appearance_body(kept, layered_body(kept, "quarter kept", vec![], vec![]));
+        world.set_appearance_body(dropped, layered_body(dropped, "quarter dropped", vec![], vec![]));
+        world.set_appearance_body(turf, layered_body(turf, "sand", vec![kept, dropped], vec![]));
+        world.set_appearance_body(other_turf, layered_body(other_turf, "grass", vec![dropped], vec![]));
+        // An overlay that has an overlay of its own, under a third turf appearance.
+        world.set_appearance_body(nested, layered_body(nested, "quarter with a shadow", vec![dropped], vec![]));
+        world.set_appearance_body(holder, layered_body(holder, "rock", vec![nested], vec![]));
+        server.set_world(world);
+        let (mut c, _peer) = loopback_client();
+        let key = 0x7373_0004;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+        let sent_ids = |server: &mut Server| -> Vec<u32> {
+            let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+            server.clients[0].out.clear();
+            appearances(&frames).into_iter().map(|(id, _)| id).collect()
+        };
+        // One map frame naming these turf appearances, in order.
+        let name = |server: &mut Server, ids: &[u32]| {
+            let world = server.world.as_ref().unwrap();
+            let mut whole = HashMap::new();
+            for &id in ids {
+                server.clients[0].ensure_turf_look(&world.appearances, id, &mut whole);
+            }
+        };
+        let report = |server: &mut Server, ids: &[u32]| {
+            let list: Vec<u8> = ids.iter().flat_map(|id| id.to_le_bytes()).collect();
+            server.receive_command(0, C2S_APPEARANCE_DROPPED, list).unwrap();
+        };
+
+        name(&mut server, &[turf, other_turf, holder]);
+        assert_eq!(sent_ids(&mut server), vec![kept, dropped, turf, other_turf, nested, holder]);
+        name(&mut server, &[turf, other_turf, holder]);
+        assert!(sent_ids(&mut server).is_empty(), "a client that reported nothing holds all of it");
+
+        // The client keeps the three turf appearances and drops the overlay they share.
+        report(&mut server, &[dropped]);
+        assert!(sent_ids(&mut server).is_empty(), "the report itself sends nothing");
+        // DD's rule, which everything that is not a turf on the map keeps: the client
+        // has the appearance, so nothing goes out.
+        let world = server.world.as_ref().unwrap();
+        server.clients[0].ensure_appid(world, turf);
+        assert!(sent_ids(&mut server).is_empty());
+
+        name(&mut server, &[turf, other_turf, holder]);
+        assert_eq!(sent_ids(&mut server), vec![dropped, turf, other_turf, nested, holder],
+            "the dropped overlay once, then every body named in the frame that lists it, directly or through              another overlay; not the overlay the client kept");
+        name(&mut server, &[turf, other_turf, holder]);
+        assert!(sent_ids(&mut server).is_empty(), "whole again, so the next frame sends nothing");
+
+        // The turf's own appearance dropped is DD's case and stays as it was.
+        report(&mut server, &[turf]);
+        name(&mut server, &[turf]);
+        assert_eq!(sent_ids(&mut server), vec![turf]);
     }
 
     #[test]
