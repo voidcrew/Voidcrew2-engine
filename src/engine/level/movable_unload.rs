@@ -609,7 +609,7 @@ impl MovableSchema {
                     let bval = self
                         .get_any(vm, listener_id, &self.beauty_val)
                         .filter(|v| v.tag == 0x2a && v.as_f32().is_finite())
-                        .map_or(0.0, Val::as_f32);
+                        .map_or(0.0, |v| v.as_f32());
                     out_beauty.push((listener_id, bcv.data, bval * cnt_val.as_f32()));
                 }
                 let entry = (listener_id, lsp_field, lsp_id);
@@ -1185,6 +1185,7 @@ pub(super) fn candidates(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         certified,
         rejected,
         schema,
+        ..
     } = &mut *reg;
     let schema = schema.get_or_insert_with(|| MovableSchema::new(vm));
     let contents = vm.world.contents.borrow();

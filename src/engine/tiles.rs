@@ -3256,14 +3256,14 @@ impl TileMap {
             if usize::from(rect.w) * usize::from(rect.h) <= level.fields.capacity() {
                 for id in rect.ids() {
                     if let Some(fields) = level.fields.get(&id)
-                        && fields.iter().any(|&(f, v)| pred(f, v))
+                        && fields.entries().any(|(f, v)| pred(f, v))
                     {
                         out.push(id);
                     }
                 }
             } else {
                 for (&id, fields) in level.fields.iter() {
-                    if rect.contains(id) && fields.iter().any(|&(f, v)| pred(f, v)) {
+                    if rect.contains(id) && fields.entries().any(|(f, v)| pred(f, v)) {
                         out.push(id);
                     }
                 }
