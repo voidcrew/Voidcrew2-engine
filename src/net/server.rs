@@ -4587,6 +4587,9 @@ impl Server {
         let mut recycled = Vec::new();
         self.sync_native_see_through(vm, &mut recycled);
         self.resolve_pending_vis_zs(vm, None);
+        if !self.changed_objects.is_empty() {
+            self.flush_vm_object_deltas(vm);
+        }
         let world = self.world.as_ref().unwrap();
         let state = &*self.vis;
         let requirements: Vec<_> = if state.holders.is_empty() {
@@ -7399,7 +7402,10 @@ impl Server {
                 .filter(|&b| b < w.depth)
         };
         let mut st_zs = Vec::new();
-        let mut visited_z = HashSet::new();
+        let mut st_rects: Vec<(u16, u16, u16, u16, u16)> = Vec::new();
+        let mut visited_rects = HashSet::new();
+        let pad = PENDING_VIEW_PAD_TILES.saturating_add(1);
+        let full_z = self.capture_dir.is_some();
         while let Some((ox, oy, z0, rw, rh)) = rects.pop() {
             if z0 >= w.depth || rw == 0 || rh == 0 {
                 continue;
@@ -7442,17 +7448,35 @@ impl Server {
                 }
             }
             if found {
-                if self.pending_objects.has_z(bz0) && !st_zs.contains(&bz0) {
-                    st_zs.push(bz0);
+                if self.pending_objects.has_z(bz0) {
+                    if full_z {
+                        if !st_zs.contains(&bz0) {
+                            st_zs.push(bz0);
+                        }
+                    } else {
+                        let rx0 = ox.saturating_sub(pad);
+                        let ry0 = oy.saturating_sub(pad);
+                        let rx1 = ox.saturating_add(rw).saturating_add(pad).min(w.width);
+                        let ry1 = oy.saturating_add(rh).saturating_add(pad).min(w.height);
+                        st_rects.push((bz0, rx0, ry0, rx1, ry1));
+                    }
                 }
-                if visited_z.insert(bz0) {
+                if visited_rects.insert((ox, oy, bz0, rw, rh)) {
                     rects.push((ox, oy, bz0, rw, rh));
                 }
             }
         }
-        st_zs.sort_unstable();
-        for z in st_zs {
-            self.resolve_pending_objects_for_z(vm, z);
+        if full_z {
+            st_zs.sort_unstable();
+            for z in st_zs {
+                self.resolve_pending_objects_for_z(vm, z);
+            }
+        } else if !st_rects.is_empty() {
+            let mut ids = Vec::new();
+            for (z, rx0, ry0, rx1, ry1) in st_rects {
+                ids.extend(self.pending_objects.take_rect(z, rx0, ry0, rx1, ry1));
+            }
+            self.materialize_pending_ids(vm, ids);
         }
     }
 
@@ -8407,6 +8431,9 @@ impl Server {
         from: Option<u32>,
         to: Option<u32>,
     ) {
+        if self.dm_vis.contains_key(&id) {
+            self.native_see_through.dm_vis_dirty = true;
+        }
         self.place_movable(vm, id);
         // The input path already sent this connection the movement frames.
         if self.key_moved_mobs.remove(&id) {

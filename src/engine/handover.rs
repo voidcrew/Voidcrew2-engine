@@ -11,6 +11,9 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub(crate) mod pool;
 mod rules;
+#[cfg(test)]
+pub(crate) mod transfer;
+#[cfg(not(test))]
 mod transfer;
 
 pub(super) const OBJ: u8 = 0x29;
@@ -83,12 +86,39 @@ pub(crate) struct Handover {
 }
 
 impl Handover {
-    /// Visit every live heap/list reference held inside active sliced install sessions so
-    /// tick-boundary garbage collection never reclaims detached objects across yields.
+    /// Visit every live heap/list/string/appearance reference held inside active sliced install
+    /// sessions, cached captures, and builder pre-turf snapshots so tick-boundary GC and string
+    /// reclaim never collect live handover references across yields.
     pub(crate) fn try_visit_roots(&self, visit: &mut impl FnMut(Val)) -> Option<()> {
         let sessions = self.sessions.try_borrow().ok()?;
         for session in sessions.values() {
             session.visit_roots(visit);
+        }
+        if let Ok(cached) = self.cached_capture.try_borrow()
+            && let Some(cap) = cached.as_ref()
+            && let Ok(pure) = cap.pure_lists.try_borrow()
+        {
+            for &lid in pure.values() {
+                if lid != u32::MAX {
+                    visit(Val { tag: 0x28, data: lid });
+                }
+            }
+        }
+        if let Ok(pre) = self.pre_turf_state.try_borrow() {
+            for st in pre.values() {
+                for v in [
+                    st.managed_overlays,
+                    st.baseturfs,
+                    st.light_on,
+                    st.light_range,
+                    st.light_power,
+                    st.light_color,
+                ] {
+                    if v.tag != 0 {
+                        visit(v);
+                    }
+                }
+            }
         }
         Some(())
     }
@@ -968,7 +998,7 @@ fn census(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     )))
 }
 
-fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let marks = Marks {
         objects: cx.frame.heap().arena_len(),
         obj_created: cx.frame.world.next_object_creation.get(),
@@ -1222,7 +1252,7 @@ fn offset_counters(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
 /// `rd_ho_set_rules(spec)`: parse and cache the handover rule set, positional allowlist,
 /// time fields, and skip fields once per world so repeated prepares/installs skip reparsing.
-fn set_rules(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn set_rules(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let spec = api::spec_fields(
         cx,
         args[0],
@@ -1271,7 +1301,7 @@ pub(super) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { name: "rd_ho_session_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_step },
         BridgeEntry { name: "rd_ho_session_commit", system: "handover", min_args: 1, max_args: 1, call: transfer::session_commit },
         BridgeEntry { name: "rd_ho_session_commit_step", system: "handover", min_args: 2, max_args: 2, call: transfer::session_commit_step },
-        BridgeEntry { name: "rd_ho_session_abort", system: "handover", min_args: 1, max_args: 1, call: transfer::session_abort },
+        BridgeEntry { name: "rd_ho_session_abort", system: "handover", min_args: 1, max_args: 2, call: transfer::session_abort },
         BridgeEntry { name: "rd_ho_globals_snapshot", system: "handover", min_args: 0, max_args: 0, call: globals_snapshot },
         BridgeEntry { name: "rd_ho_globals_diff", system: "handover", min_args: 1, max_args: 1, call: globals_diff },
         BridgeEntry { name: "rd_ho_offset_counters", system: "handover", min_args: 1, max_args: 1, call: offset_counters },
@@ -2531,6 +2561,168 @@ mod tests {
             assert_eq!(vm.heap().live_atom_count(), base_atoms);
             assert_eq!(tiles.live_tile_count(), base_tiles);
             assert!(!vm.lists().items(reg_list).contains(&Val::object(inst_obj)));
+            pool::reset_for_test();
+        });
+    }
+
+    #[test]
+    fn pre_commit_abort_queued_cancel_vis_cleanup_and_pos_index() {
+        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        pool::reset_for_test();
+        with_test_vm(|vm| {
+            // 1. lists.replace_items must invalidate PosIndex so contains() stays accurate.
+            let big_list = vm.lists().create((0..40).map(|n| Val::num(n as f32)).collect(), false);
+            assert!(vm.lists().contains(big_list, Val::num(25.0)));
+            vm.lists().replace_items(big_list, vec![Val::num(99.0), Val::num(100.0)]);
+            assert!(!vm.lists().contains(big_list, Val::num(25.0)));
+            assert!(vm.lists().contains(big_list, Val::num(99.0)));
+
+            let ground_area = setup_tile_world(vm, 12, 12, 2);
+            let default_area = vm.world.default_area;
+            let f = vm.standalone_frame(Val::null(), 0);
+            let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+            let rules_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("strict", api::make_num(1.0)),
+                    ("rules", api::make_list(&cx, &[])),
+                    ("allow_positional", api::make_list(&cx, &[])),
+                    ("time_fields", api::make_list(&cx, &[])),
+                ],
+            );
+            set_rules(&cx, &[rules_spec]).unwrap();
+
+            // Build a 2x1 ruin at (2,2,1)..(3,2,1) with a movable that holds a vis_contents child.
+            let rect_b = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+            let t0 = tile_id(2, 2, 1);
+            let t1 = tile_id(3, 2, 1);
+            let ruin_area = vm.heap().alloc(default_area, &[]);
+            set_loc(&f, t0, Val::object(ruin_area));
+            set_loc(&f, t1, Val::object(ruin_area));
+            let holder_obj = vm.heap().alloc(4, &[]);
+            let vis_child = vm.heap().alloc(4, &[]);
+            set_loc(&f, holder_obj, Val::object(t0));
+            set_loc(&f, vis_child, Val::object(t1));
+            let vc_field = vm.special_list_ids()[4];
+            let vc_list = vm.lists().create(vec![Val::object(vis_child)], false);
+            let mut mf = vm.standalone_frame(Val::object(holder_obj), 0);
+            mf.set_cache(Val::object(holder_obj));
+            vm.assign(&mut mf, crate::runtime::Var::Field(vc_field), Val { tag: LIST, data: vc_list }, 0).unwrap();
+
+            let cap_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_b),
+                    ("pool_key", api::make_text(&cx, "vis_abort_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let _ = transfer::capture(&cx, &[cap_spec]).unwrap();
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 1);
+
+            // 2. Cancelling a queued async parse BEFORE pump must return the entry to the pool.
+            let job_q = match pool::bridge_take_async(&cx, &[api::make_text(&cx, "vis_abort_ruin|2")]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 0);
+            let _ = pool::bridge_return_parsed(&cx, &[job_q]).unwrap();
+            vm.now.set(1);
+            vm.engine.jobs.pump(vm);
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 1, "queued cancel must return entry to pool");
+
+            // 3. Put stale vis_contents on live target turf (5,5,2) to verify vis_forget on replace.
+            let target_t0 = tile_id(5, 5, 2);
+            let stale_vis_child = vm.heap().alloc(4, &[]);
+            let stale_vc_list = vm.lists().create(vec![Val::object(stale_vis_child)], false);
+            let mut tf = vm.standalone_frame(Val::object(target_t0), 0);
+            tf.set_cache(Val::object(target_t0));
+            vm.assign(&mut tf, crate::runtime::Var::Field(vc_field), Val { tag: LIST, data: stale_vc_list }, 0).unwrap();
+            assert!(!vm.vis_contents_of(target_t0).is_empty());
+
+            // 4. Pre-commit abort returns the capture to pool cleanly.
+            let rect_i = api::make_list(
+                &cx,
+                &[api::make_list(
+                    &cx,
+                    &[api::make_num(5.0), api::make_num(5.0), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)],
+                )],
+            );
+            let begin_spec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("pool_key", api::make_text(&cx, "vis_abort_ruin|2")),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let bres = match transfer::session_begin(&cx, &[begin_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            let h1 = vm.lists().get(bres.data, api::make_text(&cx, "handle")).unwrap();
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 0);
+            let _ = transfer::session_step(&cx, &[h1, api::make_num(0.5)]).unwrap();
+            let ab = match transfer::session_abort(&cx, &[h1]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            assert_eq!(ab, Val::num(1.0));
+            assert_eq!(pool::count_for("vis_abort_ruin|2"), 1, "pre-commit abort must return pool entry");
+
+            // 5. DetachedFields must NOT mutate world.contents.vis before commit, mid-commit abort
+            // must be refused, and commit must vis_forget stale turf vis_contents and attach new vis.
+            let bres2 = match transfer::session_begin(&cx, &[begin_spec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            let h2 = vm.lists().get(bres2.data, api::make_text(&cx, "handle")).unwrap();
+            let vis_count_before = vm.vis_holders().len();
+            loop {
+                let sres = match transfer::session_step(&cx, &[h2, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                assert_eq!(
+                    vm.vis_holders().len(),
+                    vis_count_before,
+                    "DetachedFields must not publish detached vis_contents before commit"
+                );
+                if vm.lists().get(sres.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break;
+                }
+            }
+            // Run sliced commit steps; if commit yields mid-way, session_abort must refuse.
+            loop {
+                let cres = match transfer::session_commit_step(&cx, &[h2, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                if vm.lists().get(cres.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break;
+                }
+                assert!(
+                    transfer::session_abort(&cx, &[h2]).is_err(),
+                    "session_abort must fail after commit has started"
+                );
+            }
+            assert!(
+                vm.vis_contents_of(target_t0).is_empty(),
+                "replaced turf must forget stale vis_contents"
+            );
+            let inst_holder = vm.world.contents.borrow().get(target_t0)[0];
+            assert_eq!(
+                vm.vis_contents_of(inst_holder).len(),
+                1,
+                "deferred vis_contents on installed movable must attach during commit"
+            );
             pool::reset_for_test();
         });
     }

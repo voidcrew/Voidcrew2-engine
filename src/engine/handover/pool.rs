@@ -27,10 +27,44 @@ pub(crate) struct PoolEntry {
 }
 
 /// Off-thread parsed capture returned by `rd_ho_pool_take_async`. Keeps the compact
-/// `PoolEntry` so an unused prefetch can be returned to the pool without losing a copy.
+/// `PoolEntry` so an unused, cancelled, or expired prefetch automatically returns its capture
+/// to the pool instead of losing a single-use build.
 pub(crate) struct ParsedPoolEntry {
-    pub(crate) entry: Arc<PoolEntry>,
-    pub(crate) doc: Arc<Value>,
+    entry: Option<Arc<PoolEntry>>,
+    doc: Arc<Value>,
+}
+
+impl ParsedPoolEntry {
+    pub(crate) fn new(entry: Arc<PoolEntry>, doc: Arc<Value>) -> Self {
+        Self { entry: Some(entry), doc }
+    }
+
+    /// Consume the parsed capture for installation or explicit return; disables auto-return on drop.
+    pub(crate) fn take_parts(mut self) -> (Arc<PoolEntry>, Arc<Value>) {
+        let entry = self.entry.take().expect("ParsedPoolEntry already consumed");
+        let doc = Arc::clone(&self.doc);
+        (entry, doc)
+    }
+}
+
+impl Drop for ParsedPoolEntry {
+    fn drop(&mut self) {
+        if let Some(entry) = self.entry.take() {
+            return_entry(entry);
+        }
+    }
+}
+
+/// RAII guard for a `PoolEntry` owned by a queued async-parse closure: if the job is cancelled
+/// while still queued (dropping the closure without invoking `run`), the capture returns to POOL.
+struct ReturnEntryOnDrop(Option<Arc<PoolEntry>>);
+
+impl Drop for ReturnEntryOnDrop {
+    fn drop(&mut self) {
+        if let Some(entry) = self.0.take() {
+            return_entry(entry);
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -614,7 +648,7 @@ pub(super) fn bridge_take_async(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         return Ok(BridgeOut::Value(Val::null()));
     };
     let bytes_hint = entry.bytes;
-    let entry_for_job = Arc::clone(&entry);
+    let mut entry_guard = ReturnEntryOnDrop(Some(Arc::clone(&entry)));
     let spec = JobSpec {
         system: "handover",
         seed: 0,
@@ -622,28 +656,30 @@ pub(super) fn bridge_take_async(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         latency_ticks: None,
         bytes_hint,
         run: Box::new(move |gen_cx| {
+            let Some(entry_for_job) = entry_guard.0.take() else {
+                return Err("cancelled".into());
+            };
             if gen_cx.cancelled() {
                 return_entry(entry_for_job);
                 return Err("cancelled".into());
             }
-            let parsed: Value =
-                serde_json::from_slice(&entry_for_job.doc_json).map_err(|e| e.to_string())?;
+            let parsed: Value = match serde_json::from_slice(&entry_for_job.doc_json) {
+                Ok(v) => v,
+                Err(e) => {
+                    return_entry(entry_for_job);
+                    return Err(e.to_string());
+                }
+            };
             if gen_cx.cancelled() {
                 return_entry(entry_for_job);
                 return Err("cancelled".into());
             }
-            Ok(Box::new(ParsedPoolEntry {
-                entry: entry_for_job,
-                doc: Arc::new(parsed),
-            }))
+            Ok(Box::new(ParsedPoolEntry::new(entry_for_job, Arc::new(parsed))))
         }),
     };
     match cx.vm.engine.jobs.submit(cx.vm.now.get(), spec) {
         Some(h) => Ok(BridgeOut::Value(api::make_num(f64::from(h.0)))),
-        None => {
-            return_entry(entry);
-            Ok(BridgeOut::Value(api::make_num(0.0)))
-        }
+        None => Ok(BridgeOut::Value(api::make_num(0.0))),
     }
 }
 
@@ -655,8 +691,9 @@ pub(super) fn bridge_return_parsed(cx: &BridgeCx, args: &[Val]) -> BridgeResult 
     let h = JobHandle(raw as u32);
     let returned = match cx.vm.engine.jobs.take_output::<ParsedPoolEntry>(h) {
         Ok(parsed) => {
-            return_entry(parsed.entry);
-            cx.vm.engine.jobs.defer_drop(parsed.doc);
+            let (entry, doc) = parsed.take_parts();
+            return_entry(entry);
+            cx.vm.engine.jobs.defer_drop(doc);
             1.0
         }
         Err(_) => {

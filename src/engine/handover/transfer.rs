@@ -4513,7 +4513,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             crate::engine::level::vertical::retire_air(cx.vm, tiles, id);
         }
         cx.vm.appearances.borrow_mut().forget_snapshot(id);
+        cx.vm.forget_animation_target(id);
         cx.vm.forget_owned_filters(id);
+        cx.vm.world.ref_counts.borrow_mut().forget_finalizer(id);
+        cx.vm.vis_forget(id);
         if area_value != old_area {
             set_loc(f, id, area_value);
             if old_area.tag == OBJ {
@@ -4698,7 +4701,11 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 && la.len() >= 5
             {
                 if let Some(fid) = light_on_id {
-                    heap.set(tid, fid, inst.val(&la[0]));
+                    let lv = inst.val(&la[0]);
+                    heap.set(tid, fid, lv);
+                    if !lv.truthy() {
+                        f.world.light_deleted(tid);
+                    }
                 }
                 if let Some(fid) = light_range_id {
                     heap.set(tid, fid, inst.val(&la[1]));
@@ -4762,6 +4769,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
         } else if !items.is_empty() {
             lists.append(id, &items, &pairs);
+        } else if !pairs.is_empty() {
+            for (k, v) in pairs {
+                lists.set(id, k, v);
+            }
         }
     }
     let filled = ms(started);
@@ -5450,6 +5461,7 @@ impl SessionPhase {
 
 pub(crate) struct InstallSession {
     from_pool: bool,
+    pool_entry: Option<Arc<pool::PoolEntry>>,
     doc: Arc<Value>,
     noop_offsets: Vec<(i32, i32)>,
     compiled: Arc<CompiledRules>,
@@ -5474,6 +5486,7 @@ pub(crate) struct InstallSession {
     detached_placed: HashSet<u32>,
     deferred_turf_locs: Vec<(u32, u32)>,
     deferred_loc_vals: Vec<(u32, Val)>,
+    deferred_live_fields: Vec<(u32, u32, Val)>,
     non_turf_write_order: Vec<usize>,
     turf_write_order: Vec<usize>,
     // Incremental commit state (sliced across ticks via rd_ho_session_commit_step).
@@ -5547,6 +5560,34 @@ impl InstallSession {
                 visit(Val { tag: LIST, data: lid });
             }
         }
+        for &sid in &self.state.strings {
+            if let Some(id) = sid {
+                visit(Val { tag: 0x06, data: id });
+            }
+        }
+        for &app in &self.state.apps {
+            if let Some(v) = app
+                && v.tag != 0
+            {
+                visit(v);
+            }
+        }
+        for &(id, loc) in &self.deferred_loc_vals {
+            if id != NONE && !is_tile(id) {
+                visit(Val::object(id));
+            }
+            if loc.tag != 0 {
+                visit(loc);
+            }
+        }
+        for &(id, _, v) in &self.deferred_live_fields {
+            if id != NONE && !is_tile(id) {
+                visit(Val::object(id));
+            }
+            if v.tag != 0 {
+                visit(v);
+            }
+        }
     }
 
     fn record_slice(&mut self, slice_ms: f64) {
@@ -5586,23 +5627,49 @@ fn noop_offsets_dm_list(cx: &BridgeCx, offsets: &[(i32, i32)]) -> Val {
 /// run fail-closed validation, and open a GC-rooted sliced install session.
 pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
-    let (area, spec) = super::area_of(cx, args[0])?;
+    // Claim any pre-parsed async job handle up front so early validation errors return its
+    // pool entry and defer-drop the parsed JSON off the game thread instead of leaking the job.
+    let pre_parsed: Option<(Arc<pool::PoolEntry>, Arc<Value>)> = api::assoc_items(cx, args[0])
+        .ok()
+        .and_then(|pairs| {
+            pairs.into_iter().find_map(|(k, v)| {
+                (k.tag == 0x06 && cx.vm.string_of(k.data) == "parsed_job" && v.tag == NUM)
+                    .then(|| v.as_f32() as i32)
+                    .filter(|&h| h > 0)
+                    .map(|h| JobHandle(h as u32))
+            })
+        })
+        .map(|jh| {
+            let taken = cx.vm.engine.jobs.take_output::<pool::ParsedPoolEntry>(jh);
+            let _ = cx.vm.engine.jobs.free(jh);
+            taken.map(pool::ParsedPoolEntry::take_parts)
+        })
+        .transpose()?;
+
+    let release_pre = |pre: Option<(Arc<pool::PoolEntry>, Arc<Value>)>| {
+        if let Some((entry, doc)) = pre {
+            pool::return_entry(entry);
+            cx.vm.engine.jobs.defer_drop(doc);
+        }
+    };
+
+    let (area, spec) = match super::area_of(cx, args[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            release_pre(pre_parsed);
+            return Err(e);
+        }
+    };
     let text = |name: &str| {
         spec.iter()
             .find(|(k, _)| k == name)
             .filter(|(_, v)| v.tag == 0x06)
             .map(|(_, v)| cx.vm.string_of(v.data))
     };
-    let parsed_job = spec
-        .iter()
-        .find(|(k, _)| k == "parsed_job")
-        .filter(|(_, v)| v.tag == NUM)
-        .map(|(_, v)| v.as_f32() as i32)
-        .filter(|&h| h > 0)
-        .map(|h| JobHandle(h as u32));
     let pool_key = text("pool_key");
     let file = text("file");
-    if parsed_job.is_none() && pool_key.is_none() && file.is_none() {
+    if pre_parsed.is_none() && pool_key.is_none() && file.is_none() {
+        release_pre(pre_parsed);
         return Err("spec needs parsed_job, pool_key, or file".into());
     }
     let now = spec.iter().find(|(k, _)| k == "time").map_or(0.0, |(_, v)| f64::from(v.as_f32()));
@@ -5610,15 +5677,25 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .iter()
         .find(|(k, _)| k == "area_noop_keep_existing")
         .is_some_and(|(_, v)| v.truthy());
-    let compiled = resolve_compiled_rules(cx, &spec)?;
-    let anchors = parse_anchors(cx, &spec)?;
+    let compiled = match resolve_compiled_rules(cx, &spec) {
+        Ok(v) => v,
+        Err(e) => {
+            release_pre(pre_parsed);
+            return Err(e);
+        }
+    };
+    let anchors = match parse_anchors(cx, &spec) {
+        Ok(v) => v,
+        Err(e) => {
+            release_pre(pre_parsed);
+            return Err(e);
+        }
+    };
 
-    let (from_pool, doc, stale_tokens, pure_lists, noop_offsets) = if let Some(jh) = parsed_job {
-        let parsed = cx.vm.engine.jobs.take_output::<pool::ParsedPoolEntry>(jh)?;
-        let _ = cx.vm.engine.jobs.free(jh);
-        let doc = parsed.doc;
+    let (from_pool, pool_entry, doc, stale_tokens, pure_lists, noop_offsets) = if let Some((entry, doc)) = pre_parsed {
         let stale = alloc_stale_tokens(cx, &doc);
-        (true, doc, stale, Rc::new(RefCell::new(HashMap::new())), parsed.entry.noop_offsets.clone())
+        let noop_offsets = entry.noop_offsets.clone();
+        (true, Some(entry), doc, stale, Rc::new(RefCell::new(HashMap::new())), noop_offsets)
     } else if let Some(pkey) = pool_key {
         let Some(entry) = pool::take_entry(&pkey) else {
             return Ok(BridgeOut::Value(api::make_assoc(
@@ -5630,16 +5707,32 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ],
             )));
         };
-        let parsed: Value = serde_json::from_slice(&entry.doc_json).map_err(|e| e.to_string())?;
+        let parsed: Value = match serde_json::from_slice(&entry.doc_json) {
+            Ok(v) => v,
+            Err(e) => {
+                pool::return_entry(entry);
+                return Err(e.to_string());
+            }
+        };
         let doc = Arc::new(parsed);
         let stale = alloc_stale_tokens(cx, &doc);
-        (true, doc, stale, Rc::new(RefCell::new(HashMap::new())), entry.noop_offsets.clone())
+        let noop_offsets = entry.noop_offsets.clone();
+        (true, Some(entry), doc, stale, Rc::new(RefCell::new(HashMap::new())), noop_offsets)
     } else {
         let (doc, stale, pure_lists, _, _, _) = load_capture_doc(cx, file.as_deref().unwrap())?;
-        (false, doc, stale, pure_lists, Vec::new())
+        (false, None, doc, stale, pure_lists, Vec::new())
     };
 
-    let planes = check_header(cx, &doc, &area)?;
+    let planes = match check_header(cx, &doc, &area) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(entry) = pool_entry {
+                pool::return_entry(entry);
+            }
+            cx.vm.engine.jobs.defer_drop(doc);
+            return Err(e);
+        }
+    };
     let origin_z = doc["origin_z"].as_i64().unwrap_or(0) as i32;
     let target_z = planes[0].2;
     let time_shift = (now - doc["time"].as_f64().unwrap_or(0.0)) as f32;
@@ -5719,6 +5812,7 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let inst_state = inst.into_state();
     let mut session = InstallSession {
         from_pool,
+        pool_entry,
         doc,
         noop_offsets,
         compiled,
@@ -5743,6 +5837,7 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         detached_placed: HashSet::new(),
         deferred_turf_locs: Vec::new(),
         deferred_loc_vals: Vec::new(),
+        deferred_live_fields: Vec::new(),
         non_turf_write_order: Vec::new(),
         turf_write_order: Vec::new(),
         turf_movables: HashMap::new(),
@@ -6038,6 +6133,10 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         }
                     } else if !items.is_empty() {
                         lists.append(id, &items, &pairs);
+                    } else if !pairs.is_empty() {
+                        for (k, v) in pairs {
+                            lists.set(id, k, v);
+                        }
                     }
                     if (session.cursor & 63) == 0 && ms(started) >= budget_ms {
                         break 'outer;
@@ -6099,6 +6198,9 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             SessionPhase::DetachedFields => {
                 let time_fields = &session.compiled.time_fields;
                 let skip_fields = &session.compiled.skip_fields;
+                let vis_contents_id = cx.vm.special_list_ids()[4];
+                let vis_locs_id = cx.vm.special_list_ids()[5];
+                let particles_id = cx.vm.string_ids("particles").first().copied();
                 while session.cursor < session.non_turf_write_order.len() {
                     let i = session.non_turf_write_order[session.cursor];
                     session.cursor += 1;
@@ -6147,6 +6249,17 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         }
                         if has_appearance && field == filters_id && v.tag == LIST {
                             cx.vm.attach_restored_filter_list(f, id, v);
+                            session.writes += 1;
+                            continue;
+                        }
+                        // Defer vis_contents, vis_locs, and particles until CommitPostTurfs so
+                        // detached movables never mutate live vis_locs, Server::dm_vis, or
+                        // world.particle_holders while yielding across ticks before commit.
+                        if field == vis_contents_id
+                            || field == vis_locs_id
+                            || particles_id == Some(field)
+                        {
+                            session.deferred_live_fields.push((id, field, v));
                             session.writes += 1;
                             continue;
                         }
@@ -6242,16 +6355,32 @@ fn cleanup_aborted_session(cx: &BridgeCx, session: InstallSession) {
     cx.vm.engine.jobs.defer_drop(session.doc);
 }
 
-/// `rd_ho_session_abort(handle)`: discard a detached install session cleanly with zero live
-/// map mutations and zero leaked atoms/datums/lists.
+/// `rd_ho_session_abort(handle, return_to_pool = 1)`: discard a detached install session cleanly
+/// with zero live map mutations and zero leaked atoms/datums/lists. Refuses to abort once commit
+/// has started so partially replaced turfs/objects are never left tombstoned without Delete deltas.
 pub(super) fn session_abort(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = args[0].as_f32() as u32;
-    if let Some(session) = cx.vm.engine.handover.sessions.borrow_mut().remove(&handle) {
-        cleanup_aborted_session(cx, session);
-        Ok(BridgeOut::Value(api::make_num(1.0)))
-    } else {
-        Ok(BridgeOut::Value(api::make_num(0.0)))
+    let return_to_pool = args.get(1).is_none_or(|v| v.truthy());
+    let Some(mut session) = cx.vm.engine.handover.sessions.borrow_mut().remove(&handle) else {
+        return Ok(BridgeOut::Value(api::make_num(0.0)));
+    };
+    if matches!(
+        session.phase,
+        SessionPhase::CommitTurfs
+            | SessionPhase::CommitPostTurfs
+            | SessionPhase::CommitRegs
+            | SessionPhase::CommitSemantics
+    ) {
+        cx.vm.engine.handover.sessions.borrow_mut().insert(handle, session);
+        return Err("cannot abort handover session after commit has started".into());
     }
+    if return_to_pool
+        && let Some(entry) = session.pool_entry.take()
+    {
+        pool::return_entry(entry);
+    }
+    cleanup_aborted_session(cx, session);
+    Ok(BridgeOut::Value(api::make_num(1.0)))
 }
 
 /// `rd_ho_session_commit(handle)`: run the full commit to completion in a single call.
@@ -6288,6 +6417,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
     }
 
     if session.phase == SessionPhase::ReadyToCommit {
+        session.pool_entry = None;
         for (cid, tid) in std::mem::take(&mut session.deferred_turf_locs) {
             session.turf_movables.entry(tid).or_default().push(cid);
         }
@@ -6348,7 +6478,10 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                         crate::engine::level::vertical::retire_air(cx.vm, tiles, id);
                     }
                     cx.vm.appearances.borrow_mut().forget_snapshot(id);
+                    cx.vm.forget_animation_target(id);
                     cx.vm.forget_owned_filters(id);
+                    cx.vm.world.ref_counts.borrow_mut().forget_finalizer(id);
+                    cx.vm.vis_forget(id);
                     if area_value != old_area {
                         set_loc(f, id, area_value);
                         if old_area.tag == OBJ {
@@ -6422,6 +6555,14 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                 }
                 for (cid, loc) in std::mem::take(&mut session.deferred_loc_vals) {
                     set_loc(f, cid, loc);
+                }
+                for (id, field, v) in std::mem::take(&mut session.deferred_live_fields) {
+                    let target = Val::object(id);
+                    let mut frame = cx.vm.standalone_frame(target, cx.depth);
+                    frame.set_cache(target);
+                    if let Err(e) = cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth) {
+                        *session.write_errors.entry(format!("{}: {e}", cx.vm.string_of(field))).or_default() += 1;
+                    }
                 }
                 for &id in &session.fresh_objs {
                     if matches!(heap.kind_of(id), 0x08 | 0x09) {
@@ -6596,7 +6737,13 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                         if let Some(la) = row.get(8).and_then(Value::as_array)
                             && la.len() >= 5
                         {
-                            if let Some(fid) = light_on_id { heap.set(tid, fid, inst.val(&la[0])); }
+                            if let Some(fid) = light_on_id {
+                                let lv = inst.val(&la[0]);
+                                heap.set(tid, fid, lv);
+                                if !lv.truthy() {
+                                    f.world.light_deleted(tid);
+                                }
+                            }
                             if let Some(fid) = light_range_id { heap.set(tid, fid, inst.val(&la[1])); }
                             if let Some(fid) = light_power_id { heap.set(tid, fid, inst.val(&la[2])); }
                             if let Some(fid) = light_color_id { heap.set(tid, fid, inst.val(&la[3])); }

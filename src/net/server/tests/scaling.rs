@@ -551,3 +551,196 @@ fn first_landing_on_510_level_resolves_only_viewport_chunks() {
     assert!(landing_resolved >= 6, "landing must resolve local center objects and wide objects");
     assert_eq!(ruin_pending, 200, "far-away deferred ruin spawned on viewed z must stay completely deferred");
 }
+
+/// Merge audit proof: a ruin installed via sliced handover must update viewport-filtered
+/// wire tracking (`pending_objects`, `WorldObjects`, `held_by_object`, `dm_vis`) identically
+/// to a normal load for BOTH a client standing adjacent while it installs AND a client who
+/// walks into a far installed ruin afterwards, while clearing deleted/replaced objects and
+/// stale turf `vis_contents`.
+#[test]
+fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_vis() {
+    use crate::engine::bridge::{self as api, BridgeCx, BridgeOut};
+    use crate::engine::handover::{self, pool, transfer};
+    use crate::engine::tiles::{Proto, Tiles, tile_id};
+    use crate::runtime::set_loc;
+
+    crate::runtime::with_test_vm(|vm| {
+        let (w, h, d) = (64u16, 64u16, 2u16);
+        let default_turf = vm.world.default_turf;
+        let default_area = vm.world.default_area;
+        let ground_area = vm.heap().alloc(default_area, &[]);
+        Tiles::install(vm, w, h, d, Proto { class: default_turf, area: ground_area });
+
+        let mut world = multi_client_world(d);
+        let mut server = Server::bind(ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        })
+        .unwrap();
+        server.capture_serial = true;
+        server.set_world(world);
+        let clients = setup_active_clients(&mut server, 2);
+        let (conn_adj, mob_adj) = clients[0];
+        let (conn_far, mob_far) = clients[1];
+
+        // Position Client 0 adjacent to ruin site A (6,6,2 -> wire 5,5,1) and Client 1 far away at (50,50,2 -> wire 49,49,1).
+        let view_adj = ViewTarget {
+            mob: mob_adj, eye: mob_adj, mob_mapped: true, eye_perspective: false,
+            dir: 2, pos: Some((4, 4, 1)), view: (15, 15),
+        };
+        let view_far = ViewTarget {
+            mob: mob_far, eye: mob_far, mob_mapped: true, eye_perspective: false,
+            dir: 2, pos: Some((49, 49, 1)), view: (15, 15),
+        };
+        server.resync_view(vm, conn_adj, view_adj);
+        server.resync_view(vm, conn_far, view_far);
+        server.flush_vm_object_deltas(vm);
+        server.flush_vis_contents(vm);
+
+        // Place an old movable + stale vis_contents on site A (6,6,2) so Client 0 holds them before install.
+        let f = vm.standalone_frame(Val::null(), 0);
+        let site_a_t0 = tile_id(6, 6, 2);
+        let old_obj = vm.heap().alloc(4, &[]);
+        set_loc(&f, old_obj, Val::object(site_a_t0));
+        let stale_vis_item = vm.heap().alloc(4, &[]);
+        let vc_field = vm.special_list_ids()[4];
+        let stale_vc = vm.lists().create(vec![Val::object(stale_vis_item)], false);
+        let mut tf = vm.standalone_frame(Val::object(site_a_t0), 0);
+        tf.set_cache(Val::object(site_a_t0));
+        vm.assign(&mut tf, crate::runtime::Var::Field(vc_field), Val { tag: 0x28, data: stale_vc }, 0).unwrap();
+
+        let drain_tick = |vm: &Vm<'_>, server: &mut Server| {
+            let muts: Vec<_> = vm.world.mutations.borrow_mut().drain(..).collect();
+            for m in muts {
+                server.apply_map_mutation(vm, &[], m);
+            }
+            server.flush_vm_object_deltas(vm);
+            server.flush_vis_contents(vm);
+        };
+        drain_tick(vm, &mut server);
+        assert!(server.clients[0].held_by_object.contains_key(&old_obj), "adjacent client sees pre-install object");
+        assert!(server.dm_vis.contains_key(&site_a_t0), "adjacent site had pre-install turf vis_contents");
+
+        // Capture a 2x1 ruin on z=1 at (2,2,1)..(3,2,1) with 2 movables and a vis_contents edge.
+        let cx = BridgeCx { vm, frame: &f, depth: 0, func: "test" };
+        let rules_spec = api::make_assoc(
+            &cx,
+            &[
+                ("strict", api::make_num(1.0)),
+                ("rules", api::make_list(&cx, &[])),
+                ("allow_positional", api::make_list(&cx, &[])),
+                ("time_fields", api::make_list(&cx, &[])),
+            ],
+        );
+        handover::set_rules(&cx, &[rules_spec]).unwrap();
+        let rect_b = api::make_list(
+            &cx,
+            &[api::make_list(&cx, &[api::make_num(2.0), api::make_num(2.0), api::make_num(1.0), api::make_num(2.0), api::make_num(1.0)])],
+        );
+        handover::mark(&cx, &[api::make_assoc(&cx, &[("rects", rect_b)])]).unwrap();
+        let b_t0 = tile_id(2, 2, 1);
+        let b_t1 = tile_id(3, 2, 1);
+        let b_area = vm.heap().alloc(default_area, &[]);
+        set_loc(&f, b_t0, Val::object(b_area));
+        set_loc(&f, b_t1, Val::object(b_area));
+        let b_obj = vm.heap().alloc(4, &[]);
+        let b_vis = vm.heap().alloc(4, &[]);
+        set_loc(&f, b_obj, Val::object(b_t0));
+        set_loc(&f, b_vis, Val::object(b_t1));
+        let b_vc = vm.lists().create(vec![Val::object(b_vis)], false);
+        let mut bf = vm.standalone_frame(Val::object(b_obj), 0);
+        bf.set_cache(Val::object(b_obj));
+        vm.assign(&mut bf, crate::runtime::Var::Field(vc_field), Val { tag: 0x28, data: b_vc }, 0).unwrap();
+
+        let cap_file = std::env::temp_dir().join(format!("wp269_wire_vis_{}.capture", std::process::id()));
+        let cap_path = cap_file.to_string_lossy().to_string();
+        let cap_spec = api::make_assoc(
+            &cx,
+            &[
+                ("rects", rect_b),
+                ("file", api::make_text(&cx, &cap_path)),
+                ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+            ],
+        );
+        let _ = transfer::capture(&cx, &[cap_spec]).unwrap();
+        // Clear builder mutations on z=1 before testing live install on z=2.
+        drain_tick(vm, &mut server);
+
+        // Delete old_obj on site A (as rd_ho_scrub_replaced_turf does), then sliced-install ruin at site A (6,6,2).
+        vm.delete_object(&f, Val::object(old_obj), 0).unwrap();
+        drain_tick(vm, &mut server);
+        assert!(!server.clients[0].held_by_object.contains_key(&old_obj), "deleted old object removed from adjacent client");
+
+        let install_at = |x: i32, y: i32, server: &mut Server| {
+            let rect_i = api::make_list(
+                &cx,
+                &[api::make_list(&cx, &[api::make_num(x as f64), api::make_num(y as f64), api::make_num(2.0), api::make_num(2.0), api::make_num(1.0)])],
+            );
+            let bspec = api::make_assoc(
+                &cx,
+                &[
+                    ("rects", rect_i),
+                    ("file", api::make_text(&cx, &cap_path)),
+                    ("anchors", api::make_assoc(&cx, &[("ground_area", Val::object(ground_area))])),
+                ],
+            );
+            let bres = match transfer::session_begin(&cx, &[bspec]).unwrap() {
+                BridgeOut::Value(v) => v,
+                _ => panic!("unexpected wait"),
+            };
+            let h = vm.lists().get(bres.data, api::make_text(&cx, "handle")).unwrap();
+            loop {
+                let sr = match transfer::session_step(&cx, &[h, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                drain_tick(vm, server);
+                if vm.lists().get(sr.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break;
+                }
+            }
+            loop {
+                let cr = match transfer::session_commit_step(&cx, &[h, api::make_num(0.5)]).unwrap() {
+                    BridgeOut::Value(v) => v,
+                    _ => panic!("unexpected wait"),
+                };
+                drain_tick(vm, server);
+                if vm.lists().get(cr.data, api::make_text(&cx, "done")) == Some(Val::num(1.0)) {
+                    break;
+                }
+            }
+        };
+
+        // Install Site A right next to Client 0.
+        install_at(6, 6, &mut server);
+        let a_obj = vm.world.contents.borrow().get(tile_id(6, 6, 2))[0];
+        let a_vis = vm.world.contents.borrow().get(tile_id(7, 6, 2))[0];
+        assert!(server.clients[0].held_by_object.contains_key(&a_obj), "adjacent client immediately sees installed object");
+        assert!(server.clients[0].held_by_object.contains_key(&a_vis), "adjacent client immediately sees installed vis child");
+        assert!(!server.dm_vis.contains_key(&site_a_t0), "stale turf dm_vis cleared after replacement");
+        assert!(server.dm_vis.contains_key(&a_obj), "new movable dm_vis published on commit");
+        assert!(!server.clients[1].held_by_object.contains_key(&a_obj), "far client does not hold site A object");
+
+        // Install Site B at (30,30,2), far from BOTH clients -> must stay deferred in pending_objects!
+        install_at(30, 30, &mut server);
+        let b2_obj = vm.world.contents.borrow().get(tile_id(30, 30, 2))[0];
+        let b2_vis = vm.world.contents.borrow().get(tile_id(31, 30, 2))[0];
+        assert!(server.pending_objects.contains(b2_obj), "unviewed installed ruin object stays spatially deferred");
+        assert!(server.pending_objects.contains(b2_vis), "unviewed installed ruin vis child stays spatially deferred");
+
+        // Walk Client 1 into Site B -> both objects materialize and appear in Client 1's held objects!
+        let visit_b = ViewTarget {
+            mob: mob_far, eye: mob_far, mob_mapped: true, eye_perspective: false,
+            dir: 2, pos: Some((29, 29, 1)), view: (15, 15),
+        };
+        server.resync_view(vm, conn_far, visit_b);
+        server.flush_vm_object_deltas(vm);
+        server.flush_vis_contents(vm);
+        assert!(!server.pending_objects.contains(b2_obj), "site B object resolved when client walks in");
+        assert!(server.clients[1].held_by_object.contains_key(&b2_obj), "late-arriving client sees site B object");
+        assert!(server.clients[1].held_by_object.contains_key(&b2_vis), "late-arriving client sees site B vis child");
+
+        let _ = std::fs::remove_file(&cap_file);
+        pool::reset_for_test();
+    });
+}

@@ -889,6 +889,21 @@ impl Lists<'_> {
         true
     }
 
+    /// True when any positional item or association key/value satisfies `pred`, without allocating.
+    pub(crate) fn any_entry(&self, id: u32, mut pred: impl FnMut(Val) -> bool) -> bool {
+        !self.all_entries(id, |v| !pred(v))
+    }
+
+    /// Visit each `(key, value)` association pair on `id` without allocating a temporary `Vec`.
+    pub(crate) fn for_each_assoc(&self, id: u32, mut visit: impl FnMut(Val, Val)) {
+        let assoc = self.assoc.borrow();
+        if let Some(tree) = assoc.get(id as usize) {
+            for (k, v) in tree.iter() {
+                visit(k, v);
+            }
+        }
+    }
+
     /// Visit physical positions and both sides of associations in bounded
     /// slices. A caller that interleaves writes must journal them and rescan.
     pub(crate) fn reference_page(
@@ -1504,6 +1519,8 @@ impl Lists<'_> {
     pub(crate) fn replace_items(&self, id: u32, items: Vec<Val>) {
         if let Some(p) = self.region_profile { p.list(id, true, "list.replace_items"); }
         self.dirty(id);
+        self.drop_pos_index(id);
+        self.clear_assoc_only(id);
         let gone: Vec<Val> = {
             let lists = self.items.borrow();
             let old = lists.get(id as usize).map(Positions::as_slice).unwrap_or(&[]);
