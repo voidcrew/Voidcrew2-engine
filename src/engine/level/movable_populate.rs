@@ -700,6 +700,8 @@ fn build_spawn_spec(
 
     let mut static_fields = Vec::new();
     let mut private_lists = Vec::new();
+    let mut seen_lists1 = HashSet::new();
+    let mut seen_lists2 = HashSet::new();
     let counts = vm.world.ref_counts.borrow();
     let lists = vm.lists();
     for f in union {
@@ -732,8 +734,12 @@ fn build_spawn_spec(
                 {
                     return Err(format!("probe list field {} is not a live /list", vm.string_of(f)));
                 }
-                if counts.list(v1.data) > 1 || counts.list(v2.data) > 1 {
-                    return Err(format!("probe list field {} is externally referenced", vm.string_of(f)));
+                if counts.is_pinned(v1.data)
+                    || counts.is_pinned(v2.data)
+                    || !seen_lists1.insert(v1.data)
+                    || !seen_lists2.insert(v2.data)
+                {
+                    return Err(format!("probe list field {} is pinned or aliased", vm.string_of(f)));
                 }
                 let items1 = lists.items(v1.data);
                 let items2 = lists.items(v2.data);
