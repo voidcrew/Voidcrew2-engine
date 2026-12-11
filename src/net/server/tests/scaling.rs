@@ -568,7 +568,7 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
     let _pool_guard = pool::test_lock();
 
     crate::runtime::with_test_vm(|vm| {
-        let (w, h, d) = (64u16, 64u16, 2u16);
+        let (w, h, d) = (128u16, 128u16, 2u16);
         let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
         let default_turf = vm.world.default_turf;
         let default_area = vm.world.default_area;
@@ -599,7 +599,8 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
             world.class_var_order[default_turf as usize].extend([vm.name_id, listen, sig_procs]);
         }
 
-        let world = multi_client_world(d);
+        let mut world = multi_client_world(d);
+        world.resize_grid(w, h, d);
         let mut server = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             ..Default::default()
@@ -611,14 +612,14 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         let (conn_adj, mob_adj) = clients[0];
         let (conn_far, mob_far) = clients[1];
 
-        // Position Client 0 adjacent to ruin site A (6,6,2 -> wire 5,5,1) and Client 1 far away at (50,50,2 -> wire 49,49,1).
+        // Position Client 0 adjacent to ruin site A (6,6,2 -> wire 5,5,1) and Client 1 far away at (111,111,2 -> wire 110,110,1).
         let view_adj = ViewTarget {
             mob: mob_adj, eye: mob_adj, mob_mapped: true, eye_perspective: false,
             dir: 2, pos: Some((4, 4, 1)), view: (15, 15),
         };
         let view_far = ViewTarget {
             mob: mob_far, eye: mob_far, mob_mapped: true, eye_perspective: false,
-            dir: 2, pos: Some((49, 49, 1)), view: (15, 15),
+            dir: 2, pos: Some((110, 110, 1)), view: (15, 15),
         };
         server.resync_view(vm, conn_adj, view_adj);
         server.resync_view(vm, conn_far, view_far);
@@ -753,11 +754,11 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         assert!(server.dm_vis.contains_key(&a_obj), "new movable dm_vis published on commit");
         assert!(!server.clients[1].held_by_object.contains_key(&a_obj), "far client does not hold site A object");
 
-        // Install Site B at (30,30,2), far from BOTH clients -> plain objects stay deferred in
-        // pending_objects and neither client holds Site B yet.
-        install_at(30, 30, &mut server);
-        let b2_obj = vm.world.contents.borrow().get(tile_id(30, 30, 2))[0];
-        let b2_vis = vm.world.contents.borrow().get(tile_id(31, 30, 2))[0];
+        // Install Site B at (60,60,2), well outside both clients' padded viewports -> plain
+        // objects stay deferred in pending_objects and neither client holds Site B yet.
+        install_at(60, 60, &mut server);
+        let b2_obj = vm.world.contents.borrow().get(tile_id(60, 60, 2))[0];
+        let b2_vis = vm.world.contents.borrow().get(tile_id(61, 60, 2))[0];
         assert!(server.pending_objects.contains(b2_vis), "unviewed non-holder ruin object stays spatially deferred");
         assert!(!server.clients[0].held_by_object.contains_key(&b2_obj), "client 0 does not hold far site B");
         assert!(!server.clients[1].held_by_object.contains_key(&b2_obj), "client 1 does not hold far site B before arrival");
@@ -765,7 +766,7 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         // Walk Client 1 into Site B -> both objects materialize and appear in Client 1's held objects!
         let visit_b = ViewTarget {
             mob: mob_far, eye: mob_far, mob_mapped: true, eye_perspective: false,
-            dir: 2, pos: Some((29, 29, 1)), view: (15, 15),
+            dir: 2, pos: Some((58, 58, 1)), view: (15, 15),
         };
         server.resync_view(vm, conn_far, visit_b);
         server.flush_vm_object_deltas(vm);
