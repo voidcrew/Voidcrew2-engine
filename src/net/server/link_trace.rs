@@ -130,21 +130,27 @@ impl LinkTrace {
         self.client = ClientLooks::default();
     }
 
-    /// A `0x0073`: the client dropped `ids`; the engine forgot the first `applied` of them.
-    pub(super) fn appearances_dropped(&mut self, ids: &[u8], applied: usize) {
+    /// A `0x0073`: the client dropped `ids`. `lacking` counts those not sent again yet.
+    pub(super) fn appearances_dropped(&mut self, ids: &[u8]) {
         if self.file.is_none() { return; }
-        let count = ids.len() / 4;
         for id in ids.chunks_exact(4).filter_map(le32) {
             self.client.sent.remove(&id);
             self.client.dropped.insert(id);
         }
-        self.line("appearance_dropped", &format!("ids={count} ignored={} lacking={}",
-            count.saturating_sub(applied), self.client.dropped.len()));
+        self.line("appearance_dropped", &format!("ids={} lacking={}", ids.len() / 4, self.client.dropped.len()));
+        if self.looks_detail { self.id_list("appearance_dropped_ids", ids); }
     }
 
-    /// A `0x000c`/`0x0023`: the client asked for `count` appearance bodies.
-    pub(super) fn appearances_requested(&mut self, count: usize) {
-        self.line("appearance_request", &format!("ids={count}"));
+    fn id_list(&mut self, stage: &'static str, ids: &[u8]) {
+        let list = ids.chunks_exact(4).filter_map(le32).map(|id| id.to_string()).collect::<Vec<_>>().join(",");
+        self.line(stage, &format!("ids={list}"));
+    }
+
+    /// A `0x000c`/`0x0023`: the client asked for these appearance bodies.
+    pub(super) fn appearances_requested(&mut self, ids: &[u8]) {
+        if self.file.is_none() { return; }
+        self.line("appearance_request", &format!("ids={}", ids.len() / 4));
+        if self.looks_detail { self.id_list("appearance_request_ids", ids); }
     }
 
     /// Why the client cannot draw appearance `id` as the engine now has it, if it cannot.
@@ -302,6 +308,18 @@ impl LinkTrace {
     pub(super) fn frame(&mut self, typ: u16, body: &[u8], size: Option<usize>, queue_end: Option<u64>) {
         if self.file.is_none() { return; }
         if typ == S2C_APPEARANCE && let Some(id) = body.get(..4).and_then(le32) {
+            // A body that names a member the client does not hold arrives incomplete.
+            for member in crate::net::appearance::referenced_appids(body) {
+                if member == id || member == 0xffff || member == u32::MAX { continue; }
+                let why = if self.client.dropped.contains(&member) {
+                    "dropped"
+                } else if !self.client.sent.contains_key(&member) {
+                    "unsent"
+                } else {
+                    continue;
+                };
+                self.line("look_sent_fault", &format!("id={id} member={member} why={why}"));
+            }
             self.client.dropped.remove(&id);
             self.client.sent.insert(id, body_hash(body));
             if self.looks_detail { self.look_sent(id, body); }
@@ -329,6 +347,12 @@ impl LinkTrace {
             self.line("socket_written", &format!("through={after}"));
         }
     }
+}
+
+/// A map cell and the turf appearance named for it, as `looks_named` prints them: `x,y,z:id`.
+fn cell_words(world: &WireWorld, cell: u32, turf: u32) -> String {
+    let (width, height) = (u32::from(world.width).max(1), u32::from(world.height).max(1));
+    format!("{},{},{}:{turf}", cell % width, cell / width % height, cell / width / height)
 }
 
 /// A view as the trace prints it: size, margins, centre, mob and eye ids. Numbers only.
@@ -366,6 +390,32 @@ impl MapLink {
         let mut sum = NamedLooks::default();
         trace.named_cell(looks, &format!("#{cell}"), appid, &mut sum);
         trace.named(&sum, false);
+    }
+
+    /// Trace only: `looks_again turfs=N` when a map frame named N turf appearances the
+    /// client held and `ensure_turf_look` sent them again, with what they list, because the
+    /// client had dropped something they list.
+    pub(super) fn trace_turfs_again(&mut self) {
+        let again = std::mem::take(&mut self.turfs_again);
+        if again > 0 && let Some(trace) = &mut self.trace {
+            trace.line("looks_again", &format!("turfs={again}"));
+        }
+    }
+
+    /// Trace only: the client reported a second time appearances that `looks` bodies sent
+    /// lately list, and `cells` of its map cache show one of those bodies. `stage` says
+    /// what `repair_looks` did: sent them again (`looks_repaired`), left them because the
+    /// repair is switched off (`looks_unrepaired`, `RUSTYOND_DEBUG_MISSED_LOOKS=stock`), or
+    /// is holding the answer (`looks_repair_held`, `RUSTYOND_DEBUG_MISSED_LOOKS_DELAY_MS`).
+    pub(super) fn trace_repaired(&mut self, world: &WireWorld, stage: &'static str, looks: usize,
+        cells: &[(u32, u32, u32)], bytes: usize) {
+        let Some(trace) = &mut self.trace else { return };
+        let mut named = String::new();
+        if trace.looks_detail && !cells.is_empty() {
+            named.push_str(" named=");
+            named.push_str(&cells.iter().map(|&(cell, turf, _)| cell_words(world, cell, turf)).collect::<Vec<_>>().join(" "));
+        }
+        trace.line(stage, &format!("looks={looks} cells={} bytes={bytes}{named}", cells.len()));
     }
 
     pub(super) fn trace_world(&mut self, stage: &'static str) {
@@ -479,6 +529,61 @@ mod tests {
             "queued area_grid", "queued worldstate", "world_burst_end",
             "winget_reply control=mapwindow;other request=7 bytes=14", "topic ready", "topic other", "socket_written through=",
             "queued plane_master_appearance", "queued hud plane_master_placements=1", "queued hud plane_master_placements=0",
+        ] {
+            rest = rest.split_once(event).unwrap_or_else(|| panic!("missing {event} in {text}")).1;
+        }
+    }
+
+    #[test]
+    fn named_cells_are_checked_against_what_the_client_holds() {
+        let dir = std::env::temp_dir().join(format!("rustyond-link-looks-{}-{}", std::process::id(), unix_us()));
+        std::fs::create_dir(&dir).unwrap();
+        let body = |id: u32, state: &str, overlays: Vec<u32>| {
+            let mut record = AppearanceRecord::template(world::APP_OBSTACLE).unwrap();
+            record.id = id;
+            record.icon_state = state.to_string();
+            record.overlays = overlays;
+            record.encode([32; 2])
+        };
+        let (turf, changed, dropped, unsent, held) = (70u32, 71u32, 72u32, 73u32, 74u32);
+        let mut rows = std::collections::BTreeMap::new();
+        for (id, state) in [(changed, "first"), (dropped, "dropped"), (unsent, "unsent"), (held, "held")] {
+            rows.insert(id, body(id, state, vec![]));
+        }
+        rows.insert(turf, body(turf, "turf", vec![changed, dropped, unsent, held]));
+        let mut trace = LinkTrace::open(&dir, 1).unwrap();
+        for id in [changed, dropped, held, turf] {
+            trace.frame(S2C_APPEARANCE, &rows[&id], None, Some(0));
+        }
+        trace.appearances_dropped(&dropped.to_le_bytes());
+        // The engine gave one member another body without sending it again.
+        rows.insert(changed, body(changed, "second", vec![]));
+        let looks = Looks::from(rows);
+        let mut sum = NamedLooks::default();
+        trace.named_cell(&looks, "4,5,6", turf, &mut sum);
+        trace.named(&sum, true);
+        // Sent again, the dropped member is no longer a fault.
+        trace.frame(S2C_APPEARANCE, looks.get(&dropped).unwrap(), None, Some(0));
+        let mut again = NamedLooks::default();
+        trace.named_cell(&looks, "4,5,6", turf, &mut again);
+        trace.named(&again, true);
+        drop(trace);
+
+        let path = std::fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        let mut rest = text.as_str();
+        for event in [
+            "look_sent_fault id=70 member=73 why=unsent",
+            "appearance_dropped ids=1 lacking=1",
+            "look_fault cell=4,5,6 turf_appearance=70 member=71 why=outdated",
+            "look_fault cell=4,5,6 turf_appearance=70 member=72 why=dropped",
+            "look_fault cell=4,5,6 turf_appearance=70 member=73 why=unsent",
+            "looks_named cells=1 members=4 faults=3",
+            "look_fault cell=4,5,6 turf_appearance=70 member=71 why=outdated",
+            "look_fault cell=4,5,6 turf_appearance=70 member=73 why=unsent",
+            "looks_named cells=1 members=4 faults=2",
         ] {
             rest = rest.split_once(event).unwrap_or_else(|| panic!("missing {event} in {text}")).1;
         }

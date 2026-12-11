@@ -425,6 +425,22 @@ impl Server {
         let _wire = crate::serve_samples::WireStage::Prepare.time();
         let _send = crate::serve_samples::SendTimer::start(false);
         self.map_checkpoint("tick-start", vm);
+        // Before any link is replaced by its projection: these send on the real link.
+        if debug_drop_delay().is_some() {
+            let now = Instant::now();
+            for c in &mut self.clients {
+                c.apply_held_drops(now);
+            }
+        }
+        let now = Instant::now();
+        for c in &mut self.clients {
+            c.tick_age_ms = now.saturating_duration_since(c.connected).as_millis() as u32;
+        }
+        if let Some(world) = self.world.as_ref() {
+            for c in &mut self.clients {
+                c.repair_looks(world);
+            }
+        }
         if self.capture_serial {
             // The serial oracle encodes during preparation. Publish lighting
             // before its first action and skip the join at the end of the pass.
