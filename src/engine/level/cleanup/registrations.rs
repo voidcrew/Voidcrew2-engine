@@ -82,6 +82,40 @@ impl Journal {
         true
     }
 
+    /// Skip queueing `id`'s owners when a write only stored non-tile keys/values
+    /// (and optional tile-free sublist `new_sublist`, which inherits `id`'s watched
+    /// owners so any later tile written into it still dirties those owners).
+    /// Returns `false` if an owner referencing `id` is currently mid-scan.
+    pub(crate) fn can_skip_set_dirty(
+        &self,
+        id: u32,
+        new_sublist: Option<u32>,
+        dead_old_sublist: Option<u32>,
+    ) -> bool {
+        let mut c = self.changes.borrow_mut();
+        let Some(owners) = c.lists.get(&id) else {
+            return true;
+        };
+        if let Some(scanning) = c.scanning_owner
+            && owners.contains(&scanning)
+        {
+            return false;
+        }
+        if let Some(sub_id) = new_sublist
+            && sub_id != id
+        {
+            let owners_copy: Vec<Owner> = owners.iter().copied().collect();
+            c.lists.entry(sub_id).or_default().extend(owners_copy);
+        }
+        if let Some(old_sub) = dead_old_sublist
+            && old_sub != id
+            && Some(old_sub) != new_sublist
+        {
+            c.lists.remove(&old_sub);
+        }
+        true
+    }
+
     /// Prune empty lists reclaimed by list GC from `journal.lists` without
     /// dirtying their former owners (unless an owner is currently mid-scan).
     pub(crate) fn prune_empty_dead_lists(&self, ids: &[u32]) {
@@ -1008,6 +1042,63 @@ mod tests {
             assert!(
                 !index.by_owner.contains_key(&Some(tile_zero)),
                 "tile with null root field must be skipped"
+            );
+        });
+    }
+
+    #[test]
+    fn incremental_set_and_append_skip_dirty_for_non_tiles_but_watch_sublists() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let f_sp = vm.alloc_name("_signal_procs");
+            let singleton = vm.heap().alloc(0, &[]);
+            let movable = vm.heap().alloc(0, &[]);
+            let tile_a = tile_id(2, 2, 1);
+            let tile_b = tile_id(3, 3, 1);
+            let sig = Val { tag: 0x06, data: vm.alloc_name("sig_test") };
+            let proc_v = Val::num(1.);
+
+            // Seed singleton._signal_procs with one existing tile registration.
+            let sp = vm.lists().create(vec![], false);
+            let tp_a = vm.lists().create(vec![], false);
+            vm.lists().set(tp_a, sig, proc_v);
+            vm.lists().set(sp, Val::object(tile_a), Val { tag: 0x28, data: tp_a });
+            vm.heap().set(singleton, f_sp, Val { tag: 0x28, data: sp });
+
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(index.journal.changes.borrow().pending.is_empty());
+
+            // 1. RegisterSignal on a non-tile movable inserts a tile-free sublist into `sp`:
+            // must NOT dirty `singleton`, AND must watch `tp_mob` under `singleton`.
+            let tp_mob = vm.lists().create(vec![], false);
+            vm.lists().set(tp_mob, sig, proc_v);
+            vm.lists().set(sp, Val::object(movable), Val { tag: 0x28, data: tp_mob });
+            assert!(
+                !index.journal.changes.borrow().pending.contains(&Some(singleton)),
+                "non-tile RegisterSignal with clean sublist must not dirty singleton"
+            );
+            assert!(
+                index.journal.watches_list(tp_mob),
+                "inserted clean sublist must inherit watched owners"
+            );
+
+            // 2. Appending a non-tile object to a watched list must NOT dirty `singleton`.
+            vm.lists().append(tp_mob, &[Val::object(movable)], &[]);
+            assert!(
+                !index.journal.changes.borrow().pending.contains(&Some(singleton)),
+                "appending non-tile to watched sublist must not dirty singleton"
+            );
+
+            // 3. Writing a tile into that inherited sublist MUST dirty `singleton`!
+            vm.lists().set(tp_mob, Val::object(tile_b), proc_v);
+            assert!(
+                index.journal.changes.borrow().pending.contains(&Some(singleton)),
+                "writing a tile into an inherited sublist must dirty singleton"
+            );
+            while !index.sync(vm).unwrap() {}
+            assert!(
+                index.by_tile.get(&tile_b).is_some_and(|e| e.contains(&(Some(singleton), f_sp, LISTENER))),
+                "resync after tile write in inherited sublist must index tile_b"
             );
         });
     }
