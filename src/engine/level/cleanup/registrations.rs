@@ -644,8 +644,8 @@ mod tests {
     #[test]
     fn removing_non_tile_signal_entry_skips_dirtying_singleton_owner() {
         crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
-            let listener = vm.heap().alloc(0);
-            let movable = vm.heap().alloc(0);
+            let listener = vm.heap().alloc(0, &[]);
+            let movable = vm.heap().alloc(0, &[]);
             let field = vm.alloc_name("_signal_procs");
             let tile = Val::object(tile_id(2, 2, 1));
             let sig_procs = vm.lists().create(vec![], false);
