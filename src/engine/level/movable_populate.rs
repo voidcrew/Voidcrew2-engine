@@ -341,9 +341,10 @@ impl PopulateSchema {
 }
 
 struct BlockerSpec {
-    base_app: Val,
+    base_raw: Val,
     base_plane: Val,
     follows_state: bool,
+    write_managed: bool,
     cache: HashMap<(u16, u16), (Val, Val)>,
 }
 
@@ -378,9 +379,9 @@ impl SpawnSpec {
             visit(v);
         }
         if let Some(b) = &self.blocker {
-            visit(b.base_app);
-            for &(app, list) in b.cache.values() {
-                visit(app);
+            visit(b.base_raw);
+            for &(raw, list) in b.cache.values() {
+                visit(raw);
                 visit(list);
             }
         }
@@ -432,7 +433,7 @@ impl SpawnSpec {
 
         if let Some(blocker) = &mut self.blocker {
             let key = (if blocker.follows_state { state_idx } else { 0 }, plane.offset);
-            let (flat_app, frozen_list) = if let Some(&cached) = blocker.cache.get(&key) {
+            let (raw_app, frozen_list) = if let Some(&cached) = blocker.cache.get(&key) {
                 cached
             } else {
                 let app_ids = vm.appearance_var_ids();
@@ -449,17 +450,20 @@ impl SpawnSpec {
                         .ok_or_else(|| "cannot shift emissive blocker plane".to_string())?;
                     changes.push((app_ids.plane, shifted));
                 }
-                let app = if changes.is_empty() {
-                    blocker.base_app
+                let raw_app = if changes.is_empty() {
+                    blocker.base_raw
                 } else {
-                    vm.appearance_with_fields(cx.frame, blocker.base_app, &changes)
+                    vm.appearance_with_fields(cx.frame, blocker.base_raw, &changes)
                 };
-                let frozen = vm.frozen_single_overlay(cx.frame, app);
-                blocker.cache.insert(key, (app, frozen));
-                (app, frozen)
+                let overlay_app = vm.overlay_appearance(cx.frame, raw_app).0;
+                let frozen = vm.frozen_single_overlay(cx.frame, overlay_app);
+                blocker.cache.insert(key, (raw_app, frozen));
+                (raw_app, frozen)
             };
             fields_buf.push((self.overlays_field, frozen_list));
-            fields_buf.push((self.managed_overlays_field, flat_app));
+            if blocker.write_managed {
+                fields_buf.push((self.managed_overlays_field, raw_app));
+            }
         }
 
         if let Some(colors) = &self.atom_colours {
@@ -634,21 +638,36 @@ fn build_spawn_spec(
             None
         }
         (Some(flat1), Some(flat2)) => {
-            if mo1 != Some(flat1) || mo2 != Some(flat2) {
-                return Err("managed_overlays does not match single overlay appearance".into());
-            }
+            let (raw1, raw2, write_managed) = match (mo1, mo2) {
+                (Some(m1), Some(m2)) if m1.tag == APPEARANCE && m2.tag == APPEARANCE => {
+                    if vm.overlay_appearance(cx.frame, m1).0 != flat1
+                        || vm.overlay_appearance(cx.frame, m2).0 != flat2
+                    {
+                        return Err(
+                            "managed_overlays does not convert to single overlay appearance".into(),
+                        );
+                    }
+                    (m1, m2, true)
+                }
+                (None, None) => (flat1, flat2, false),
+                _ => {
+                    return Err(
+                        "managed_overlays does not match single overlay appearance".into(),
+                    );
+                }
+            };
             let app_ids = vm.appearance_var_ids();
-            let base_blocker_plane = vm.appearance_field(flat1, app_ids.plane);
-            let follows_state = if flat1 == flat2 {
+            let base_blocker_plane = vm.appearance_field(raw1, app_ids.plane);
+            let follows_state = if raw1 == raw2 {
                 false
             } else if domain.len() > 1 {
-                let f1_state = vm.appearance_field(flat1, app_ids.icon_state);
-                let f2_state = vm.appearance_field(flat2, app_ids.icon_state);
+                let f1_state = vm.appearance_field(raw1, app_ids.icon_state);
+                let f2_state = vm.appearance_field(raw2, app_ids.icon_state);
                 if f1_state != state1 || f2_state != state2 {
                     return Err("overlay appearance differs in a way unrelated to icon_state".into());
                 }
-                let derived = vm.appearance_with_fields(cx.frame, flat1, &[(app_ids.icon_state, state2)]);
-                if derived != flat2 {
+                let derived = vm.appearance_with_fields(cx.frame, raw1, &[(app_ids.icon_state, state2)]);
+                if derived != raw2 {
                     return Err("overlay appearance has non-icon_state variation across samples".into());
                 }
                 true
@@ -656,9 +675,10 @@ fn build_spawn_spec(
                 return Err("overlay appearance differs across static samples".into());
             };
             Some(BlockerSpec {
-                base_app: flat1,
+                base_raw: raw1,
                 base_plane: base_blocker_plane,
                 follows_state,
+                write_managed,
                 cache: HashMap::new(),
             })
         }
@@ -1110,13 +1130,18 @@ mod tests {
             let state_a = api::make_text(&cx, "bush_1");
             let state_b = api::make_text(&cx, "bush_2");
             let app_ids = vm.appearance_var_ids();
-            let base_app = vm.intern_appearance(
+            let base_raw = vm.intern_appearance(
                 &frame,
                 vec![
                     (app_ids.icon_state, state_a),
                     (app_ids.plane, Val::num(13.)),
+                    (app_ids.dir, Val::num(2.)),
                 ],
-                Default::default(),
+                crate::runtime::AppearanceBits {
+                    dir_valid: true,
+                    preserve_dir: false,
+                    visible: true,
+                },
             );
             let mut spec = SpawnSpec {
                 class,
@@ -1134,9 +1159,10 @@ mod tests {
                 icon_state_domain: vec![state_a, state_b],
                 sync_base_icon_state: true,
                 blocker: Some(BlockerSpec {
-                    base_app,
+                    base_raw,
                     base_plane: Val::num(13.),
                     follows_state: true,
+                    write_managed: true,
                     cache: HashMap::new(),
                 }),
                 atom_colours: Some(vec![Val::null(), api::make_text(&cx, "#cce9eb")]),
@@ -1162,7 +1188,12 @@ mod tests {
             assert_eq!(flat.tag, APPEARANCE);
             assert_eq!(vm.appearance_field(flat, app_ids.plane), Val::num(-187.));
             assert_eq!(vm.appearance_field(flat, app_ids.icon_state), rolled);
-            assert_eq!(vm.heap().get(id, spec.managed_overlays_field), Some(flat));
+            assert_eq!(vm.appearance_field(flat, app_ids.dir), Val::num(0.));
+            let managed = vm.heap().get(id, spec.managed_overlays_field).unwrap();
+            assert_eq!(managed.tag, APPEARANCE);
+            assert_ne!(managed, flat, "managed_overlays keeps pre-strip dir_valid appearance");
+            assert_eq!(vm.appearance_field(managed, app_ids.dir), Val::num(2.));
+            assert_eq!(vm.overlay_appearance(&frame, managed).0, flat);
 
             let colors = vm.heap().get(id, spec.atom_colours_field).unwrap();
             let colors2 = vm.heap().get(id2, spec.atom_colours_field).unwrap();

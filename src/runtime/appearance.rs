@@ -1273,7 +1273,7 @@ impl<'a> Vm<'a> {
 
     /// The appearance an overlay entry `v` becomes, before and after dd.exe drops
     /// a set dir. Null and numbers (anything that has no appearance) stay null.
-    fn overlay_appearance(&self, f: &Frame, v: Val) -> (Val, Val) {
+    pub(crate) fn overlay_appearance(&self, f: &Frame, v: Val) -> (Val, Val) {
         let ids = self.appearance_var_ids();
         let floating = |key: u32, v: Val| vec![
             (key, v),
