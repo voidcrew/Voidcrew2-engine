@@ -11072,13 +11072,17 @@ impl Server {
                 self.resend_appearances(idx, ids);
             }
             C2S_APPEARANCE_DROPPED => {
-                // The client freed these; resend each the next time it is named.
-                let limit = self.config.client_limits.max_ids_per_message;
+                // The client freed these; resend each the next time it is named. DD forgets
+                // every id listed, and so must this: an id left marked as sent is never sent
+                // again, so a turf whose appearance was forgotten would go out naming an
+                // overlay the client no longer holds, and the client draws the turf without
+                // it. The frame size bounds the list, and forgetting sends nothing, so
+                // `max_ids_per_message` (a cap on answers) does not apply.
                 let c = &mut self.clients[idx];
-                for appid in body.chunks_exact(4).take(limit).filter_map(le32) {
+                for appid in body.chunks_exact(4).filter_map(le32) {
                     c.sent_appids.remove(&appid);
                 }
-                if let Some(trace) = &mut c.trace { trace.appearances_dropped(body, limit.min(body.len() / 4)); }
+                if let Some(trace) = &mut c.trace { trace.appearances_dropped(body, body.len() / 4); }
             }
             C2S_RESYNC_MOB => self.answer_poll(idx, Table::Mob, body.get(..4).unwrap_or(&[])),
             C2S_RESYNC_OBJ => self.answer_poll(idx, Table::Obj, body.get(..4).unwrap_or(&[])),
@@ -17871,8 +17875,10 @@ mod tests {
         assert_eq!(seen, (1u32..=80).collect::<Vec<_>>());
     }
 
+    /// `0x0073` is not an id list the server answers, so `max_ids_per_message` does not cut
+    /// it: DD forgets every appearance the client says it freed.
     #[test]
-    fn appearance_dropped_respects_max_ids_per_message() {
+    fn appearance_dropped_forgets_every_listed_id() {
         let mut limits = ClientLimits::default();
         limits.max_ids_per_message = 4;
         let config = ServerConfig {
@@ -17885,7 +17891,7 @@ mod tests {
         let mut client = MockClient::login(&mut server, addr);
         let conn = server.take_logins().pop().unwrap().connection;
         assert!(server.bind_vm_client(conn, 1));
-        for id in 1u32..=8 {
+        for id in 1u32..=9 {
             server.clients[0].sent_appids.insert(id);
         }
         let mut body = Vec::new();
@@ -17893,13 +17899,62 @@ mod tests {
             body.extend_from_slice(&id.to_le_bytes());
         }
         client.send(&mut server, C2S_APPEARANCE_DROPPED, &body);
-        assert_eq!(server.clients[0].sent_appids.len(), 4);
-        for id in 1u32..=4 {
-            assert!(!server.clients[0].sent_appids.contains(&id));
+        for id in 1u32..=8 {
+            assert!(!server.clients[0].sent_appids.contains(&id), "appearance {id} is still marked as sent");
         }
-        for id in 5u32..=8 {
-            assert!(server.clients[0].sent_appids.contains(&id));
-        }
+        assert!(server.clients[0].sent_appids.contains(&9), "an appearance the client did not list was forgotten");
+    }
+
+    /// The fault a cut-off `0x0073` caused: the client frees a turf's appearance and one of
+    /// its overlays, listing them far apart. When the turf is named again its appearance
+    /// goes out again, and the overlay must go out before it (DD sends an appearance's
+    /// members first); with the overlay still marked as sent the client drew the turf
+    /// without that overlay.
+    #[test]
+    fn overlay_dropped_late_in_a_long_list_is_sent_again_with_its_turf() {
+        let mut limits = ClientLimits::default();
+        limits.max_ids_per_message = 4;
+        let config = ServerConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            client_limits: limits,
+            ..ServerConfig::default()
+        };
+        let mut server = Server::bind(config).unwrap();
+        let (turf, kept, dropped) = (7001u32, 7002u32, 7003u32);
+        let mut world = crate::net::wire::capture_world_for_tests();
+        world.set_appearance_body(kept, layered_body(kept, "quarter kept", vec![], vec![]));
+        world.set_appearance_body(dropped, layered_body(dropped, "quarter dropped", vec![], vec![]));
+        world.set_appearance_body(turf, layered_body(turf, "sand", vec![kept, dropped], vec![]));
+        server.set_world(world);
+        let (mut c, _peer) = loopback_client();
+        let key = 0x7373_0001;
+        c.phase = Phase::Active;
+        c.key = Some(key);
+        c.skin_sent = true;
+        c.apply_limits(&server.config.client_limits);
+        server.clients.push(c);
+        let sent_ids = |server: &mut Server| -> Vec<u32> {
+            let frames = decode_queued_frames(&server.clients[0].out.to_vec(), key);
+            server.clients[0].out.clear();
+            appearances(&frames).into_iter().map(|(id, _)| id).collect()
+        };
+
+        let world = server.world.as_ref().unwrap();
+        server.clients[0].ensure_appid(world, turf);
+        assert_eq!(sent_ids(&mut server), vec![kept, dropped, turf]);
+
+        // The turf's appearance is first in the list; the overlay comes after more ids
+        // than `max_ids_per_message`.
+        let list: Vec<u8> = [turf, 11, 12, 13, 14, 15, 16, dropped].into_iter()
+            .flat_map(|id: u32| id.to_le_bytes())
+            .collect();
+        server.receive_command(0, C2S_APPEARANCE_DROPPED, list).unwrap();
+        assert!(!server.clients[0].intake.blocked());
+
+        let world = server.world.as_ref().unwrap();
+        server.clients[0].ensure_appid(world, turf);
+        assert_eq!(sent_ids(&mut server), vec![dropped, turf],
+            "the dropped overlay goes out again before the turf appearance that names it; the kept one does not");
     }
 
     #[test]
