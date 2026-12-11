@@ -2746,19 +2746,26 @@ mod tests {
 
     #[test]
     fn baseturfs_rebase_matches_load_on_top_open_closed_helper_and_override() {
-        with_test_vm(|vm| {
-            let add_class = |vm: &mut crate::runtime::Vm<'_>, path: &str| -> u32 {
-                let id = vm.class_paths.len() as u32;
-                vm.class_paths.push(path.to_owned());
-                id
+        let extra = [
+            ("/turf/open/misc/asteroid/sand/beach", "/turf"),
+            ("/turf/open/water/beach", "/turf"),
+            ("/turf/closed/mineral/volcanic", "/turf"),
+            ("/turf/open/misc/asteroid/basalt", "/turf"),
+            ("/turf/open/floor/plating", "/turf"),
+            ("/turf/open/space", "/turf"),
+            ("/turf/open/lava/smooth", "/turf"),
+        ];
+        crate::runtime::with_custom_classes_vm(&extra, &[], |vm| {
+            let class_of = |vm: &crate::runtime::Vm<'_>, path: &str| -> u32 {
+                vm.class_paths.iter().position(|p| p == path).unwrap() as u32
             };
-            let pad_sand = add_class(vm, "/turf/open/misc/asteroid/sand/beach");
-            let live_water = add_class(vm, "/turf/open/water/beach");
-            let live_rock = add_class(vm, "/turf/closed/mineral/volcanic");
-            let live_basalt = add_class(vm, "/turf/open/misc/asteroid/basalt");
-            let ruin_plating = add_class(vm, "/turf/open/floor/plating");
-            let space_turf = add_class(vm, "/turf/open/space");
-            let helper_lava = add_class(vm, "/turf/open/lava/smooth");
+            let pad_sand = class_of(vm, "/turf/open/misc/asteroid/sand/beach");
+            let live_water = class_of(vm, "/turf/open/water/beach");
+            let live_rock = class_of(vm, "/turf/closed/mineral/volcanic");
+            let live_basalt = class_of(vm, "/turf/open/misc/asteroid/basalt");
+            let ruin_plating = class_of(vm, "/turf/open/floor/plating");
+            let space_turf = class_of(vm, "/turf/open/space");
+            let helper_lava = class_of(vm, "/turf/open/lava/smooth");
 
             let string_lists_id = vm.lists().create(Vec::new(), false);
             add_global(vm, "string_lists", Val { tag: LIST, data: string_lists_id });

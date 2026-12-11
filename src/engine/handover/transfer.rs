@@ -1728,7 +1728,7 @@ fn name_rows(
 }
 
 /// `rd_ho_capture(spec)`: captures a built ruin into a portable JSON file.
-pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
     let (area, spec) = super::area_of(cx, args[0])?;
     let marks: Marks = cx.vm.engine.handover.marks.get().ok_or("rd_ho_mark has not been called")?;
@@ -2232,7 +2232,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         });
         hit
     };
-    let mut process_live_obj = |id: u32,
+    let process_live_obj = |id: u32,
                                 scratch: &[(u32, Val)],
                                 cap: &mut Cap,
                                 signal_handled_lists: &mut HashSet<u32>,
@@ -6183,7 +6183,7 @@ fn noop_offsets_dm_list(cx: &BridgeCx, offsets: &[(i32, i32)]) -> Val {
 
 /// `rd_ho_session_begin(spec)`: pop a single-use capture from the in-memory pool (or load `file`),
 /// run fail-closed validation, and open a GC-rooted sliced install session.
-pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
     // Claim any pre-parsed async job handle up front so early validation errors return its
     // pool entry and defer-drop the parsed JSON off the game thread instead of leaking the job.
@@ -6200,7 +6200,7 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .map(|jh| {
             let taken = cx.vm.engine.jobs.take_output::<pool::ParsedPoolEntry>(jh);
             let _ = cx.vm.engine.jobs.free(jh);
-            taken.map(pool::ParsedPoolEntry::take_parts)
+            taken.map(|p| p.take_parts())
         })
         .transpose()?;
 
@@ -6566,7 +6566,7 @@ pub(super) fn session_coa_done(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
 /// `rd_ho_session_step(handle, budget_ms)`: execute bounded detached allocation, list population,
 /// detached container placement, and non-turf field writes without mutating any live turf or registry.
-pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
     let handle = args[0].as_f32() as u32;
     let budget_ms = f64::from(args[1].as_f32()).clamp(0.5, 50.0);
@@ -6966,7 +6966,7 @@ pub(super) fn session_commit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 /// install native lighting, replay ruled registrations, and collect semantic join lists within a
 /// bounded wall-time budget. Returns `done = 0` until the final slice returns `done = 1` and the
 /// full semantic join tables (identical to `rd_ho_session_commit`).
-pub(super) fn session_commit_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn session_commit_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = args[0].as_f32() as u32;
     let budget_ms = f64::from(args[1].as_f32()).clamp(0.5, 50.0);
     session_commit_inner(cx, handle, budget_ms)

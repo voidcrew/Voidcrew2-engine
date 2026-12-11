@@ -561,17 +561,42 @@ fn first_landing_on_510_level_resolves_only_viewport_chunks() {
 fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_vis() {
     use crate::engine::bridge::{self as api, BridgeCx, BridgeOut};
     use crate::engine::handover::{self, pool, transfer};
-    use crate::engine::tiles::{Proto, Tiles, tile_id};
+    use crate::engine::tiles::{Proto, TileMap, tile_id};
     use crate::runtime::set_loc;
+    use std::rc::Rc;
 
     crate::runtime::with_test_vm(|vm| {
         let (w, h, d) = (64u16, 64u16, 2u16);
         let default_turf = vm.world.default_turf;
         let default_area = vm.world.default_area;
         let ground_area = vm.heap().alloc(default_area, &[]);
-        Tiles::install(vm, w, h, d, Proto { class: default_turf, area: ground_area });
+        let listen = vm.alloc_name("_listen_lookup");
+        let sig_procs = vm.alloc_name("_signal_procs");
+        {
+            let world = Rc::get_mut(&mut vm.world).unwrap();
+            let mut map = TileMap::new(
+                vm.type_field,
+                vm.density_id,
+                vm.opacity_id,
+                vec![],
+                world.ref_counts.clone(),
+                world.next_object_creation.clone(),
+            );
+            map.listener_fields.push(listen);
+            let tiles = Rc::new(map);
+            tiles.resize_xy(w, h);
+            tiles.grow_z(d, Proto { class: default_turf, area: ground_area });
+            world.bindings = tiles.bindings.clone();
+            world.tiles = Some(tiles.clone());
+            let grid = world.grid.get_mut();
+            grid.dimensions = (w.into(), h.into(), d.into());
+            grid.turfs.clear();
+            grid.positions.tiles = Some(tiles.clone());
+            world.contents.get_mut().tiles = Some(tiles);
+            world.class_var_order[default_turf as usize].extend([vm.name_id, listen, sig_procs]);
+        }
 
-        let mut world = multi_client_world(d);
+        let world = multi_client_world(d);
         let mut server = Server::bind(ServerConfig {
             listen: "127.0.0.1:0".parse().unwrap(),
             ..Default::default()
