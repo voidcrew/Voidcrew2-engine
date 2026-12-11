@@ -3127,6 +3127,10 @@ struct NativeSeeThroughState {
     resolved_key_dm_rev: u64,
     resolved_key_pending_global: u64,
     resolved_key_movable_z: Vec<(u16, u64)>,
+    below_movable_cache_valid: bool,
+    below_movable_cache_rev: u64,
+    below_movable_cache_z: Vec<(u16, u64, u64)>,
+    below_movable_has_any: bool,
 }
 
 impl NativeSeeThroughState {
@@ -3148,6 +3152,7 @@ impl NativeSeeThroughState {
         self.resolve_epoch = self.resolve_epoch.wrapping_add(1).max(1);
         self.resolved_views.clear();
         self.resolved_key_dims = (0, 0, 0);
+        self.below_movable_cache_valid = false;
     }
 
     fn invalidate(&mut self) {
@@ -3195,6 +3200,8 @@ struct VisState {
     revision: u64,
     /// Monotonic counter bumped only when a non-`pure_native` DM vis holder changes.
     dm_revision: u64,
+    /// Monotonic counter bumped when `by_movable` membership changes.
+    by_movable_revision: u64,
 }
 
 impl VisState {
@@ -3279,6 +3286,7 @@ impl VisState {
                     if let Some(holders) = self.by_movable.get_mut(&object) {
                         holders.retain(|&h| h != id);
                         if holders.is_empty() { self.by_movable.remove(&object); }
+                        self.by_movable_revision = self.by_movable_revision.wrapping_add(1);
                     }
                 }
                 VisPlace::Movable(_) | VisPlace::Other => {}
@@ -3318,6 +3326,7 @@ impl VisState {
                 }
                 VisPlace::Movable(object) if object < NATIVE_BORDER_BASE => {
                     self.by_movable.entry(object).or_default().push(id);
+                    self.by_movable_revision = self.by_movable_revision.wrapping_add(1);
                 }
                 VisPlace::Movable(_) | VisPlace::Other => {}
             }
@@ -7654,6 +7663,13 @@ impl Server {
             if ez >= depth || !self.native_see_through.level_may_have_st[usize::from(ez)] {
                 return;
             }
+            if crate::engine::level::see_through::below_z(vm, ez + 1)
+                .map(|b| b - 1)
+                .filter(|&b| b < depth)
+                .is_none()
+            {
+                return;
+            }
         }
         let mut below_stack: [Option<u16>; 64] = [None; 64];
         let mut below_heap: Vec<Option<u16>> = Vec::new();
@@ -7679,14 +7695,8 @@ impl Server {
         if !any_below_link {
             return;
         }
-        if !include_clients
-            && let Some((_, _, ez, _)) = extra_view
-            && below_slice[usize::from(ez)].is_none()
-        {
-            return;
-        }
-        let check_dm_vis = !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
-        let mut any_below_active = false;
+        let mut any_pending_below = false;
+        let mut any_dm_turf_below = false;
         let mut reachable_stack: [u16; 64] = [0; 64];
         let mut reachable_len = 0usize;
         let mut reachable_heap: Vec<u16> = Vec::new();
@@ -7696,13 +7706,11 @@ impl Server {
             };
             let mut hops = 0u16;
             loop {
-                if !any_below_active
-                    && (self.pending_objects.has_z(cur)
-                        || (check_dm_vis
-                            && (self.vis.dm_turf_holder_zs.contains_key(&cur)
-                                || !self.vis.by_movable.is_empty())))
-                {
-                    any_below_active = true;
+                if !any_pending_below && self.pending_objects.has_z(cur) {
+                    any_pending_below = true;
+                }
+                if !any_dm_turf_below && self.vis.dm_turf_holder_zs.contains_key(&cur) {
+                    any_dm_turf_below = true;
                 }
                 let seen = if reachable_heap.is_empty() {
                     reachable_stack[..reachable_len].contains(&cur)
@@ -7730,14 +7738,72 @@ impl Server {
                 cur = next_b;
             }
         }
-        if !any_below_active {
-            return;
-        }
         let reachable_slice: &[u16] = if reachable_heap.is_empty() {
             &reachable_stack[..reachable_len]
         } else {
             &reachable_heap
         };
+        let has_dm_edge = !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
+        let any_dm_movable_below = if has_dm_edge && !self.vis.by_movable.is_empty() {
+            let cache_hit = {
+                let nst = &self.native_see_through;
+                nst.below_movable_cache_valid
+                    && nst.below_movable_cache_rev == self.vis.by_movable_revision
+                    && nst.below_movable_cache_z.len() == reachable_slice.len()
+                    && nst
+                        .below_movable_cache_z
+                        .iter()
+                        .zip(reachable_slice.iter())
+                        .all(|(&(bz, mep, pep), &rbz)| {
+                            bz == rbz
+                                && self
+                                    .dm_vis_movable_epoch_by_z
+                                    .get(&bz)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    == mep
+                                && self
+                                    .pending_insert_epoch_by_z
+                                    .get(&bz)
+                                    .copied()
+                                    .unwrap_or(0)
+                                    == pep
+                        })
+            };
+            if cache_hit {
+                self.native_see_through.below_movable_has_any
+            } else {
+                let has_any = self.vis.by_movable.keys().any(|&obj| {
+                    self.world
+                        .as_ref()
+                        .and_then(|w| w.objects.get(obj))
+                        .is_some_and(|o| reachable_slice.contains(&o.z))
+                        || self
+                            .pending_objects
+                            .bucket_of(obj)
+                            .is_some_and(|b| reachable_slice.contains(&b.z()))
+                });
+                let nst = &mut self.native_see_through;
+                nst.below_movable_cache_valid = true;
+                nst.below_movable_cache_rev = self.vis.by_movable_revision;
+                nst.below_movable_cache_z.clear();
+                for &bz in reachable_slice {
+                    nst.below_movable_cache_z.push((
+                        bz,
+                        self.dm_vis_movable_epoch_by_z.get(&bz).copied().unwrap_or(0),
+                        self.pending_insert_epoch_by_z.get(&bz).copied().unwrap_or(0),
+                    ));
+                }
+                nst.below_movable_has_any = has_any;
+                has_any
+            }
+        } else {
+            false
+        };
+        let check_dm_vis = has_dm_edge && (any_dm_turf_below || any_dm_movable_below);
+        if !any_pending_below && !check_dm_vis {
+            return;
+        }
         let key_matches = {
             let nst = &self.native_see_through;
             nst.resolve_epoch != 0
