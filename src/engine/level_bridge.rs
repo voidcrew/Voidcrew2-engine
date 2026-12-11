@@ -30,6 +30,9 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         BridgeEntry { max_args: 7, ..entry("rd_region_obligations", 5, cleanup::query) },
         BridgeEntry { max_args: 6, ..entry("rd_region_scrub_safe_signals", 5, cleanup::scrub_safe_signals) },
         entry("rd_movable_unload_certify", 2, movable_unload::certify),
+        entry("rd_movable_spawn_certify", 2, movable_populate::certify),
+        entry("rd_planet_object_types", 1, crate::engine::planet::bridge::v2::object_types),
+        BridgeEntry { max_args: 7, ..entry("rd_planet_populate_objects", 6, movable_populate::populate_objects) },
         entry("rd_region_movable_candidates", 5, movable_unload::candidates),
         BridgeEntry { max_args: 6, ..entry("rd_region_bulk_delete_movables", 5, movable_unload::bulk_delete) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
@@ -193,6 +196,8 @@ mod session;
 pub(crate) mod cleanup;
 #[path = "level/movable_unload.rs"]
 pub(crate) mod movable_unload;
+#[path = "level/movable_populate.rs"]
+pub(crate) mod movable_populate;
 pub(crate) use session::Sessions;
 use session::{band,cancel,commit,commit_begin,finish,release_begin,release_rect};
 

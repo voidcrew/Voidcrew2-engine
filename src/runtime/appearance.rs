@@ -1337,6 +1337,15 @@ impl<'a> Vm<'a> {
         *self.appearances.borrow().entries[look.data as usize].get(&under).unwrap()
     }
 
+    /// Share an immutable 1-element `overlays` list between unobserved atoms.
+    /// Any DM `overlays` read uses `ensure_overlay_list` to hand out an owner-specific view.
+    pub(crate) fn frozen_single_overlay(&self, frame: &Frame, overlay: Val) -> Val {
+        let over = self.appearance_var_ids().overlays;
+        let items = Val { tag: 0x28, data: self.lists().create(vec![overlay], false) };
+        let look = self.intern_appearance(frame, vec![(over, items)], AppearanceBits::default());
+        *self.appearances.borrow().entries[look.data as usize].get(&over).unwrap()
+    }
+
     /// Publish a real owner-specific overlay view before a lazy holder becomes
     /// visible. Reflection and BYONDAPI field reads can return the raw list.
     pub(crate) fn own_installed_underlay(&self, frame: &Frame, turf: u32, mask: Val) {

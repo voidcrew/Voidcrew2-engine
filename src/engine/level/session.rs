@@ -189,6 +189,7 @@ impl Receipt {
 pub(crate) struct Sessions {
     pub(crate) cleanup: std::cell::RefCell<cleanup::Index>,
     pub(crate) movables: std::cell::RefCell<movable_unload::Registry>,
+    pub(crate) populate: std::cell::RefCell<movable_populate::Registry>,
     next: std::cell::Cell<u32>,
     active: std::cell::RefCell<BTreeMap<u32, Session>>,
 }
@@ -203,6 +204,7 @@ impl Sessions {
                 }
             }
         }
+        self.populate.try_borrow().ok()?.visit_roots(visit);
         Some(())
     }
 }

@@ -917,6 +917,93 @@ pub(crate) fn advance_lighting_cursor(
     })
 }
 
+const OBJECTS_KIND: usize = 1;
+
+/// Return distinct `/obj` class paths scheduled in `plans.objects` for a classic
+/// planet job, so DM can certify candidate classes once before native population.
+pub(crate) fn object_types(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let handle = job(cx, args[0])?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        if out.is_authored_recipe() {
+            return BridgeOut::Value(api::make_list(cx, &[]));
+        }
+        let mut seen = BTreeSet::new();
+        for level in &out.levels {
+            for &(_, class) in &level.level.plans.objects {
+                seen.insert(class);
+            }
+        }
+        let vals: Vec<Val> = seen
+            .into_iter()
+            .map(|data| Val {
+                tag: cx.frame.world.class_tags[data as usize],
+                data,
+            })
+            .collect();
+        BridgeOut::Value(api::make_list(cx, &vals))
+    })
+}
+
+/// Peek up to `max` unconsumed `plans.objects` rows from a classic planet job without
+/// advancing cursors. Returns `Ok(None)` for authored recipes (handled by DM).
+/// Each output row is `(depth_0, cell_index, class_id, level_width)`.
+/// Also returns `(per_depth_next_offsets, reached_end)`.
+pub(crate) fn peek_objects_batch(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    max: usize,
+    out_rows: &mut Vec<(usize, u32, TypeId, u16)>,
+) -> Result<Option<(Vec<(usize, usize)>, bool)>, String> {
+    out_rows.clear();
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        if out.is_authored_recipe() {
+            return None;
+        }
+        let mut next_offsets = Vec::new();
+        let mut remaining = max;
+        for (depth, level) in out.levels.iter().enumerate() {
+            let objects = &level.level.plans.objects;
+            let start = level.offsets.get()[OBJECTS_KIND];
+            if start >= objects.len() {
+                continue;
+            }
+            if remaining == 0 {
+                return Some((next_offsets, false));
+            }
+            let take = remaining.min(objects.len() - start);
+            let end = start + take;
+            let width = level.level.data.width;
+            out_rows.reserve(take);
+            for &(cell, class) in &objects[start..end] {
+                out_rows.push((depth, cell, class, width));
+            }
+            next_offsets.push((depth, end));
+            remaining -= take;
+            if end < objects.len() {
+                return Some((next_offsets, false));
+            }
+        }
+        Some((next_offsets, true))
+    })
+}
+
+/// Commit `plans.objects` cursor progress returned by `peek_objects_batch`.
+pub(crate) fn advance_objects_cursor(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    next_offsets: &[(usize, usize)],
+) -> Result<(), String> {
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        for &(depth, next) in next_offsets {
+            if let Some(level) = out.levels.get(depth) {
+                let mut offsets = level.offsets.get();
+                offsets[OBJECTS_KIND] = next.min(level.level.plans.objects.len());
+                level.offsets.set(offsets);
+            }
+        }
+    })
+}
+
 /// Turf references keep their coordinates across ChangeTurf, including same-type replacements.
 pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;
