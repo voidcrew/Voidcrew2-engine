@@ -15,6 +15,7 @@ struct Changes {
     pending: BTreeSet<Owner>,
     lists: HashMap<u32, BTreeSet<Owner>>,
     special: BTreeSet<u32>,
+    scanning_owner: Option<Owner>,
 }
 
 #[derive(Clone, Default)]
@@ -56,6 +57,25 @@ impl Journal {
 
     pub(crate) fn watches_field(&self, field: u32) -> bool {
         self.tile_fields.contains(&field)
+    }
+
+    /// Skip queueing `id`'s owners when a removal only dropped non-tile keys and
+    /// values (plus dead tile-free sublists that are immediately pruned from `lists`).
+    /// Returns `false` if an owner referencing `id` is currently mid-scan.
+    pub(crate) fn can_skip_removal_dirty(&self, id: u32, dead_sublists: &[u32]) -> bool {
+        let mut c = self.changes.borrow_mut();
+        let Some(owners) = c.lists.get(&id) else {
+            return true;
+        };
+        if let Some(scanning) = c.scanning_owner
+            && owners.contains(&scanning)
+        {
+            return false;
+        }
+        for &sub_id in dead_sublists {
+            c.lists.remove(&sub_id);
+        }
+        true
     }
 }
 
@@ -368,6 +388,8 @@ impl Index {
         let start = Instant::now();
         for unit in 0..4096 {
             if unit % 32 == 0 && unit != 0 && start.elapsed() >= Duration::from_millis(2) {
+                self.journal.changes.borrow_mut().scanning_owner =
+                    self.scan.as_ref().map(|s| s.owner);
                 return Ok(false);
             }
             if let Some(mut scan) = self.scan.take() {
@@ -378,6 +400,8 @@ impl Index {
                     self.by_owner.insert(scan.owner, scan.refs);
                 }
                 if touched_edges && start.elapsed() >= Duration::from_millis(2) {
+                    self.journal.changes.borrow_mut().scanning_owner =
+                        self.scan.as_ref().map(|s| s.owner);
                     return Ok(false);
                 }
                 continue;
@@ -390,10 +414,12 @@ impl Index {
             } else if let Some(owner) = self.journal.changes.borrow_mut().pending.pop_first() {
                 owner
             } else {
+                self.journal.changes.borrow_mut().scanning_owner = None;
                 return Ok(true);
             };
             self.scan = Some(self.start_owner(vm, owner));
         }
+        self.journal.changes.borrow_mut().scanning_owner = self.scan.as_ref().map(|s| s.owner);
         Ok(false)
     }
 
@@ -473,10 +499,11 @@ impl Index {
         let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
         for edge in 0..256 {
             if let Some(list) = scan.old.lists.pop_first() {
-                let owners = journal.lists.get_mut(&list).unwrap();
-                owners.remove(&owner);
-                if owners.is_empty() {
-                    journal.lists.remove(&list);
+                if let Some(owners) = journal.lists.get_mut(&list) {
+                    owners.remove(&owner);
+                    if owners.is_empty() {
+                        journal.lists.remove(&list);
+                    }
                 }
             } else if let Some((tile, f, flag)) = scan.old.targets.pop_first() {
                 if watch.checked() {
@@ -611,6 +638,46 @@ mod tests {
             assert!(index.cells.pending.is_empty());
             assert!(!index.by_tile.contains_key(&old.data));
             assert!(index.by_tile[&new.data].contains(&(Some(owner), field, LISTENER)));
+        });
+    }
+
+    #[test]
+    fn removing_non_tile_signal_entry_skips_dirtying_singleton_owner() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let listener = vm.heap().alloc(0);
+            let movable = vm.heap().alloc(0);
+            let field = vm.alloc_name("_signal_procs");
+            let tile = Val::object(tile_id(2, 2, 1));
+            let sig_procs = vm.lists().create(vec![], false);
+            let tile_sub = vm.lists().create(vec![], false);
+            vm.lists().set(tile_sub, Val::num(1.), Val::num(2.));
+            let mob_sub = vm.lists().create(vec![], false);
+            vm.lists().set(mob_sub, Val::num(3.), Val::num(4.));
+            vm.lists().set(sig_procs, tile, Val { tag: 0x28, data: tile_sub });
+            vm.lists().set(sig_procs, Val::object(movable), Val { tag: 0x28, data: mob_sub });
+            vm.heap().set(listener, field, Val { tag: 0x28, data: sig_procs });
+
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(index.by_tile.contains_key(&tile.data));
+            assert!(index.journal.changes.borrow().pending.is_empty());
+
+            // Removing a non-tile movable key and its dead tile-free sublist must not dirty listener.
+            vm.lists().subtract_items(sig_procs, &[Val::object(movable)]);
+            assert!(
+                index.journal.changes.borrow().pending.is_empty(),
+                "non-tile removal should not dirty singleton owner"
+            );
+            assert!(
+                !index.journal.changes.borrow().lists.contains_key(&mob_sub),
+                "dead sublist must be pruned from journal.lists"
+            );
+
+            // Removing a tile key must still dirty listener and update by_tile on sync.
+            vm.lists().subtract_items(sig_procs, &[tile]);
+            assert!(index.journal.changes.borrow().pending.contains(&Some(listener)));
+            while !index.sync(vm).unwrap() {}
+            assert!(!index.by_tile.contains_key(&tile.data));
         });
     }
 }

@@ -1596,15 +1596,28 @@ impl Lists<'_> {
     /// Remove an alist key with its value.
     pub(crate) fn remove_key(&self, id: u32, key: Val) -> bool {
         vm_count!(list_remove);
-        self.dirty(id);
         let alist = self.is_alist(id);
+        let inc_sync = alist && !crate::engine::rustdream_disabled("cleanup_inc_sync");
+        if inc_sync {
+            probe::list(id);
+            self.taint_native_adj(id);
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+            if let Some(p) = self.region_profile { p.list(id, true, "list.dirty"); }
+        } else {
+            self.dirty(id);
+        }
         let akey = self.key(key);
-        let mut assoc = self.assoc.borrow_mut();
-        let Some(assoc) = assoc.get_mut(id as usize) else { return false };
-        let removed = assoc.remove(akey);
+        let removed = {
+            let mut assoc = self.assoc.borrow_mut();
+            let Some(assoc) = assoc.get_mut(id as usize) else { return false };
+            assoc.remove(akey)
+        };
         if let Some(value) = removed {
             if alist { counted::track_remove(self.counts, key); }
             counted::track_remove(self.counts, value);
+            if inc_sync {
+                self.maybe_dirty_cleanup_after_removal(id, &[(key, value)]);
+            }
             true
         } else {
             false
@@ -1726,14 +1739,20 @@ impl Lists<'_> {
     /// Batch the ordinary-list last-occurrence removals without repeated shifts.
     pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
         if let Some(p) = self.region_profile { p.list(id, true, "list.subtract_items"); }
-        self.touch(id);
         if !crate::engine::rustdream_disabled("cleanup_inc_sync")
             && !self.is_alist(id)
             && self.is_assoc_only(id)
         {
-            let _ = self.subtract_assoc_only_inner(id, rhs);
+            probe::list(id);
+            self.taint_native_adj(id);
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+            let pairs = self.subtract_assoc_only_inner(id, rhs);
+            if !pairs.is_empty() {
+                self.maybe_dirty_cleanup_after_removal(id, &pairs);
+            }
             return;
         }
+        self.touch(id);
         let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
         for &value in rhs {
             if let Some(key) = equality_key(value) {
@@ -1850,6 +1869,62 @@ impl Lists<'_> {
             }
         }
         removed_pairs
+    }
+
+    fn list_has_no_tiles_or_sublists(&self, id: u32) -> bool {
+        if !self.is_live(id) {
+            return true;
+        }
+        let no_ref = |v: Val| {
+            v.tag != 0x28 && !(v.tag == 0x29 && crate::engine::tiles::is_tile(v.data))
+        };
+        if let Some(items) = self.items.borrow().get(id as usize)
+            && !items.as_slice().iter().copied().all(no_ref)
+        {
+            return false;
+        }
+        if let Some(assoc) = self.assoc.borrow().get(id as usize)
+            && !assoc.iter().all(|(k, v)| no_ref(k) && no_ref(v))
+        {
+            return false;
+        }
+        true
+    }
+
+    /// Notify `cleanup::Journal` only if any removed `(key, value)` entry could hold
+    /// a tile reference or an aliased/non-trivial sublist. Dead tile-free sublists
+    /// (such as `_signal_procs[movable]` tables) are pruned from `journal.lists`.
+    fn maybe_dirty_cleanup_after_removal(&self, id: u32, removed_pairs: &[(Val, Val)]) {
+        let cleanup = {
+            let counts = self.counts.borrow();
+            match &counts.cleanup {
+                Some(j) => j.clone(),
+                None => return,
+            }
+        };
+        let mut dead_sublists: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+        let mut needs_dirty = false;
+        for &(k, v) in removed_pairs {
+            if k.tag == 0x28
+                || (k.tag == 0x29 && crate::engine::tiles::is_tile(k.data))
+                || (v.tag == 0x29 && crate::engine::tiles::is_tile(v.data))
+            {
+                needs_dirty = true;
+                break;
+            }
+            if v.tag == 0x28 {
+                if self.counts.borrow().list(v.data) == 0 && self.list_has_no_tiles_or_sublists(v.data)
+                {
+                    dead_sublists.push(v.data);
+                } else {
+                    needs_dirty = true;
+                    break;
+                }
+            }
+        }
+        if needs_dirty || !cleanup.can_skip_removal_dirty(id, &dead_sublists) {
+            cleanup.list_write(id);
+        }
     }
 
     /// Remove scrubbed tile keys from a listener's `_signal_procs` list without
