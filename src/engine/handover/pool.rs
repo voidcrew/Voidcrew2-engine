@@ -411,6 +411,16 @@ pub(crate) fn request_stop() {
 }
 
 #[cfg(test)]
+static POOL_TEST_GUARD: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    let guard = POOL_TEST_GUARD.lock().unwrap_or_else(|e| e.into_inner());
+    reset_for_test();
+    guard
+}
+
+#[cfg(test)]
 pub(crate) fn reset_for_test() {
     let (lock, cvar) = &*POOL;
     let mut pool = lock.lock().unwrap_or_else(|e| e.into_inner());

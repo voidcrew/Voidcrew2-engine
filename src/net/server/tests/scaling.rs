@@ -565,8 +565,11 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
     use crate::runtime::set_loc;
     use std::rc::Rc;
 
+    let _pool_guard = pool::test_lock();
+
     crate::runtime::with_test_vm(|vm| {
         let (w, h, d) = (64u16, 64u16, 2u16);
+        let obj_class = vm.class_paths.iter().position(|p| p == "/obj").unwrap() as u32;
         let default_turf = vm.world.default_turf;
         let default_area = vm.world.default_area;
         let ground_area = vm.heap().alloc(default_area, &[]);
@@ -625,9 +628,9 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         // Place an old movable + stale vis_contents on site A (6,6,2) so Client 0 holds them before install.
         let f = vm.standalone_frame(Val::null(), 0);
         let site_a_t0 = tile_id(6, 6, 2);
-        let old_obj = vm.heap().alloc(4, &[]);
+        let old_obj = vm.heap().alloc(obj_class, &[(vm.type_field, Val { tag: 0x3f, data: obj_class })]);
         set_loc(&f, old_obj, Val::object(site_a_t0));
-        let stale_vis_item = vm.heap().alloc(4, &[]);
+        let stale_vis_item = vm.heap().alloc(obj_class, &[(vm.type_field, Val { tag: 0x3f, data: obj_class })]);
         let vc_field = vm.special_list_ids()[4];
         let stale_vc = vm.lists().create(vec![Val::object(stale_vis_item)], false);
         let mut tf = vm.standalone_frame(Val::object(site_a_t0), 0);
@@ -641,6 +644,9 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
             }
             server.flush_vm_object_deltas(vm);
             server.flush_vis_contents(vm);
+            server.resync_view(vm, conn_adj, view_adj);
+            server.resync_view(vm, conn_far, view_far);
+            server.flush_vm_object_deltas(vm);
         };
         drain_tick(vm, &mut server);
         assert!(server.clients[0].held_by_object.contains_key(&old_obj), "adjacent client sees pre-install object");
@@ -668,8 +674,8 @@ fn handover_install_updates_adjacent_and_late_arriving_clients_and_replaces_old_
         let b_area = vm.heap().alloc(default_area, &[]);
         set_loc(&f, b_t0, Val::object(b_area));
         set_loc(&f, b_t1, Val::object(b_area));
-        let b_obj = vm.heap().alloc(4, &[]);
-        let b_vis = vm.heap().alloc(4, &[]);
+        let b_obj = vm.heap().alloc(obj_class, &[(vm.type_field, Val { tag: 0x3f, data: obj_class })]);
+        let b_vis = vm.heap().alloc(obj_class, &[(vm.type_field, Val { tag: 0x3f, data: obj_class })]);
         set_loc(&f, b_obj, Val::object(b_t0));
         set_loc(&f, b_vis, Val::object(b_t1));
         let b_vc = vm.lists().create(vec![Val::object(b_vis)], false);

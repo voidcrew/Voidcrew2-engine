@@ -66,7 +66,6 @@ pub(super) struct PreTurfState {
     pub(super) light_power: Val,
     pub(super) light_color: Val,
     pub(super) turf_flags: u32,
-    pub(super) excited: bool,
     pub(super) explosive_resistance: f32,
     pub(super) listen_pairs: HashSet<(String, u32)>,
 }
@@ -1033,7 +1032,6 @@ pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             let light_power_id = cx.vm.string_ids("light_power").first().copied();
             let light_color_id = cx.vm.string_ids("light_color").first().copied();
             let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-            let excited_id = cx.vm.string_ids("excited").first().copied();
             let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
             let listen_ids = cx.vm.string_ids("_listen_lookup");
             for rect in &area.0 {
@@ -1077,9 +1075,6 @@ pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             .and_then(|fid| heap.get(tid, fid))
                             .filter(|v| v.tag == 0x2a)
                             .map_or(0, |v| v.as_f32() as u32);
-                        let excited = excited_id
-                            .and_then(|fid| heap.get(tid, fid))
-                            .is_some_and(|v| v.truthy());
                         let explosive_resistance = exp_res_id
                             .and_then(|fid| heap.get(tid, fid))
                             .filter(|v| v.tag == 0x2a)
@@ -1122,7 +1117,6 @@ pub(crate) fn mark(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 light_power,
                                 light_color,
                                 turf_flags,
-                                excited,
                                 explosive_resistance,
                                 listen_pairs,
                             },
@@ -1901,7 +1895,10 @@ mod tests {
             assert_eq!(rep["ok"], true, "install rep: {rep}");
             assert_eq!(vm.heap().own(t5, dyn_lum_id).unwrap().as_f32(), 0.5);
             assert_eq!(vm.heap().own(t5, turf_flags_id).unwrap().as_f32(), 112.0);
-            assert_eq!(vm.heap().own(t5, excited_id).unwrap().as_f32(), 1.0);
+            assert!(
+                vm.heap().own(t5, excited_id).is_none(),
+                "excited must not be copied in noop_deltas without an excited_group"
+            );
             let inst_obj = vm.world.contents.borrow().get(t5)[0];
             let expected_ref = vm.ref_text(Val::object(inst_obj));
             let t5_traits = vm.heap().own(t5, traits_id).unwrap();
@@ -2133,12 +2130,9 @@ mod tests {
         });
     }
 
-    static TEST_POOL_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     #[test]
     fn pool_single_use_demand_eviction_and_stop() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         pool::configure(Some(10 * 1024 * 1024));
         pool::set_targets(vec![
             pool::BgTarget {
@@ -2203,8 +2197,7 @@ mod tests {
 
     #[test]
     fn sliced_session_gc_safety_abort_and_commit_with_unload() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         with_test_vm(|vm| {
             let ground_area = setup_tile_world(vm, 12, 12, 2);
             let default_turf = vm.world.default_turf;
@@ -2397,8 +2390,7 @@ mod tests {
 
     #[test]
     fn async_parse_and_sliced_commit_respect_gc_and_return_unused() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         with_test_vm(|vm| {
             let ground_area = setup_tile_world(vm, 10, 10, 2);
             let default_turf = vm.world.default_turf;
@@ -2568,8 +2560,7 @@ mod tests {
 
     #[test]
     fn pre_commit_abort_queued_cancel_vis_cleanup_and_pos_index() {
-        let _guard = TEST_POOL_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         with_test_vm(|vm| {
             // 1. lists.replace_items must invalidate PosIndex so contains() stays accurate.
             let big_list = vm.lists().create((0..40).map(|n| Val::num(n as f32)).collect(), false);
@@ -2848,7 +2839,7 @@ mod tests {
 
     #[test]
     fn additive_multi_owner_demand_priority_eviction_pinning_and_cancel() {
-        pool::reset_for_test();
+        let _guard = pool::test_lock();
         let mk_entry = |key: &str, bytes: usize| pool::PoolEntry {
             key: key.to_owned(),
             doc_json: std::sync::Arc::from(vec![b'x'; bytes].into_boxed_slice()),
