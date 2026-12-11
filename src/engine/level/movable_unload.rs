@@ -21,6 +21,15 @@ const EXCLUDED_ROOTS: &[&str] = &[
     "/obj/structure/overmap",
 ];
 
+/// Signal-only singleton elements whose `Detach()` only unregisters their signals
+/// from the host without modifying any other world or element state.
+const SAFE_MOVABLE_SIGNAL_ELEMENTS: &[&str] = &[
+    "/datum/element/floor_placeable",
+    "/datum/element/contextual_screentip_tools",
+    "/datum/element/decal",
+    "/datum/element/rust",
+];
+
 const FORBIDDEN_FIELDS: &[&str] = &[
     "_listen_lookup",
     "_signal_procs",
@@ -138,6 +147,10 @@ struct MovableSchema {
     matrix_class: Option<u32>,
     forbidden: HashSet<u32>,
     listen_lookup: Vec<u32>,
+    signal_procs: Vec<u32>,
+    safe_signal_elements: HashSet<u32>,
+    element_detach_ids: Vec<u32>,
+    decal_detached_ids: Vec<u32>,
     datum_flags: Vec<u32>,
     opacity: Vec<u32>,
     smoothing_flags: Vec<u32>,
@@ -192,12 +205,26 @@ impl MovableSchema {
             .iter()
             .position(|p| p == "/matrix")
             .map(|i| i as u32);
+        let mut safe_signal_elements = HashSet::new();
+        if !crate::engine::rustdream_disabled("movable_bulk_fast") {
+            for &path in SAFE_MOVABLE_SIGNAL_ELEMENTS {
+                if let Some(c) = vm.class_paths.iter().position(|p| p == path)
+                    && vm.destructor(c).is_none()
+                {
+                    safe_signal_elements.insert(c as u32);
+                }
+            }
+        }
         Self {
             excluded_classes,
             armor_classes,
             matrix_class,
             forbidden,
             listen_lookup: names(vm, "_listen_lookup"),
+            signal_procs: names(vm, "_signal_procs"),
+            safe_signal_elements,
+            element_detach_ids: vm.string_ids("element_detach"),
+            decal_detached_ids: vm.string_ids("turf_decal_detached"),
             datum_flags: names(vm, "datum_flags"),
             opacity: names(vm, "opacity"),
             smoothing_flags: names(vm, "smoothing_flags"),
@@ -366,6 +393,94 @@ impl MovableSchema {
         })
     }
 
+    /// Validate that `_listen_lookup` contains only registrations from audited
+    /// signal-only singleton elements, returning `(listen_field, Vec<(listener_id, lsp_field, lsp_id)>)`.
+    fn extract_safe_signal_listeners(
+        &self,
+        vm: &Vm,
+        id: u32,
+        listen_field: u32,
+        lv: Val,
+        counts: &crate::runtime::refcount::RefCounts,
+        out_listeners: &mut Vec<(u32, u32, u32)>,
+    ) -> bool {
+        out_listeners.clear();
+        if self.safe_signal_elements.is_empty() {
+            return false;
+        }
+        let lists = vm.lists();
+        if lv.tag != 0x28 || !lists.is_live(lv.data) || lists.is_alist(lv.data) || counts.list(lv.data) != 1 {
+            return false;
+        }
+        let lid = lv.data;
+        let sig_keys = lists.items(lid);
+        for sig_key in sig_keys {
+            if is_text_val(vm, sig_key, &self.element_detach_ids, "element_detach")
+                || is_text_val(vm, sig_key, &self.decal_detached_ids, "turf_decal_detached")
+            {
+                return false;
+            }
+            let Some(lval) = lists.get(lid, sig_key) else {
+                return false;
+            };
+            let mut listener_ids: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
+            if lval.tag == 0x29 {
+                listener_ids.push(lval.data);
+            } else if lval.tag == 0x28 && lists.is_live(lval.data) && !lists.is_alist(lval.data) {
+                for v in lists.items(lval.data) {
+                    if v.tag != 0x29 {
+                        return false;
+                    }
+                    listener_ids.push(v.data);
+                }
+            } else {
+                return false;
+            }
+            for listener_id in listener_ids {
+                if listener_id == id {
+                    return false;
+                }
+                let Some(lclass) = vm.heap().class_of(listener_id) else {
+                    return false;
+                };
+                if !self.safe_signal_elements.contains(&lclass) {
+                    return false;
+                }
+                let Some((lsp_field, spv)) = self.signal_procs.iter().find_map(|&f| {
+                    let v = vm.heap().get(listener_id, f)?;
+                    (v.tag != 0).then_some((f, v))
+                }) else {
+                    return false;
+                };
+                if spv.tag != 0x28 || !lists.is_live(spv.data) {
+                    return false;
+                }
+                let lsp_id = spv.data;
+                let Some(tp_val) = lists.get(lsp_id, Val::object(id)) else {
+                    return false;
+                };
+                if tp_val.tag != 0x28 || !lists.is_live(tp_val.data) || lists.is_alist(tp_val.data) {
+                    return false;
+                }
+                // Every signal the listener thinks it has on `id` must be in `id._listen_lookup`.
+                let all_in_lookup = lists
+                    .items(tp_val.data)
+                    .into_iter()
+                    .all(|k| lists.get(lid, k).is_some());
+                if !all_in_lookup {
+                    return false;
+                }
+                let entry = (listener_id, lsp_field, lsp_id);
+                if !out_listeners.contains(&entry) {
+                    out_listeners.push(entry);
+                }
+            }
+        }
+        let _ = listen_field;
+        !out_listeners.is_empty()
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn instance_eligible(
         &self,
         vm: &Vm,
@@ -377,8 +492,14 @@ impl MovableSchema {
         walk_refs: &HashSet<u32>,
         filter_owners: &HashSet<u32>,
         own: &mut Vec<(u32, Val)>,
+        safe_listeners: &mut Vec<(u32, u32, u32)>,
+        listen_field_out: &mut Option<u32>,
     ) -> bool {
-        if counts.object(id) != 1 {
+        safe_listeners.clear();
+        *listen_field_out = None;
+        let obj_refs = counts.object(id);
+        let allow_signal_detach = !self.safe_signal_elements.is_empty();
+        if obj_refs == 0 || (!allow_signal_detach && obj_refs != 1) {
             return false;
         }
         if roots.contains(&Vm::root_key(Val::object(id)))
@@ -459,6 +580,14 @@ impl MovableSchema {
         for &(f, v) in own.iter() {
             if self.forbidden.contains(&f) {
                 if v.truthy() && (v.tag != 0x28 || lists.len(v.data) != 0) {
+                    if allow_signal_detach
+                        && self.listen_lookup.contains(&f)
+                        && listen_field_out.is_none()
+                        && self.extract_safe_signal_listeners(vm, id, f, v, counts, safe_listeners)
+                    {
+                        *listen_field_out = Some(f);
+                        continue;
+                    }
                     return false;
                 }
                 continue;
@@ -518,6 +647,13 @@ impl MovableSchema {
                 }
                 _ => {}
             }
+        }
+        // Sole reference check: 1 from tile.contents + 1 from each audited singleton
+        // element's `_signal_procs` (each non-alist `_signal_procs` holds 1 key ref in
+        // `items`, and an alist holds 1 key ref in `assoc`).
+        let expected_refs = 1 + safe_listeners.len() as u32;
+        if obj_refs != expected_refs {
+            return false;
         }
         true
     }
@@ -619,6 +755,17 @@ pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Resu
             {
                 continue;
             }
+            if !crate::engine::rustdream_disabled("movable_bulk_fast")
+                && ((SAFE_MOVABLE_SIGNAL_ELEMENTS.contains(&target.as_str())
+                    && member == "_signal_procs")
+                    || (target == "/list"
+                        && matches!(
+                            site.as_str(),
+                            "/datum/proc/RegisterSignal" | "/datum/proc/RegisterSignals"
+                        )))
+            {
+                continue;
+            }
         }
         if !is_ctor {
             if target == "/list"
@@ -627,6 +774,17 @@ pub(crate) fn validate_probe_report(vm: &Vm, report: Val, is_ctor: bool) -> Resu
                     site.as_str(),
                     "/atom/Destroy" | "/obj/Destroy" | "/atom/movable/Destroy"
                 )
+            {
+                continue;
+            }
+            if !crate::engine::rustdream_disabled("movable_bulk_fast")
+                && ((SAFE_MOVABLE_SIGNAL_ELEMENTS.contains(&target.as_str())
+                    && member == "_signal_procs")
+                    || (target == "/list"
+                        && matches!(
+                            site.as_str(),
+                            "/datum/proc/UnregisterSignal" | "/datum/proc/_clear_signal_refs"
+                        )))
             {
                 continue;
             }
@@ -770,10 +928,41 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     if occupied.is_empty() {
         return done_empty(cx, r.y + r.h);
     }
+    let fast_bulk = !crate::engine::rustdream_disabled("movable_bulk_fast");
+    let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
+    let mut any_certified = !fast_bulk;
+    if fast_bulk {
+        let reg = vm.engine.bands.movables.borrow();
+        let contents = vm.world.contents.borrow();
+        for tile_id in occupied {
+            let members = contents.get(tile_id);
+            if members.is_empty() {
+                continue;
+            }
+            let has_cert = members.iter().any(|&id| {
+                vm.heap()
+                    .class_of(id)
+                    .is_some_and(|c| reg.certified.contains(&c))
+            });
+            if has_cert {
+                any_certified = true;
+                let (_, y, _) = tile_xyz(tile_id);
+                by_row.entry(y).or_default().push(tile_id);
+            }
+        }
+    } else {
+        for tile_id in occupied {
+            let (_, y, _) = tile_xyz(tile_id);
+            by_row.entry(y).or_default().push(tile_id);
+        }
+    }
+    if !any_certified || by_row.is_empty() {
+        return done_empty(cx, r.y + r.h);
+    }
     let Ok(roots) = vm.active_and_transient_roots(cx.frame) else {
         return done_empty(cx, r.y + r.h);
     };
-    let range_members: HashSet<u32> = vm.world.range_members.borrow().iter().copied().collect();
+    let range_members_guard = vm.world.range_members.borrow();
     let walk_refs: HashSet<u32> = {
         let walks = vm.lifecycle.walks.borrow();
         let mut set = HashSet::with_capacity(walks.len() * 2);
@@ -786,20 +975,39 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         set
     };
     let filter_owners = vm.world.filters.active_owners();
+    // Snapshot every object currently on any connected client's `.screen` ONCE
+    // per slice instead of scanning all 60 clients' screens per deleted object.
+    let screen_items: Option<HashSet<u32>> = fast_bulk.then(|| {
+        let mut set = HashSet::new();
+        let clients = vm.vm_clients.borrow();
+        if !clients.is_empty() {
+            let lists = cx.frame.lists();
+            for &client in clients.iter() {
+                if let Some(screen) = vm.field_by_name(Val::object(client), "screen")
+                    && screen.tag == 0x28
+                {
+                    lists.with_positions(screen.data, |items| {
+                        for &v in items {
+                            if v.tag == 0x29 {
+                                set.insert(v.data);
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        set
+    });
 
-    let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
-    for tile_id in occupied {
-        let (_, y, _) = tile_xyz(tile_id);
-        by_row.entry(y).or_default().push(tile_id);
-    }
     let mut area_clean_cache: HashMap<u32, bool> = HashMap::new();
-    let mut deleted = 0usize;
     let mut skipped = 0usize;
     let mut done = true;
     let mut next_y = r.y + r.h;
     let mut rows_done = 0usize;
-    let mut row_delete = Vec::new();
+    let mut slice_delete: Vec<(u32, Option<u32>)> = Vec::new();
+    let mut remove_from_sigprocs: HashMap<(u32, u32, u32), Vec<Val>> = HashMap::new();
     let mut own = Vec::new();
+    let mut safe_listeners: Vec<(u32, u32, u32)> = Vec::new();
 
     for (row_y, row_tiles) in by_row {
         if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
@@ -808,7 +1016,6 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             break;
         }
         rows_done += 1;
-        row_delete.clear();
         {
             let mut reg = vm.engine.bands.movables.borrow_mut();
             let Registry {
@@ -851,6 +1058,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         skipped += 1;
                         continue;
                     }
+                    let mut listen_field = None;
                     let eligible = {
                         let counts = vm.world.ref_counts.borrow();
                         schema.instance_eligible(
@@ -859,26 +1067,72 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             id,
                             &counts,
                             &roots,
-                            &range_members,
+                            &range_members_guard,
                             &walk_refs,
                             &filter_owners,
                             &mut own,
+                            &mut safe_listeners,
+                            &mut listen_field,
                         )
                     };
                     if !eligible || vm.vars_view_holds(id, &roots) {
                         skipped += 1;
                         continue;
                     }
-                    row_delete.push(id);
+                    for &entry in &safe_listeners {
+                        remove_from_sigprocs
+                            .entry(entry)
+                            .or_default()
+                            .push(Val::object(id));
+                    }
+                    slice_delete.push((id, listen_field));
                 }
             }
         }
-        for &id in &row_delete {
-            vm.remove_from_client_screens(cx.frame, id);
-            vm.retire_private_movable_views(id);
-            vm.delete_movable(cx.frame, id);
+    }
+    drop(range_members_guard);
+
+    // Detach safe external singleton listeners BEFORE tombstoning the movables so
+    // `lists.key(Val::object(id))` still observes each object's live class rank.
+    if !remove_from_sigprocs.is_empty() {
+        let lists = vm.lists();
+        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
+        let mut listener_updates: Vec<(u32, u32, u32, Vec<(u32, Val)>)> = Vec::new();
+        for ((listener_id, lsp_field, lsp_id), obj_vals) in remove_from_sigprocs {
+            if !lists.is_live(lsp_id) {
+                continue;
+            }
+            if inc_sync {
+                let (ok, removed) = lists.scrub_signal_procs_keys(lsp_id, &obj_vals);
+                if ok && !removed.is_empty() {
+                    listener_updates.push((listener_id, lsp_field, lsp_id, removed));
+                }
+            } else if lists.is_alist(lsp_id) {
+                for ov in obj_vals {
+                    lists.remove_key(lsp_id, ov);
+                }
+            } else {
+                lists.subtract_items(lsp_id, &obj_vals);
+            }
         }
-        deleted += row_delete.len();
+        if !listener_updates.is_empty() {
+            let mut index = vm.engine.bands.cleanup.borrow_mut();
+            for (listener_id, lsp_field, lsp_id, removed) in &listener_updates {
+                index.apply_scrubbed_listener_removals(vm, *listener_id, *lsp_field, *lsp_id, removed);
+            }
+        }
+    }
+
+    let deleted = slice_delete.len();
+    for &(id, listen_field) in &slice_delete {
+        if let Some(f) = listen_field {
+            vm.heap().set(id, f, Val::null());
+        }
+        if screen_items.as_ref().is_none_or(|set| set.contains(&id)) {
+            vm.remove_from_client_screens(cx.frame, id);
+        }
+        vm.retire_private_movable_views(id);
+        vm.delete_movable(cx.frame, id);
     }
 
     Ok(BridgeOut::Value(api::make_assoc(

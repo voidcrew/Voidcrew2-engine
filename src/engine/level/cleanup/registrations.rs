@@ -270,7 +270,7 @@ impl Index {
     /// list (`lsp_id`). Avoids dirtying singleton elements (e.g. watery_tile / decal) that
     /// still hold tens of thousands of tiles on other live planets.
     /// Falls back to `journal.list_write(lsp_id)` whenever the owner is not already cleanly indexed.
-    pub(super) fn apply_scrubbed_listener_removals(
+    pub(in super::super) fn apply_scrubbed_listener_removals(
         &mut self,
         vm: &Vm,
         listener_id: u32,
