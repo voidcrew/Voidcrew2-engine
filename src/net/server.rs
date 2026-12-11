@@ -933,6 +933,11 @@ struct MapLink {
     // Off-cache cells currently referenced by visible vis_contents, and the
     // turf appearance / area binding last published for each one.
     vis_remote: std::collections::BTreeMap<(u16, u16, u16), (u32, u32)>,
+    // Off-cache leaf turfs (in `vis_remote` with no non-empty turf holder in
+    // `vis_sent`) whose appearance was last published via `0x00d8`. Stock
+    // DreamSeeker creates an off-cache projected turf from its `0x00d8` turf
+    // record (real `appid`, `items = []`), not from `0x00f1` alone.
+    vis_remote_sent: std::collections::BTreeMap<(u16, u16, u16), u32>,
     /// Off-grid anchor turfs retained by this viewer's extended map objects.
     remote_anchors: std::collections::BTreeMap<(u16, u16, u16), remote_turfs::RemoteCell>,
     /// Footprint the last `0x0061` armed: `(origin x, origin y, z, w, h)`.
@@ -1218,6 +1223,7 @@ impl MapLink {
             image_children: HashMap::new(),
             vis_required: HashSet::new(),
             vis_remote: Default::default(),
+            vis_remote_sent: Default::default(),
             remote_anchors: Default::default(),
             cache: None,
             cache_centre: None,
@@ -1793,6 +1799,7 @@ impl MapLink {
         self.image_children.clear();
         self.vis_required.clear();
         self.vis_remote.clear();
+        self.vis_remote_sent.clear();
         self.vis_sent.clear();
         self.vis_touched.clear();
         self.vis_resize_clears.clear();
@@ -2151,8 +2158,15 @@ impl MapLink {
                 // contents is told they are gone, where it still has the record.
                 let empty = match self.vis_sent.remove(&id) {
                     Some(VisRecord::Turf { x, y, z, items, .. }) if !items.is_empty()
-                        && (self.caches_cell(x, y, z) || self.vis_remote.contains_key(&(x,y,z))) => {
+                        && self.caches_cell(x, y, z) => {
                         Some(turf_record(x, y, z, 0xffff, Vec::new()))
+                    }
+                    Some(VisRecord::Turf { x, y, z, items, .. }) if !items.is_empty()
+                        && self.vis_remote.contains_key(&(x, y, z)) => {
+                        // Still a remote projected turf: let the remote-leaf pass below
+                        // publish its current appearance with empty items instead of a
+                        // duplicate 0xffff clear.
+                        None
                     }
                     Some(VisRecord::Atom { kind, reference, items }) if !items.is_empty()
                         && self.known_vis_ref(id).is_some_and(|(t, r)| table_kind(t) == kind && r == reference) =>
@@ -2183,8 +2197,15 @@ impl MapLink {
                 }
             }
             let record = match holder.place {
-                VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z)
-                    || self.vis_remote.contains_key(&(x,y,z)) => {
+                VisPlace::Turf(x, y, z) if self.caches_cell(x, y, z) => {
+                    Some(turf_record(x, y, z, turf_appid(x, y, z), items))
+                }
+                VisPlace::Turf(x, y, z) if self.vis_remote.contains_key(&(x, y, z)) => {
+                    if items.is_empty() {
+                        unsent += skipped;
+                        self.vis_sent.remove(&id);
+                        continue;
+                    }
                     Some(turf_record(x, y, z, turf_appid(x, y, z), items))
                 }
                 VisPlace::Movable(object) => self.known_vis_ref(object).map(|(table, reference)| {
@@ -2209,6 +2230,63 @@ impl MapLink {
             }
             self.vis_sent.insert(id, record.clone());
             records.push(record);
+        }
+        // Stock dd.exe 516 registers each off-cache projected leaf turf in
+        // `0x00d8` with its real appearance and `items = []` ahead of any
+        // holder referencing it, re-emits it on appearance edits, and clears it
+        // with `appid = 0xffff` when it leaves view.
+        let mut remote_leaves = Vec::new();
+        if !self.vis_remote.is_empty() || !self.vis_remote_sent.is_empty() {
+            let has_sent_holder = |vis_sent: &HashMap<u32, VisRecord>, x: u16, y: u16, z: u16| {
+                state.turfs.range((z, y, x, 0)..=(z, y, x, u32::MAX)).any(|&(_, _, _, tid)| {
+                    matches!(vis_sent.get(&tid), Some(VisRecord::Turf { items, .. }) if !items.is_empty())
+                })
+            };
+            let mut dropped: Vec<_> = self
+                .vis_remote_sent
+                .keys()
+                .copied()
+                .filter(|&(x, y, z)| {
+                    !self.vis_remote.contains_key(&(x, y, z))
+                        || has_sent_holder(&self.vis_sent, x, y, z)
+                })
+                .collect();
+            dropped.sort_unstable_by_key(|&(x, y, z)| (z, y, x));
+            for pos @ (x, y, z) in dropped {
+                self.vis_remote_sent.remove(&pos);
+                if !self.vis_remote.contains_key(&pos)
+                    && !self.caches_cell(x, y, z)
+                    && !has_sent_holder(&self.vis_sent, x, y, z)
+                {
+                    remote_leaves.push(VisRecord::Turf { x, y, z, appid: 0xffff, items: Vec::new() });
+                }
+            }
+            let mut needed = Vec::new();
+            for &(x, y, z) in self.vis_remote.keys() {
+                if has_sent_holder(&self.vis_sent, x, y, z) {
+                    continue;
+                }
+                let appid = turf_appid(x, y, z);
+                if self.vis_remote_sent.get(&(x, y, z)) != Some(&appid) {
+                    needed.push((z, y, x, appid));
+                }
+            }
+            needed.sort_unstable();
+            for (z, y, x, appid) in needed {
+                self.vis_remote_sent.insert((x, y, z), appid);
+                remote_leaves.push(VisRecord::Turf { x, y, z, appid, items: Vec::new() });
+            }
+        }
+        if !self.vis_remote.is_empty() && records.len() > 1 {
+            let (mut remote_holders, mut rest): (Vec<_>, Vec<_>) = records.into_iter().partition(|rec| {
+                matches!(rec, VisRecord::Turf { x, y, z, .. } if self.vis_remote.contains_key(&(*x, *y, *z)))
+            });
+            remote_holders.append(&mut rest);
+            records = remote_holders;
+        }
+        if !remote_leaves.is_empty() {
+            remote_leaves.append(&mut records);
+            records = remote_leaves;
         }
         (records, unsent)
     }

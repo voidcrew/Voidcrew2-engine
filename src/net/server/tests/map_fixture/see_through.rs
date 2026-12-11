@@ -370,3 +370,213 @@ fn native_see_through_projects_borders_stacks_tracks_edits_and_coexists() {
         },
     );
 }
+
+fn decoded_vis_records(link: &MapLink) -> Vec<crate::net::vis::VisRecord> {
+    use crate::net::vis::{VisItem, VisRecord, VIS_TURF};
+    let mut out = Vec::new();
+    for (typ, body) in sent_frames(link) {
+        if typ != S2C_VIS_REFRESH {
+            continue;
+        }
+        let mut r = crate::net::bytes::Reader::new(&body);
+        let count = r.u16le().unwrap();
+        for _ in 0..count {
+            let tag = r.u8().unwrap();
+            match tag {
+                VIS_TURF => {
+                    let x = r.u16le().unwrap();
+                    let y = r.u16le().unwrap();
+                    let z = r.u16le().unwrap();
+                    let appid = r.u32le().unwrap();
+                    let n = r.u16le().unwrap();
+                    let mut items = Vec::with_capacity(usize::from(n));
+                    for _ in 0..n {
+                        let kind = r.u8().unwrap();
+                        let value = r.u32le().unwrap();
+                        items.push(VisItem { kind, value });
+                    }
+                    out.push(VisRecord::Turf { x, y, z, appid, items });
+                }
+                kind => {
+                    let reference = r.u32le().unwrap();
+                    let n = r.u16le().unwrap();
+                    let mut items = Vec::with_capacity(usize::from(n));
+                    for _ in 0..n {
+                        let item_kind = r.u8().unwrap();
+                        let value = r.u32le().unwrap();
+                        items.push(VisItem { kind: item_kind, value });
+                    }
+                    out.push(VisRecord::Atom { kind, reference, items });
+                }
+            }
+        }
+        assert!(r.is_empty());
+    }
+    out
+}
+
+#[test]
+fn remote_projected_turf_publishes_updates_and_clears_via_vis_refresh() {
+    use crate::net::vis::{VisItem, VisRecord, VIS_TURF};
+    const W: u16 = 12;
+    const H: u16 = 12;
+    const D: u16 = 3;
+    let cell = |x: u16, y: u16, z: u16| -> usize {
+        ((usize::from(z) * usize::from(H) + usize::from(y)) * usize::from(W)) + usize::from(x)
+    };
+    with_custom_classes_and_procs_vm(
+        &[
+            ("/turf/open", "/turf"),
+            ("/turf/open/reef", "/turf/open"),
+            ("/turf/open/water", "/turf/open"),
+            ("/obj/effect", "/obj"),
+            ("/obj/effect/abstract", "/obj/effect"),
+            ("/obj/effect/abstract/z_holder", "/obj/effect/abstract"),
+        ],
+        &[],
+        &[],
+        |vm| {
+            let reef_path = vm.text_to_path("/turf/open/reef");
+            let water_path = vm.text_to_path("/turf/open/water");
+            let reef = reef_path.data;
+            let water = water_path.data;
+            let area = vm.heap().alloc(vm.world.default_area, &[]);
+            let proto = Proto { class: reef, area };
+
+            {
+                let world = Rc::get_mut(&mut vm.world).unwrap();
+                let tiles = Rc::new(TileMap::new(
+                    vm.type_field,
+                    vm.density_id,
+                    vm.opacity_id,
+                    vec![],
+                    world.ref_counts.clone(),
+                    world.next_object_creation.clone(),
+                ));
+                tiles.resize_xy(W, H);
+                tiles.grow_z(D, proto);
+                world.tiles = Some(tiles.clone());
+                world.bindings = tiles.bindings.clone();
+                let grid = world.grid.get_mut();
+                grid.dimensions = (i32::from(W), i32::from(H), i32::from(D));
+                grid.positions.tiles = Some(tiles.clone());
+                grid.turfs.clear();
+                world.contents.get_mut().tiles = Some(tiles);
+            }
+            let _binding = vm.exec.bind_world(&vm.world);
+
+            test_light_call(vm, "rd_light_stack", &[3., 1., 2., 0.].map(Val::num)).unwrap();
+            test_light_call(vm, "rd_light_stack", &[2., 1., 1., 3.].map(Val::num)).unwrap();
+            test_light_call(vm, "rd_light_stack", &[1., 1., 0., 2.].map(Val::num)).unwrap();
+            assert_eq!(
+                call_bridge(vm, "rd_class_see_through", &[water_path, Val::num(1.)]),
+                Val::num(1.)
+            );
+
+            let tiles = vm.world.tiles.as_deref().unwrap();
+            // 3-level stack at (6,6): z=3 water -> z=2 water -> z=1 reef.
+            tiles.reset_class(tile_id(6, 6, 3), water);
+            tiles.reset_class(tile_id(6, 6, 2), water);
+
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..Default::default()
+            })
+            .unwrap();
+            server.capture_serial = true;
+            let mut scene = crate::net::wire::capture_world_for_tests();
+            scene.resize_grid(W, H, D);
+            scene.appids.reserve_boot(0..32);
+            for id in 0u32..32 {
+                scene.set_appearance_body(id, [id.to_le_bytes().as_slice(), &[id as u8]].concat());
+            }
+            scene.set_turf_appid(cell(5, 5, 0), 5);
+            scene.set_turf_appid(cell(5, 5, 1), 3);
+            scene.set_turf_appid(cell(5, 5, 2), 4);
+            let (mut client, _peer) = loopback_client();
+            client.key = Some(4321);
+            client.phase = Phase::Active;
+            client.sent_refresh = true;
+            client.send_full_cache(&scene, 5, 5, 2, scene.viewport());
+            client.out.clear();
+            server.set_world(scene);
+            server.clients.push(client);
+
+            // 1. Initial visit: remote leaf (5,5,0) precedes mid holder (5,5,1) and top holder (5,5,2).
+            server.flush_vis_contents(vm);
+            let recs = decoded_vis_records(&server.clients[0]);
+            let pos_leaf = recs.iter().position(|r| {
+                *r == VisRecord::Turf { x: 5, y: 5, z: 0, appid: 5, items: Vec::new() }
+            }).expect("remote leaf turf must be published in 0x00d8 with real appid");
+            let pos_mid = recs.iter().position(|r| {
+                *r == VisRecord::Turf {
+                    x: 5,
+                    y: 5,
+                    z: 1,
+                    appid: 3,
+                    items: vec![VisItem { kind: VIS_TURF, value: cell(5, 5, 0) as u32 }],
+                }
+            }).expect("remote mid holder in 0x00d8");
+            let pos_top = recs.iter().position(|r| {
+                *r == VisRecord::Turf {
+                    x: 5,
+                    y: 5,
+                    z: 2,
+                    appid: 4,
+                    items: vec![VisItem { kind: VIS_TURF, value: cell(5, 5, 1) as u32 }],
+                }
+            }).expect("cached top holder in 0x00d8");
+            assert!(pos_leaf < pos_mid && pos_mid < pos_top, "expected leaf < mid < top, got {recs:?}");
+
+            // 2. Unchanged tick resends nothing.
+            server.clients[0].out.clear();
+            server.flush_vis_contents(vm);
+            assert!(server.clients[0].out.is_empty(), "unchanged stack resent frames");
+
+            // 3. Live remote leaf appearance edit emits both 0x00f1 and 0x00d8 with new appid.
+            server.world.as_mut().unwrap().set_turf_appid(cell(5, 5, 0), 10);
+            server.clients[0].out.clear();
+            server.flush_vis_contents(vm);
+            let frames = sent_frames(&server.clients[0]);
+            assert!(frames.iter().any(|(t, _)| *t == S2C_CELL_REFRESH));
+            assert_eq!(
+                decoded_vis_records(&server.clients[0]),
+                vec![VisRecord::Turf { x: 5, y: 5, z: 0, appid: 10, items: Vec::new() }]
+            );
+
+            // 4. Live remote mid-holder appearance edit refreshes its 0x00d8 record too.
+            server.world.as_mut().unwrap().set_turf_appid(cell(5, 5, 1), 11);
+            server.clients[0].out.clear();
+            server.flush_vis_contents(vm);
+            assert_eq!(
+                decoded_vis_records(&server.clients[0]),
+                vec![VisRecord::Turf {
+                    x: 5,
+                    y: 5,
+                    z: 1,
+                    appid: 11,
+                    items: vec![VisItem { kind: VIS_TURF, value: cell(5, 5, 0) as u32 }],
+                }]
+            );
+
+            // 5. Middle turf becomes opaque: leaf (5,5,0) clears with appid=0xffff, and
+            // (5,5,1) transitions cleanly from remote holder to remote leaf with its real appid.
+            tiles.reset_class(tile_id(6, 6, 2), reef);
+            server.world.as_mut().unwrap().set_turf_appid(cell(5, 5, 1), 12);
+            server.clients[0].out.clear();
+            server.flush_vis_contents(vm);
+            let recs = decoded_vis_records(&server.clients[0]);
+            assert!(recs.contains(&VisRecord::Turf { x: 5, y: 5, z: 0, appid: 0xffff, items: Vec::new() }));
+            assert!(recs.contains(&VisRecord::Turf { x: 5, y: 5, z: 1, appid: 12, items: Vec::new() }));
+            assert!(!recs.contains(&VisRecord::Turf { x: 5, y: 5, z: 1, appid: 0xffff, items: Vec::new() }));
+
+            // 6. Top turf becomes opaque: (5,5,1) clears with appid=0xffff.
+            tiles.reset_class(tile_id(6, 6, 3), reef);
+            server.clients[0].out.clear();
+            server.flush_vis_contents(vm);
+            let recs = decoded_vis_records(&server.clients[0]);
+            assert!(recs.contains(&VisRecord::Turf { x: 5, y: 5, z: 1, appid: 0xffff, items: Vec::new() }));
+            assert!(server.clients[0].vis_remote_sent.is_empty());
+        },
+    );
+}

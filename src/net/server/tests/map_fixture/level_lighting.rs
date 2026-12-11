@@ -447,6 +447,7 @@ fn shaft_publishes_the_remote_turf_before_the_holder_link() {
             let mut lower_seen = false;
             let mut holder_seen = false;
             let mut area_seen = false;
+            let remote_leaf = vis::VisRecord::Turf { x: 6, y: 2, z: 0, appid: ore.id, items: Vec::new() };
             let holder = vis::turf_record(6, 2, 1, server.world.as_ref().unwrap().turf_appid(6, 2, 1),
                 vec![VisItem { kind: VIS_TURF, value: lower_cell }]);
             while let Some(frame) = frames.next().unwrap() {
@@ -457,7 +458,7 @@ fn shaft_publishes_the_remote_turf_before_the_holder_link() {
                     lower_seen = true;
                 } else if frame.typ == S2C_VIS_REFRESH {
                     assert!(lower_seen);
-                    assert_eq!(body, vis::cell_refresh_bodies(std::slice::from_ref(&holder))[0]);
+                    assert_eq!(body, vis::cell_refresh_bodies(&[remote_leaf.clone(), holder.clone()])[0]);
                     holder_seen = true;
                 } else if frame.typ == S2C_CELL_REFRESH && body[..2] == 0u16.to_le_bytes() {
                     assert!(holder_seen);
