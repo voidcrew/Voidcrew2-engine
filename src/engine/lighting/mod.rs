@@ -153,6 +153,24 @@ impl TileSet {
         }
         changed
     }
+    fn set_batch_on(&mut self, coords: impl IntoIterator<Item = Coords>) {
+        let mut last_key: Option<PageKey> = None;
+        let mut cur_mask = Mask::default();
+        for p in coords {
+            let key = page(p);
+            if last_key != Some(key) {
+                if let Some(prev) = last_key {
+                    self.0.insert(prev, cur_mask);
+                }
+                cur_mask = self.0.get(&key).copied().unwrap_or_default();
+                last_key = Some(key);
+            }
+            cur_mask.set(slot(p), true);
+        }
+        if let Some(prev) = last_key {
+            self.0.insert(prev, cur_mask);
+        }
+    }
     /// Modify one receiver rectangle a page at a time. Report only transitions.
     fn rectangle(
         &mut self,

@@ -858,6 +858,59 @@ pub(crate) fn publish_level(cx: &BridgeCx, job: JobHandle, index: usize, rect: I
     })
 }
 
+/// Peek up to `max` live lighting candidate tile IDs starting from the current cursor
+/// for `depth_index` without advancing the cursor. Returns `(next_cursor, reached_end)`.
+pub(crate) fn peek_lighting_batch(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    depth_index: usize,
+    max: usize,
+    out_ids: &mut Vec<u32>,
+) -> Result<(usize, usize, bool), String> {
+    out_ids.clear();
+    let tiles = cx
+        .vm
+        .world
+        .tiles
+        .as_deref()
+        .ok_or("lighting requires tiles")?;
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        let Some(level) = out.levels.get(depth_index) else {
+            return Err("missing planet job level".into());
+        };
+        let guard = level.installed.borrow();
+        let Some(c) = guard.as_ref() else {
+            return Ok((0, 0, true));
+        };
+        let start = c.cursor.get();
+        let total = c.lighting.len();
+        let end = start.saturating_add(max).min(total);
+        out_ids.reserve(end - start);
+        for &id in &c.lighting[start..end] {
+            if c.current(tiles, &level.level.data, id).is_some() {
+                out_ids.push(id);
+            }
+        }
+        Ok((end - start, end, end >= total))
+    })?
+}
+
+/// Commit cursor progress for `depth_index` after a lighting batch has been installed.
+pub(crate) fn advance_lighting_cursor(
+    cx: &BridgeCx,
+    handle: JobHandle,
+    depth_index: usize,
+    next_cursor: usize,
+) -> Result<(), String> {
+    cx.vm.engine.jobs.with_output(handle, |out: &Output| {
+        if let Some(level) = out.levels.get(depth_index)
+            && let Some(c) = level.installed.borrow().as_ref()
+        {
+            c.cursor.set(next_cursor.min(c.lighting.len()));
+        }
+    })
+}
+
 /// Turf references keep their coordinates across ChangeTurf, including same-type replacements.
 pub(super) fn image_current(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = job(cx, args[0])?;

@@ -90,13 +90,17 @@ impl Palette {
     }
 }
 
-fn slot(id: u32) -> (u16, usize) {
+pub(crate) fn tile_slot(id: u32) -> (u16, usize) {
     let x = id & 1023;
     let y = (id >> 10) & 1023;
     (
         ((y / 16) * 64 + x / 16) as u16,
         ((y % 16) * 16 + x % 16) as usize,
     )
+}
+
+fn slot(id: u32) -> (u16, usize) {
+    tile_slot(id)
 }
 
 enum Chunk {
@@ -1213,6 +1217,130 @@ impl TileMap {
             if cell.flags & F_OWN == 0 {
                 cell.flags |= F_OWN;
                 level.write(id, cell);
+            }
+        }
+        true
+    }
+
+    /// Batch-read `(id, class, area, image, has_sparse_fields)` for tiles on level `z`
+    /// under a single `levels` borrow for bulk lighting installation.
+    pub(crate) fn lighting_tile_meta(
+        &self,
+        z: u16,
+        ids: &[u32],
+        out: &mut Vec<(u32, u32, u32, u16, bool)>,
+    ) {
+        out.clear();
+        let Some(zi) = z.checked_sub(1).map(usize::from) else {
+            return;
+        };
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(zi) else {
+            return;
+        };
+        let empty_fields = level.fields.is_empty();
+        for &id in ids {
+            let cell = level.cell(id);
+            let class = level.classes.decode(id, cell.class);
+            if class == DELETED_CLASS {
+                continue;
+            }
+            let area = level.areas.decode(id, cell.area);
+            if area == NONE {
+                continue;
+            }
+            let has_sparse = !empty_fields && (cell.flags & F_OWN) != 0 && level.fields.contains_key(&id);
+            out.push((id, class, area, cell.image, has_sparse));
+        }
+    }
+
+    /// Batch-install dark lighting underlay (`dark_list`) and optional `luminosity`
+    /// onto verified tiles under single `levels` and `counts` borrows.
+    /// Does not disturb `level.only_native_horizontal_fields` because `underlays`
+    /// holds only an immutable appearance list, never `atmos_adjacent_turfs`.
+    pub(crate) fn install_dark_receivers(
+        &self,
+        z: u16,
+        under_field: u32,
+        dark_list: Val,
+        lum_field: u32,
+        entries: &[(u32, bool, bool)],
+    ) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        if self.field_flag(under_field) != 0
+            || self.field_flag(lum_field) != 0
+            || self.listener_fields.contains(&under_field)
+            || self.listener_fields.contains(&lum_field)
+            || self.bindings.column("underlays").is_some()
+            || self.bindings.column("luminosity").is_some()
+        {
+            return false;
+        }
+        let mut counts = self.counts.borrow_mut();
+        let journal = counts.cleanup.clone();
+        let watch_journal = journal.as_ref().is_some_and(|j| {
+            j.watches_field(under_field) || j.watches_field(lum_field)
+        });
+        let watch_band = self.band_watch.active_on_z(z);
+        let mut levels = self.levels.borrow_mut();
+        let Some(level) = levels.get_mut(usize::from(z - 1)) else {
+            return false;
+        };
+        level.fields.reserve(entries.len());
+        let mut last_chunk = u16::MAX;
+        let has_looks = self.has_installed_looks.get();
+        for &(id, area_lit, lum_changed) in entries {
+            let (chunk, idx) = slot(id);
+            if chunk != last_chunk {
+                level.value_pages.invalidate(usize::from(chunk));
+                last_chunk = chunk;
+            }
+            let row = level.fields.entry(id).or_default();
+            let old_under = row.insert_detached(under_field, dark_list);
+            if let Some(old) = old_under
+                && counted::tracked(old)
+            {
+                counts.remove(old);
+            }
+            counts.mark_object_dirty(id);
+            counts.add_in(crate::runtime::refcount::Holder::Tile(id), dark_list);
+            if lum_changed {
+                let lum_val = Val::num(u8::from(area_lit) as f32);
+                let old_lum = row.insert_detached(lum_field, lum_val);
+                if let Some(old) = old_lum
+                    && counted::tracked(old)
+                {
+                    counts.remove(old);
+                }
+            }
+            if watch_journal
+                && let Some(j) = journal.as_ref()
+            {
+                j.tile_field(id, under_field);
+                if lum_changed {
+                    j.tile_field(id, lum_field);
+                }
+            }
+            if watch_band {
+                self.band_watch.write_field(id, Some(under_field), Some(dark_list));
+                if lum_changed {
+                    self.band_watch.write_field(
+                        id,
+                        Some(lum_field),
+                        Some(Val::num(u8::from(area_lit) as f32)),
+                    );
+                }
+            }
+            let mut cell = level.cell(id);
+            let old_cell = cell;
+            cell.flags |= F_OWN;
+            if has_looks && cell.look != 0 {
+                cell.look = 0;
+            }
+            if cell != old_cell {
+                level.store_cell(chunk, idx, cell);
             }
         }
         true

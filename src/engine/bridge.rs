@@ -445,6 +445,7 @@ fn caps(cx: &BridgeCx, _: &[Val]) -> BridgeResult {
         versions.push(("renderer_owned_holders", Val::num(1.)));
         versions.push(("light_retire_plan", Val::num(1.)));
         versions.push(("terrain_holder_batches", Val::num(1.)));
+        versions.push(("level_lighting_bulk", Val::num(1.)));
     }
     if versions.iter().any(|(name, _)| *name == "level") {
         versions.push(("level_vertical", Val::num(2.)));
