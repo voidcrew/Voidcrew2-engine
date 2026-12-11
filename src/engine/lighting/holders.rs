@@ -383,7 +383,9 @@ fn plan_ids(
         let eligible = template.is_some()
             && birth != 0
             && !lights.receivers.has(p)
-            && !lights.topology.tiles.contains_key(&p)
+            // Declared vertical aperture rows come from class metadata; only explicit
+            // per-tile link overrides (e.g. shifted reservations or custom traits) stay on DM.
+            && !lights.topology.tiles.get(&p).is_some_and(|row| !row.declared)
             && !lights.holders.holder(vm, id).truthy()
             && vm.world.ref_counts.borrow().vars_memo(id).is_none();
         if let Some(template) = template.as_ref().filter(|_| eligible)
@@ -689,5 +691,87 @@ mod tests {
         assert!(is_light_interior(flush_west, 1, 50, 3, 255, 255));
         assert!(!is_light_interior(flush_west, 1, 3, 3, 255, 255));
         assert!(!is_light_interior(flush_west, 125, 50, 3, 255, 255));
+    }
+
+    #[test]
+    fn declared_aperture_links_accept_planned_holders_while_explicit_links_reject() {
+        with_lighting_fixture(0, |vm, proto| {
+            for name in ["lighting_object", "affected_turf", "current_underlay", "underlays"] {
+                vm.alloc_name(name);
+            }
+            let tiles = vm.world.tiles.as_ref().unwrap();
+            tiles
+                .vertical
+                .register(proto.class, crate::engine::level::vertical::Vertical::Open)
+                .unwrap();
+            tiles.see_through.register(proto.class, true);
+            test_light_call(vm, "rd_light_stack", &[1., 1., 0., 2.].map(Val::num)).unwrap();
+            test_light_call(vm, "rd_light_stack", &[2., 1., 1., 0.].map(Val::num)).unwrap();
+
+            let declared_id = vm.turf_at(1, 1, 2).unwrap();
+            let explicit_id = vm.turf_at(2, 1, 2).unwrap();
+            let below_declared = vm.turf_at(1, 1, 1).unwrap();
+            let below_explicit = vm.turf_at(2, 1, 1).unwrap();
+
+            // Override (2, 1, 2) with an explicit DM link row (declared = false).
+            test_light_call(
+                vm,
+                "rd_light_links",
+                &[
+                    Val::object(explicit_id),
+                    Val::num(1.),
+                    Val::object(below_explicit),
+                    Val::null(),
+                ],
+            )
+            .unwrap();
+            {
+                let lights = vm.world.lighting.get().unwrap().borrow();
+                assert!(lights.topology.tiles.get(&(1, 1, 2)).is_some_and(|r| r.declared && r.transparent));
+                assert!(lights.topology.tiles.get(&(2, 1, 2)).is_some_and(|r| !r.declared && r.transparent));
+            }
+
+            let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+            let holder = Val { tag: 0x20, data: class("/datum/lighting_object") };
+            let mask = Val::object(vm.heap().alloc(class("/mutable_appearance"), &[]));
+            let mut args = [2., 1., 1., 2., 1.].map(Val::num).to_vec();
+            args.extend([holder, mask, Val::num(1.)]);
+            let plan = test_light_call(vm, "rd_light_receiver_plan", &args).unwrap();
+            let accepted = Val { tag: 6, data: vm.alloc_name("accepted") };
+            let rejected = Val { tag: 6, data: vm.alloc_name("rejected") };
+            assert_eq!(vm.lists().index_get(plan.data, accepted), Val::num(1.));
+            let rejected_list = vm.lists().index_get(plan.data, rejected);
+            assert_eq!(vm.lists().items(rejected_list.data), vec![Val::object(explicit_id)]);
+
+            assert_eq!(
+                test_light_call(vm, "rd_light_dm_holder", &[Val::object(declared_id)]).unwrap(),
+                Val::null()
+            );
+            {
+                let lights = vm.world.lighting.get().unwrap().borrow();
+                assert!(lights.holders.planned.contains_key(&declared_id));
+                assert!(lights.receivers.has((1, 1, 2)));
+                assert!(!lights.dirty.has((1, 1, 2)));
+                assert!(!lights.holders.planned.contains_key(&explicit_id));
+            }
+
+            // A light emitter directly below propagates up through the declared aperture
+            // onto the anonymous planned holder without materializing a DM datum.
+            test_light_call(
+                vm,
+                "rd_light_set",
+                &[Val::object(below_declared), Val::num(3.), Val::num(1.), Val::null()],
+            )
+            .unwrap();
+            vm.advance_tick();
+            {
+                let lights = vm.world.lighting.get().unwrap().borrow();
+                assert!(lights.dirty.has((1, 1, 2)), "vertical light from z=1 must dirty planned aperture on z=2");
+            }
+            assert_eq!(
+                test_light_call(vm, "rd_light_dm_holder", &[Val::object(declared_id)]).unwrap(),
+                Val::null()
+            );
+        });
     }
 }

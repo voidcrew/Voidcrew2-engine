@@ -418,8 +418,16 @@ impl MapLink {
             self.vis_resize_clears.push(crate::net::vis::turf_record(x, y, z, 0xffff, Vec::new()));
             self.vis_full = true;
         }
-        if !self.vis_remote.is_empty() {
+        if !self.vis_remote.is_empty() || !self.vis_remote_sent.is_empty() {
+            if old_xy != (world.width, world.height) {
+                let mut shifted_remote: Vec<_> = self.vis_remote_sent.keys().copied().collect();
+                shifted_remote.sort_unstable_by_key(|&(x, y, z)| (z, y, x));
+                for (x, y, z) in shifted_remote {
+                    self.vis_resize_clears.push(crate::net::vis::turf_record(x, y, z, 0xffff, Vec::new()));
+                }
+            }
             self.vis_remote.clear();
+            self.vis_remote_sent.clear();
             self.vis_full = true;
         }
         if self.vis_sent.values().any(|rec| {
@@ -539,6 +547,11 @@ impl MapLink {
             let area = world.turf_area_index_at_cell(cell as usize).unwrap_or(0xffff);
             let previous = self.vis_remote.insert((x, y, z), (appid, area));
             self.vis_full |= previous.is_none();
+            if previous.is_some_and(|(old_appid, _)| old_appid != appid) {
+                self.vis_touched.extend(
+                    state.turfs.range((z, y, x, 0)..=(z, y, x, u32::MAX)).map(|p| p.3),
+                );
+            }
             // Recycled numeric IDs need their new body even when the ID did not change.
             self.ensure_appid(world, appid);
             if previous == Some((appid, area)) && self.cache == self.vis_cache_seen { continue; }
