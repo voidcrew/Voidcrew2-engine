@@ -4762,11 +4762,10 @@ impl Server {
         let mut recycled = Vec::new();
         let non_view_st_change = self.sync_native_see_through(vm, &mut recycled);
         if !non_view_st_change && self.vis.revision != self.vis_revision_seen {
-            // View-only native see-through updates only affect clients whose cache moved
-            // (already marked dirty via `pending_vis_cache_seen != c.cache`). Keep static
-            // clients clean while recomputing `vis_has_pending_edge` lazily.
+            // View-only native see-through updates touch only pure-native turfs
+            // and borders (never DM vis tables or `by_item`), so keep static
+            // clients and `vis_has_pending_edge` clean.
             self.vis_revision_seen = self.vis.revision;
-            self.vis_has_pending_edge = None;
         } else if non_view_st_change {
             self.vis_has_pending_edge = None;
         }
@@ -7313,7 +7312,11 @@ impl Server {
 
     fn drop_pending_object(&mut self, object: u32) -> bool {
         if self.pending_objects.remove(object) {
-            self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
+            if self.pending_objects.is_empty() {
+                self.vis_has_pending_edge = Some(false);
+            } else if self.vis_has_pending_edge != Some(false) {
+                self.vis_has_pending_edge = None;
+            }
             return true;
         }
         false
@@ -7323,7 +7326,11 @@ impl Server {
         if ids.is_empty() {
             return;
         }
-        self.vis_has_pending_edge = if self.pending_objects.is_empty() { Some(false) } else { None };
+        if self.pending_objects.is_empty() {
+            self.vis_has_pending_edge = Some(false);
+        } else if self.vis_has_pending_edge != Some(false) {
+            self.vis_has_pending_edge = None;
+        }
         #[cfg(test)]
         {
             self.test_pending_objects_resolved += ids.len();
@@ -7640,7 +7647,14 @@ impl Server {
         if !self.native_see_through.level_may_have_st.iter().any(|&v| v) {
             return;
         }
-        let check_dm_vis = !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
+        if !include_clients {
+            let Some((_, _, ez, _)) = extra_view else {
+                return;
+            };
+            if ez >= depth || !self.native_see_through.level_may_have_st[usize::from(ez)] {
+                return;
+            }
+        }
         let mut below_stack: [Option<u16>; 64] = [None; 64];
         let mut below_heap: Vec<Option<u16>> = Vec::new();
         let below_slice: &mut [Option<u16>] = if usize::from(depth) <= below_stack.len() {
@@ -7649,14 +7663,29 @@ impl Server {
             below_heap.resize(usize::from(depth), None);
             &mut below_heap
         };
+        let mut any_below_link = false;
         for z0 in 0..depth {
             if !self.native_see_through.level_may_have_st[usize::from(z0)] {
                 continue;
             }
-            below_slice[usize::from(z0)] = crate::engine::level::see_through::below_z(vm, z0 + 1)
+            let b = crate::engine::level::see_through::below_z(vm, z0 + 1)
                 .map(|b| b - 1)
                 .filter(|&b| b < depth);
+            if b.is_some() {
+                any_below_link = true;
+            }
+            below_slice[usize::from(z0)] = b;
         }
+        if !any_below_link {
+            return;
+        }
+        if !include_clients
+            && let Some((_, _, ez, _)) = extra_view
+            && below_slice[usize::from(ez)].is_none()
+        {
+            return;
+        }
+        let check_dm_vis = !self.vis.holders.is_empty() && self.has_pending_vis_edge(vm);
         let mut any_below_active = false;
         let mut reachable_stack: [u16; 64] = [0; 64];
         let mut reachable_len = 0usize;
@@ -8941,7 +8970,9 @@ impl Server {
                 if pos_changed && self.vis.by_movable.contains_key(&object) {
                     let z_epoch = self.dm_vis_movable_epoch_by_z.entry(z).or_insert(0);
                     *z_epoch = z_epoch.wrapping_add(1).max(1);
-                    self.bump_vis_pending_epoch();
+                    // Moving an existing movable cannot change whether any DM vis edge
+                    // targets a pending object; bump epoch without clearing `vis_has_pending_edge`.
+                    self.vis_pending_epoch = self.vis_pending_epoch.wrapping_add(1).max(1);
                 }
             } else if world.refresh_draw_bounds(vm, &config.resources, object) {
                 self.changed_objects.push(object);
@@ -8965,7 +8996,7 @@ impl Server {
         if self.vis.by_movable.contains_key(&object) {
             let z_epoch = self.dm_vis_movable_epoch_by_z.entry(z).or_insert(0);
             *z_epoch = z_epoch.wrapping_add(1).max(1);
-            self.bump_vis_pending_epoch();
+            self.vis_pending_epoch = self.vis_pending_epoch.wrapping_add(1).max(1);
         }
         if crate::net::trace("map") {
             eprintln!("[map] placed object={object} appid={appid} ref={reference} key={key}");
