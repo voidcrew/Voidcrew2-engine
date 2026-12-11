@@ -93,6 +93,7 @@ pub(crate) struct Install {
     lit: Vec<bool>,
     ambient: Vec<(bool, bool)>,
     columns: Vec<Column>,
+    class_has_col: Vec<bool>,
     roots: Vec<Val>,
     adjacency: u32,
     legacy_air: bool,
@@ -421,6 +422,9 @@ impl Install {
             .iter()
             .map(|&class| image_multiz && tiles.certified.reviewed(&vm.class_paths[class as usize]))
             .collect();
+        let class_has_col = (0..data.classes.len())
+            .map(|ci| columns.iter().any(|col| col.fields[ci].is_some()))
+            .collect();
         Ok(Self {
             data,
             layout,
@@ -435,6 +439,7 @@ impl Install {
             lit,
             ambient,
             columns,
+            class_has_col,
             adjacency: vm.alloc_name("atmos_adjacent_turfs"),
             legacy_air: adjacency_kind == Some(ColKind::Val),
             any_air_rows,
@@ -872,6 +877,10 @@ impl Operation {
     }
 
     pub fn advance(&mut self, vm: &Vm, max_rows: u16) -> Result<Vec<u32>, String> {
+        self.advance_mode(vm, max_rows, true)
+    }
+
+    pub fn advance_mode(&mut self, vm: &Vm, max_rows: u16, bulk: bool) -> Result<Vec<u32>, String> {
         let start = Instant::now();
         let _timer = self
             .install
@@ -965,6 +974,7 @@ impl Operation {
                         end,
                         &self.skipped,
                         &self.modified,
+                        bulk,
                     );
                 } else {
                     if self.watch_id == 0 && sub == self.rect {
@@ -1157,6 +1167,13 @@ impl Install {
     pub fn masks(&self) -> Option<&[u8]> {
         self.layout.masks.as_deref()
     }
+    pub(super) fn classes_len(&self) -> usize {
+        self.data.classes.len()
+    }
+    pub(super) fn cell_area_class(&self, i: usize) -> (usize, usize) {
+        let c = self.data.cells[self.layout.rows[i] as usize];
+        (usize::from(c.area), usize::from(c.class))
+    }
     /// The authored producer queues each visited turf in placement order. Its
     /// first reciprocal insertions determine the order of future SSair work.
     pub(crate) fn defer_horizontal_air(&mut self) {
@@ -1190,8 +1207,16 @@ impl Install {
         end: usize,
         skipped: &BTreeSet<usize>,
         modified: &BTreeSet<usize>,
+        bulk: bool,
     ) {
-        let cells: Vec<_> = (start..end).map(|i| self.cell(vm, tiles, r, i)).collect();
+        let mut cells: Vec<_> = (start..end).map(|i| self.cell(vm, tiles, r, i)).collect();
+        if bulk {
+            for c in &mut cells {
+                if self.class_has_col[usize::from(c.class)] {
+                    c.flags |= crate::engine::tiles::F_OWN;
+                }
+            }
+        }
         let proto = Proto {
             class: vm.world.default_turf,
             area: self.areas[0],
@@ -1202,6 +1227,150 @@ impl Install {
             Some((&cells, &self.data.classes, &self.areas, &self.data.looks)),
             &vm.engine.jobs,
         );
+        if bulk {
+            let mut fallbacks = Vec::new();
+            for col in &self.columns {
+                if !tiles.install_bound_column(
+                    sub,
+                    &col.fields,
+                    &cells,
+                    col.separate,
+                    |off, ci| col.values.get(start + off, ci),
+                    &mut fallbacks,
+                ) {
+                    for (off, (&c, id)) in cells.iter().zip(sub.ids()).enumerate() {
+                        let ci = usize::from(c.class);
+                        if let Some(f) = col.fields[ci] {
+                            let v = col.values.get(start + off, ci);
+                            if tiles.set_bound(id, f, v, false).is_err() {
+                                vm.heap().set(id, f.field, v);
+                            }
+                            if col.separate {
+                                tiles.invalidate_look(id);
+                            }
+                        }
+                    }
+                }
+            }
+            for (id, field, v) in fallbacks {
+                vm.heap().set(id, field, v);
+            }
+            let mut area_counts = vec![0u32; self.areas.len()];
+            let mut adj_batch: Vec<(u32, [Val; 4], u8)> = if self.any_air_rows {
+                Vec::with_capacity(cells.len())
+            } else {
+                Vec::new()
+            };
+            let rw = r.w as usize;
+            let total_len = self.layout.rows.len();
+            for (off, (&c, id)) in cells.iter().zip(sub.ids()).enumerate() {
+                let i = off + start;
+                let ci = usize::from(c.class);
+                if self.tagged {
+                    vm.heap().add_tile_tag(id);
+                }
+                let ai = usize::from(c.area);
+                area_counts[ai] += 1;
+                self.stats.tiles += 1;
+                if c.image == 0 {
+                    self.stats.eager.push((i as u32, self.data.classes[ci]));
+                } else if self.v3[c.look as usize] {
+                    let source = self.emitting[c.look as usize];
+                    if source {
+                        self.stats.sources.push(id);
+                    }
+                    if self.lit[ai] || (self.ambient[ai].0 && (!self.ambient[ai].1 || source)) {
+                        self.stats.lighting.push(id);
+                    }
+                }
+                if !self.any_air_rows {
+                    continue;
+                }
+                let open = c.image != 0 && c.flags & 1 == 0;
+                let publish = open && (self.legacy_air || self.v3[c.look as usize]);
+                let mut boundary = self.air[c.look as usize].is_none();
+                let mut links = [Val::null(); 4];
+                let mut count = 0usize;
+                for d in 0..4 {
+                    let Some(j) = neighbour(i, d, rw, total_len) else {
+                        boundary = true;
+                        continue;
+                    };
+                    if j >= end {
+                        continue;
+                    }
+                    let past = j < start;
+                    if !past && !publish {
+                        continue;
+                    }
+                    let other = if past {
+                        self.data.cells[self.layout.rows[j] as usize]
+                    } else {
+                        cells[j - start]
+                    };
+                    let other_id = r.id(j);
+                    let unavailable = (!skipped.is_empty() && skipped.contains(&j))
+                        || (!modified.is_empty() && modified.contains(&j));
+                    let other_open = !unavailable
+                        && other.flags & 1 == 0
+                        && other.image != 0
+                        && (!past || tiles.installed_image(other_id) == other.image);
+                    let linked = open
+                        && other_open
+                        && self.air[c.look as usize].is_some()
+                        && self.air[c.look as usize] == self.air[other.look as usize]
+                        && self
+                            .layout
+                            .reciprocal
+                            .as_ref()
+                            .is_none_or(|m| m[i] & (1 << d) != 0);
+                    if linked {
+                        if publish {
+                            links[count] = Val::object(other_id);
+                            count += 1;
+                        }
+                        if past && (self.legacy_air || self.v3[other.look as usize]) {
+                            self.join_bulk(vm, tiles, r, other_id, id, d ^ 1);
+                        }
+                    } else {
+                        if other.flags & 1 == 0 || unavailable {
+                            boundary = true;
+                        }
+                        if past && other_open && self.v3[other.look as usize] && c.flags & 1 == 0 {
+                            self.boundary.insert(other_id);
+                        }
+                    }
+                }
+                if open && self.v3[c.look as usize] && boundary {
+                    self.boundary.insert(id);
+                }
+                if count != 0 {
+                    adj_batch.push((id, links, count as u8));
+                }
+            }
+            for (ai, count) in area_counts.into_iter().enumerate() {
+                if count != 0 {
+                    *self.stats.area_tiles.entry(self.areas[ai]).or_default() += count;
+                }
+            }
+            if !adj_batch.is_empty() {
+                let mut adj_vals = Vec::new();
+                vm.lists().create_tile_adj_batch(&adj_batch, &mut adj_vals);
+                if self.legacy_air
+                    || !tiles.install_native_adj_batch(sub.z, self.adjacency, &adj_vals)
+                {
+                    for (id, list_val) in adj_vals {
+                        vm.heap().set(id, self.adjacency, list_val);
+                    }
+                }
+            }
+            if self.plane.is_some_and(|p| p.stacked()) && tiles.vertical.active() {
+                for id in sub.ids() {
+                    vertical::replaced(vm, tiles, id);
+                }
+            }
+            return;
+        }
         for (i, (&c, id)) in cells.iter().zip(sub.ids()).enumerate() {
             let i = i + start;
             let ci = usize::from(c.class);
@@ -1344,5 +1513,32 @@ impl Install {
             lists.insert_items(value.data, at, &[Val::object(other)]);
         }
         lists.set(value.data, Val::object(other), Val::num(1.));
+    }
+
+    fn join_bulk(&self, vm: &Vm, tiles: &TileMap, r: Rect, owner: u32, other: u32, direction: usize) {
+        let lists = vm.lists();
+        let existing = vm
+            .heap()
+            .get(owner, self.adjacency)
+            .filter(|v| v.tag == 0x28);
+        let Some(value) = existing else {
+            let mut single = Vec::with_capacity(1);
+            let mut links = [Val::null(); 4];
+            links[0] = Val::object(other);
+            lists.create_tile_adj_batch(&[(owner, links, 1)], &mut single);
+            if self.legacy_air || !tiles.install_native_adj_batch(r.z, self.adjacency, &single) {
+                vm.heap().set(owner, self.adjacency, single[0].1);
+            }
+            return;
+        };
+        let items = lists.items(value.data);
+        let i = r.offset(owner);
+        let insert_at = items.iter().position(|v| {
+            (direction + 1..4).any(|d| {
+                neighbour(i, d, r.w as usize, self.layout.rows.len())
+                    .is_some_and(|n| *v == Val::object(r.id(n)))
+            })
+        });
+        lists.join_tile_adj(value.data, insert_at, Val::object(other));
     }
 }

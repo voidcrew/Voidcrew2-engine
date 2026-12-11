@@ -213,6 +213,7 @@ struct Level {
     movable_counts: HashMap<u32, u32>,
     chunk_movables: HashMap<u16, u32>,
     live_tiles: u32,
+    only_native_horizontal_fields: bool,
 }
 
 impl Level {
@@ -272,6 +273,7 @@ impl Level {
             movable_counts: HashMap::new(),
             chunk_movables: HashMap::new(),
             live_tiles: if proto.class != DELETED_CLASS { cells } else { 0 },
+            only_native_horizontal_fields: true,
         }
     }
 
@@ -1025,6 +1027,7 @@ impl TileMap {
         let old = if let Some(m) = member {
             self.write_bound(level, id, m, v, true).unwrap()
         } else {
+            level.only_native_horizontal_fields = false;
             let old = level.fields.entry(id).or_default().insert_at_site(field, v, cached.map(|s| s.position));
             self.replace_reference(id, old, Some(v));
             self.note_write(level, id, field, v);
@@ -1034,12 +1037,196 @@ impl TileMap {
         // image row retains its own counted edge when a tile shadows it.
         old.or_else(|| self.image_value(cell.image, field))
     }
+    pub(crate) fn level_only_horizontal_adj(&self, z: u16, lists_clean: bool) -> bool {
+        let Some(zi) = z.checked_sub(1).map(usize::from) else { return false };
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(zi) else { return false };
+        level.only_native_horizontal_fields && lists_clean
+    }
+
+    pub(crate) fn has_no_own_fields(&self, id: u32) -> bool {
+        let Some(zi) = self.level(id) else { return true };
+        let levels = self.levels.borrow();
+        let Some(level) = levels.get(zi) else { return true };
+        level.fields.is_empty() || (level.cell(id).flags & F_OWN) == 0
+    }
+
+    /// Bulk-install one bound column over a freshly replaced tile band (`rect`),
+    /// returning false if the column needs per-tile metadata/watch/cleanup hooks.
+    pub(crate) fn install_bound_column(
+        &self,
+        rect: Rect,
+        fields: &[Option<Member>],
+        cells: &[Cell],
+        separate: bool,
+        value_at: impl FnMut(usize, usize) -> Val,
+        fallbacks: &mut Vec<(u32, u32, Val)>,
+    ) -> bool {
+        let Some(first_member) = fields.iter().copied().flatten().next() else {
+            return true;
+        };
+        if separate || self.band_watch.active_on_z(rect.z) {
+            return false;
+        }
+        let col = first_member.column;
+        for m in fields.iter().flatten() {
+            if self.field_flag(m.field) != 0 || self.listener_fields.contains(&m.field) {
+                return false;
+            }
+        }
+        let mut counts = self.counts.borrow_mut();
+        if let Some(journal) = &counts.cleanup
+            && fields.iter().flatten().any(|m| journal.watches_field(m.field))
+        {
+            return false;
+        }
+        let mut wrote_list = false;
+        self.bindings.install_tile_column(
+            rect,
+            col,
+            fields,
+            cells,
+            value_at,
+            |id, v| {
+                if v.tag == 0x28 {
+                    wrote_list = true;
+                }
+                counts.mark_object_dirty(id);
+                counts.add_in(crate::runtime::refcount::Holder::Tile(id), v);
+            },
+            fallbacks,
+        );
+        drop(counts);
+        let mut levels = self.levels.borrow_mut();
+        if let Some(level) = levels.get_mut(usize::from(rect.z - 1)) {
+            if wrote_list {
+                level.only_native_horizontal_fields = false;
+            }
+            let (left, bottom) = (rect.x - 1, rect.y - 1);
+            let (right, top) = (left + rect.w, bottom + rect.h);
+            for cy in bottom / 16..top.div_ceil(16) {
+                for cx in left / 16..right.div_ceil(16) {
+                    level.value_pages.invalidate(usize::from(cy * 64 + cx));
+                }
+            }
+        }
+        true
+    }
+
+    /// Batch-install horizontal `atmos_adjacent_turfs` lists onto freshly replaced
+    /// tiles under single `levels` and `counts` borrows without breaking the level's
+    /// horizontal-only invariant.
+    pub(crate) fn install_native_adj_batch(&self, z: u16, field: u32, entries: &[(u32, Val)]) -> bool {
+        if entries.is_empty() {
+            return true;
+        }
+        if self.band_watch.active_on_z(z)
+            || self.field_flag(field) != 0
+            || self.listener_fields.contains(&field)
+        {
+            return false;
+        }
+        let mut counts = self.counts.borrow_mut();
+        if let Some(journal) = &counts.cleanup
+            && journal.watches_field(field)
+        {
+            return false;
+        }
+        let mut levels = self.levels.borrow_mut();
+        let Some(level) = levels.get_mut(usize::from(z - 1)) else {
+            return false;
+        };
+        let bound_col = if self.bindings.active() {
+            let mut col: Option<crate::engine::vars::ColumnId> = None;
+            let mut all_bound = true;
+            let mut any_bound = false;
+            let mut last_class = u32::MAX;
+            let mut last_member: Option<Member> = None;
+            for &(id, _) in entries {
+                let class = level.class(id);
+                let member = if class == last_class {
+                    last_member
+                } else {
+                    last_class = class;
+                    last_member = self.bindings.member(class, field);
+                    last_member
+                };
+                match member {
+                    Some(m) if self.bindings.kind(m.column) == crate::engine::vars::ColKind::Val => {
+                        any_bound = true;
+                        if let Some(c) = col {
+                            if c != m.column {
+                                return false;
+                            }
+                        } else {
+                            col = Some(m.column);
+                        }
+                    }
+                    Some(_) => return false,
+                    None => all_bound = false,
+                }
+            }
+            if any_bound && !all_bound {
+                return false;
+            }
+            if all_bound { col } else { None }
+        } else {
+            None
+        };
+        if let Some(col) = bound_col {
+            self.bindings.install_tile_val_batch(col, entries, |id, v| {
+                counts.mark_object_dirty(id);
+                counts.add_in(crate::runtime::refcount::Holder::Tile(id), v);
+            });
+            let mut last_chunk = u16::MAX;
+            for &(id, _) in entries {
+                let (chunk, _) = slot(id);
+                if chunk != last_chunk {
+                    level.value_pages.invalidate(usize::from(chunk));
+                    last_chunk = chunk;
+                }
+                let mut cell = level.cell(id);
+                if cell.flags & F_OWN == 0 {
+                    cell.flags |= F_OWN;
+                    level.write(id, cell);
+                }
+            }
+            return true;
+        }
+        level.fields.reserve(entries.len());
+        let mut last_chunk = u16::MAX;
+        for &(id, list_val) in entries {
+            let (chunk, _) = slot(id);
+            if chunk != last_chunk {
+                level.value_pages.invalidate(usize::from(chunk));
+                last_chunk = chunk;
+            }
+            let old = level.fields.entry(id).or_default().insert_detached(field, list_val);
+            if let Some(old) = old
+                && counted::tracked(old)
+            {
+                counts.remove(old);
+            }
+            counts.mark_object_dirty(id);
+            counts.add_in(crate::runtime::refcount::Holder::Tile(id), list_val);
+            let mut cell = level.cell(id);
+            if cell.flags & F_OWN == 0 {
+                cell.flags |= F_OWN;
+                level.write(id, cell);
+            }
+        }
+        true
+    }
+
     pub(crate) fn set_bound(&self, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
         let mut levels = self.levels.borrow_mut();
         let level = levels.get_mut(self.level(id).ok_or(())?).ok_or(())?;
         self.write_bound(level, id, m, v, accept_override)
     }
     fn write_bound(&self, level: &mut Level, id: u32, m: Member, v: Val, accept_override: bool) -> Result<Option<Val>, ()> {
+        if v.tag == 0x28 {
+            level.only_native_horizontal_fields = false;
+        }
         let old = match self.bindings.store(id, m, v) {
             Ok(packed) => {
                 let raw = level.fields.get_mut(&id).and_then(|f| f.remove_detached(m.field));
@@ -1047,6 +1234,7 @@ impl TileMap {
                 packed.or(raw)
             }
             Err(()) if accept_override => {
+                level.only_native_horizontal_fields = false;
                 let packed = self.bindings.take(id, m);
                 let raw = level.fields.entry(id).or_default().insert_detached(m.field, v);
                 packed.or(raw)
@@ -1560,6 +1748,7 @@ impl TileMap {
                 self,
             );
             level.first.clear();
+            let mut chunked = false;
             if let Some((cells, classes, areas, looks)) = block {
                 self.has_installed_looks.set(true);
                 let class_index: Vec<_> = classes
@@ -1592,6 +1781,7 @@ impl TileMap {
                     level.area_counts.clear();
                 }
                 if whole && !class_index.contains(&u16::MAX) && !area_index.contains(&u16::MAX) {
+                    chunked = true;
                     let has_deleted = classes.contains(&DELETED_CLASS);
                     let mut live = 0u32;
                     // Dense input is row-major. Translate palette indices while copying
@@ -1634,6 +1824,164 @@ impl TileMap {
                         }
                     }
                     level.live_tiles = if has_deleted { live } else { u32::from(w) * u32::from(h) };
+                    for (&a, n) in areas.iter().zip(counts) {
+                        if n != 0 {
+                            *level.area_counts.entry(a).or_default() += n;
+                        }
+                    }
+                } else if !whole
+                    && !class_index.contains(&u16::MAX)
+                    && !area_index.contains(&u16::MAX)
+                    && level.classes.overflow.is_empty()
+                    && level.areas.overflow.is_empty()
+                {
+                    chunked = true;
+                    let deleted_class_idx = level.classes.indices.get(&DELETED_CLASS).copied();
+                    let has_deleted = classes.contains(&DELETED_CLASS);
+                    let track_live = deleted_class_idx.is_some() || has_deleted;
+                    let mut removed_by_idx = vec![0u32; level.areas.ids.len()];
+                    let mut old_live: u32 = 0;
+                    let mut new_live: u32 = 0;
+                    let (left, bottom) = (rect.x - 1, rect.y - 1);
+                    let (right, top) = (left + rect.w, bottom + rect.h);
+                    let rw = usize::from(rect.w);
+                    for cy in bottom / 16..top.div_ceil(16) {
+                        let y0 = usize::from(bottom.saturating_sub(cy * 16));
+                        let y1 = usize::from((top - cy * 16).min(16));
+                        for cx in left / 16..right.div_ceil(16) {
+                            let x0 = usize::from(left.saturating_sub(cx * 16));
+                            let x1 = usize::from((right - cx * 16).min(16));
+                            let key = cy * 64 + cx;
+                            level.value_pages.invalidate(usize::from(key));
+                            if (x0, y0, x1, y1) == (0, 0, 16, 16) {
+                                match level.chunks.get(key) {
+                                    None => {
+                                        removed_by_idx[usize::from(level.uniform.area)] += 256;
+                                        if track_live && Some(level.uniform.class) != deleted_class_idx {
+                                            old_live += 256;
+                                        }
+                                    }
+                                    Some(Chunk::Uniform(c)) => {
+                                        removed_by_idx[usize::from(c.area)] += 256;
+                                        if track_live && Some(c.class) != deleted_class_idx {
+                                            old_live += 256;
+                                        }
+                                    }
+                                    Some(Chunk::Dense(old_cells)) => {
+                                        for c in old_cells.iter() {
+                                            removed_by_idx[usize::from(c.area)] += 1;
+                                            if track_live && Some(c.class) != deleted_class_idx {
+                                                old_live += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                                let mut chunk = [level.uniform; 256];
+                                for dy in 0..16 {
+                                    let row_i =
+                                        (usize::from(cy * 16) + dy - usize::from(bottom)) * rw
+                                            + (usize::from(cx * 16) - usize::from(left));
+                                    for (dst, src) in chunk[dy * 16..dy * 16 + 16]
+                                        .iter_mut()
+                                        .zip(&cells[row_i..row_i + 16])
+                                    {
+                                        let ai = usize::from(src.area);
+                                        let ci = usize::from(src.class);
+                                        counts[ai] += 1;
+                                        if track_live && classes[ci] != DELETED_CLASS {
+                                            new_live += 1;
+                                        }
+                                        *dst = Cell {
+                                            class: class_index[ci],
+                                            area: area_index[ai],
+                                            look: look_index[usize::from(src.look)],
+                                            ..*src
+                                        };
+                                    }
+                                }
+                                let first = chunk[0];
+                                let next = if chunk[1..].iter().all(|&v| v == first) {
+                                    (first != level.uniform).then_some(Chunk::Uniform(first))
+                                } else {
+                                    Some(Chunk::Dense(Box::new(chunk)))
+                                };
+                                let prev = std::mem::replace(level.chunks.slot_mut(key), next);
+                                if let Some(old @ Chunk::Dense(_)) = prev
+                                    && jobs.is_some()
+                                {
+                                    dropped_chunks.push(old);
+                                }
+                            } else {
+                                let slot = level.chunks.slot_mut(key);
+                                let chunk = slot.get_or_insert(Chunk::Uniform(level.uniform));
+                                for dy in y0..y1 {
+                                    let row_i =
+                                        (usize::from(cy * 16) + dy - usize::from(bottom)) * rw
+                                            + (usize::from(cx * 16) + x0 - usize::from(left));
+                                    for (dx, src) in (x0..x1).zip(&cells[row_i..row_i + (x1 - x0)]) {
+                                        let idx = dy * 16 + dx;
+                                        let old = chunk.read(idx);
+                                        removed_by_idx[usize::from(old.area)] += 1;
+                                        if track_live && Some(old.class) != deleted_class_idx {
+                                            old_live += 1;
+                                        }
+                                        let ai = usize::from(src.area);
+                                        let ci = usize::from(src.class);
+                                        counts[ai] += 1;
+                                        if track_live && classes[ci] != DELETED_CLASS {
+                                            new_live += 1;
+                                        }
+                                        chunk.write(
+                                            idx,
+                                            Cell {
+                                                class: class_index[ci],
+                                                area: area_index[ai],
+                                                look: look_index[usize::from(src.look)],
+                                                ..*src
+                                            },
+                                        );
+                                    }
+                                }
+                                if let Some(Chunk::Dense(arr)) = slot {
+                                    let first = arr[0];
+                                    if arr[1..].iter().all(|&v| v == first) {
+                                        let prev = std::mem::replace(
+                                            slot,
+                                            (first != level.uniform).then_some(Chunk::Uniform(first)),
+                                        );
+                                        if let Some(old @ Chunk::Dense(_)) = prev
+                                            && jobs.is_some()
+                                        {
+                                            dropped_chunks.push(old);
+                                        }
+                                    }
+                                } else if matches!(slot, Some(Chunk::Uniform(c)) if *c == level.uniform) {
+                                    *slot = None;
+                                }
+                            }
+                        }
+                    }
+                    if track_live {
+                        level.live_tiles = level.live_tiles - old_live + new_live;
+                    }
+                    for (idx, count) in removed_by_idx.into_iter().enumerate() {
+                        if count == 0 {
+                            continue;
+                        }
+                        let old_area = level.areas.ids[idx];
+                        if old_area != NONE {
+                            let entry = level.area_counts.get_mut(&old_area).expect("counted tile area");
+                            *entry -= count;
+                            if *entry == 0 {
+                                level.area_counts.remove(&old_area);
+                            }
+                        }
+                    }
+                    for (&a, n) in areas.iter().zip(counts) {
+                        if n != 0 && a != NONE {
+                            *level.area_counts.entry(a).or_default() += n;
+                        }
+                    }
                 } else {
                     if whole {
                         level.live_tiles = 0;
@@ -1671,11 +2019,11 @@ impl TileMap {
                         cell.look = look_index[usize::from(cell.look)];
                         level.write(id, cell);
                     }
-                }
-                if whole {
-                    for (&a, n) in areas.iter().zip(counts) {
-                        if n != 0 {
-                            *level.area_counts.entry(a).or_default() += n;
+                    if whole {
+                        for (&a, n) in areas.iter().zip(counts) {
+                            if n != 0 {
+                                *level.area_counts.entry(a).or_default() += n;
+                            }
                         }
                     }
                 }
@@ -1688,7 +2036,7 @@ impl TileMap {
                 );
             }
             // Compact just the overlapping chunks. Border padding still names the old prototype.
-            if !whole {
+            if !whole && !chunked {
                 level.chunks.compact(usize::from((rect.x - 1) / 16), usize::from((rect.y - 1) / 16),
                     usize::from((rect.x + rect.w - 2) / 16), usize::from((rect.y + rect.h - 2) / 16),
                     level.uniform);

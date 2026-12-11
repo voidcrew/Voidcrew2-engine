@@ -1210,3 +1210,113 @@ fn concurrent_commit_and_checked_release_stay_isolated() {
         assert_eq!(vm.lists().len(field(vm, cert, "conflicts").data), 0);
     });
 }
+
+#[test]
+fn bulk_commit_matches_scalar_commit_on_non_aligned_multi_level_map() {
+    with_tiles(|vm, tiles, proto| {
+        tiles.resize_xy(35, 35);
+        tiles.grow_z(2, proto);
+        vm.world.grid.borrow_mut().dimensions = (35, 35, 2);
+        bind(vm, "name", "u8");
+        let j = job(vm, 35, 35, 2);
+        let other = vm.heap().alloc(vm.world.default_area, &[]);
+        let class = Val { tag: 10, data: proto.class };
+        for depth in 1..=2 {
+            let z = 3 - depth;
+            let mut args = target(vm, j, depth, z, proto.area, other);
+            args.extend([class, Val::object(proto.area), class]);
+
+            // Scalar path (bulk = 0)
+            let hs = call(vm, "rd_level_commit_begin", &args).unwrap();
+            loop {
+                let s = call(vm, "rd_level_band", &[hs, Val::num(8.), Val::num(2000.), Val::num(0.)]).unwrap();
+                if field(vm, s, "done").truthy() {
+                    break;
+                }
+            }
+            let mut scalar_payload = Vec::new();
+            payload(vm, call(vm, "rd_level_finish", &[hs]).unwrap(), &mut scalar_payload);
+            let scalar_hash = level::world_hash(vm, z, 1, 1, 35, 35);
+
+            // Reset level back to pristine
+            level::release(vm, z, 1, 1, 35, 35, proto).unwrap();
+
+            // Bulk path (bulk = 1)
+            let hb = call(vm, "rd_level_commit_begin", &args).unwrap();
+            loop {
+                let s = call(vm, "rd_level_band", &[hb, Val::num(35.), Val::num(2000.), Val::num(1.)]).unwrap();
+                if field(vm, s, "done").truthy() {
+                    break;
+                }
+            }
+            let mut bulk_payload = Vec::new();
+            payload(vm, call(vm, "rd_level_finish", &[hb]).unwrap(), &mut bulk_payload);
+            let bulk_hash = level::world_hash(vm, z, 1, 1, 35, 35);
+
+            assert_eq!(bulk_payload, scalar_payload, "depth {depth} receipt mismatch");
+            assert_eq!(bulk_hash, scalar_hash, "depth {depth} world_hash mismatch");
+        }
+    });
+}
+
+#[test]
+fn bulk_commit_with_bound_adj_matches_scalar_and_unlinks_cross_z() {
+    with_tiles(|vm, tiles, proto| {
+        tiles.resize_xy(35, 35);
+        tiles.grow_z(2, proto);
+        vm.world.grid.borrow_mut().dimensions = (35, 35, 2);
+        bind(vm, "name", "u8");
+        bind(vm, "atmos_adjacent_turfs", "val");
+        let j = job(vm, 35, 35, 2);
+        let other = vm.heap().alloc(vm.world.default_area, &[]);
+        let class = Val { tag: 10, data: proto.class };
+        for depth in 1..=2 {
+            let z = 3 - depth;
+            let mut args = target(vm, j, depth, z, proto.area, other);
+            args.extend([class, Val::object(proto.area), class]);
+
+            let hs = call(vm, "rd_level_commit_begin", &args).unwrap();
+            loop {
+                let s = call(vm, "rd_level_band", &[hs, Val::num(8.), Val::num(2000.), Val::num(0.)]).unwrap();
+                if field(vm, s, "done").truthy() {
+                    break;
+                }
+            }
+            let mut scalar_payload = Vec::new();
+            payload(vm, call(vm, "rd_level_finish", &[hs]).unwrap(), &mut scalar_payload);
+            let scalar_hash = level::world_hash(vm, z, 1, 1, 35, 35);
+
+            level::release(vm, z, 1, 1, 35, 35, proto).unwrap();
+
+            let hb = call(vm, "rd_level_commit_begin", &args).unwrap();
+            loop {
+                let s = call(vm, "rd_level_band", &[hb, Val::num(35.), Val::num(2000.), Val::num(1.)]).unwrap();
+                if field(vm, s, "done").truthy() {
+                    break;
+                }
+            }
+            let mut bulk_payload = Vec::new();
+            payload(vm, call(vm, "rd_level_finish", &[hb]).unwrap(), &mut bulk_payload);
+            let bulk_hash = level::world_hash(vm, z, 1, 1, 35, 35);
+
+            assert_eq!(bulk_payload, scalar_payload, "bound adj depth {depth} receipt mismatch");
+            assert_eq!(bulk_hash, scalar_hash, "bound adj depth {depth} world_hash mismatch");
+        }
+
+        // Now add a cross-Z adjacency entry from z=2 tile (2,2,2) to z=1 tile (2,2,1),
+        // then release z=1 and confirm boundary_air scrubs the cross-Z pointer.
+        let adj_field = vm.alloc_name("atmos_adjacent_turfs");
+        let t_z2 = tile_id(2, 2, 2);
+        let t_z1 = tile_id(2, 2, 1);
+        let list_val = vm.heap().get(t_z2, adj_field).filter(|v| v.tag == 0x28).unwrap_or_else(|| {
+            let l = Val { tag: 0x28, data: vm.lists().create(Vec::new(), false) };
+            vm.heap().set(t_z2, adj_field, l);
+            l
+        });
+        vm.lists().set(list_val.data, Val::object(t_z1), Val::num(1.));
+        assert!(vm.lists().contains(list_val.data, Val::object(t_z1)));
+        level::release(vm, 1, 1, 1, 35, 35, proto).unwrap();
+        let after = vm.heap().get(t_z2, adj_field).unwrap();
+        assert!(!vm.lists().contains(after.data, Val::object(t_z1)));
+    });
+}

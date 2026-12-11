@@ -139,9 +139,13 @@ impl Rect {
         let fields = vm.string_ids("atmos_adjacent_turfs");
         if fields.is_empty() { return false }
         let (width, height, depth) = tiles.dims();
+        let bound_col = tiles.bindings.column("atmos_adjacent_turfs");
+        let image_has = tiles.any_image_has_field(|f| fields.contains(&f));
+        let fast_skip_own = !image_has && bound_col.is_none();
         let check = |inside: u32, x, y, z, visit: &mut dyn FnMut(u32, u32, Val, Val) -> bool| {
             if x == 0 || y == 0 || z == 0 || x > width || y > height || z > depth { return false }
             let outside = tile_id(x,y,z);
+            if fast_skip_own && tiles.has_no_own_fields(outside) { return false }
             let lists = vm.lists();
             for &field in &fields {
                 let Some(list) = vm.heap().get(outside, field).filter(|v| v.tag == 0x28) else { continue };
@@ -166,8 +170,6 @@ impl Rect {
         // Raw prototype equality rules out every per-tile list on that face.
         let empty_proto = reset.filter(|_| fields.iter().all(|&f|
             vm.heap().get(self.id(0), f).is_none_or(|v| v.tag != 0x28 || vm.lists().len(v.data) == 0)));
-        let bound_col = tiles.bindings.column("atmos_adjacent_turfs");
-        let image_has = tiles.any_image_has_field(|f| fields.contains(&f));
         for z in [self.z - 1, self.z + 1] {
             if z == 0 || z > depth {
                 continue;
@@ -182,6 +184,12 @@ impl Rect {
                         .is_some_and(|v| v.tag == 0x28)
                 })
             });
+            if !image_has
+                && !default_has
+                && tiles.level_only_horizontal_adj(z, vm.lists().native_adj_clean_z(z))
+            {
+                continue;
+            }
             if image_has || default_has {
                 for id in self.ids() {
                     let (x, y, _) = tile_xyz(id);

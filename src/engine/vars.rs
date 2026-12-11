@@ -156,6 +156,176 @@ impl Bindings {
         self.data.borrow_mut()[usize::from(m.column.0)].remove(id, m.default)
     }
 
+    /// Bulk-install one bound column over a freshly cleared tile rectangle (`rect`).
+    /// Caller guarantees every tile in `rect` was just cleared from this column.
+    /// Any value that cannot be encoded in the column's storage kind is appended
+    /// to `fallbacks` for ordinary sparse installation.
+    pub(crate) fn install_tile_column(
+        &self,
+        rect: Rect,
+        col: ColumnId,
+        fields: &[Option<Member>],
+        cells: &[crate::engine::tiles::Cell],
+        mut value_at: impl FnMut(usize, usize) -> Val,
+        mut on_tracked: impl FnMut(u32, Val),
+        fallbacks: &mut Vec<(u32, u32, Val)>,
+    ) {
+        let mut columns = self.data.borrow_mut();
+        let column = &mut columns[usize::from(col.0)];
+        let kind = column.kind;
+        let pal_limit = if kind == ColKind::Palette8 { 256 } else { 65536 };
+        let (left, bottom) = (rect.x - 1, rect.y - 1);
+        let (right, top) = (left + rect.w, bottom + rect.h);
+        let (cx0, cx1) = (left / 16, right.div_ceil(16));
+        let (cy0, cy1) = (bottom / 16, top.div_ceil(16));
+        let width = usize::from(rect.w);
+        let mut last_pal: Option<((u8, u32), u32, usize)> = None;
+        for cy in cy0..cy1 {
+            let y0 = usize::from(bottom.saturating_sub(cy * 16));
+            let y1 = usize::from((top - cy * 16).min(16));
+            for cx in cx0..cx1 {
+                let x0 = usize::from(left.saturating_sub(cx * 16));
+                let x1 = usize::from((right - cx * 16).min(16));
+                let base = tile_id(cx * 16 + 1, cy * 16 + 1, rect.z);
+                let mut page = column.pages.remove(&base).unwrap_or_default();
+                let mut wrote_any = false;
+                for dy in y0..y1 {
+                    let wy = usize::from(cy * 16) + dy - usize::from(bottom);
+                    let row_off = wy * width;
+                    for dx in x0..x1 {
+                        let wx = usize::from(cx * 16) + dx - usize::from(left);
+                        let off = row_off + wx;
+                        let ci = usize::from(cells[off].class);
+                        let Some(m) = fields[ci] else { continue };
+                        let v = value_at(off, ci);
+                        let pi = dy * 16 + dx;
+                        let id = page_tile_id(base, pi);
+                        if Some(v) == m.default {
+                            mark(&mut page.present, pi, true);
+                            mark(&mut page.changed, pi, false);
+                            wrote_any = true;
+                            if counted::tracked(v) {
+                                on_tracked(id, v);
+                            }
+                            continue;
+                        }
+                        let word = match kind {
+                            ColKind::Val => 0,
+                            ColKind::Palette8 | ColKind::Palette16 => {
+                                let key = (v.tag, v.data);
+                                if let Some((ck, idx, ref mut pending)) = last_pal
+                                    && ck == key
+                                {
+                                    *pending += 1;
+                                    idx
+                                } else {
+                                    if let Some((_, prev_idx, pending)) = last_pal.take()
+                                        && pending != 0
+                                    {
+                                        column.palette.values[prev_idx as usize].1 += pending;
+                                    }
+                                    match column.palette.acquire(v, pal_limit) {
+                                        Ok(idx) => {
+                                            last_pal = Some((key, idx, 0));
+                                            idx
+                                        }
+                                        Err(()) => {
+                                            fallbacks.push((id, m.field, v));
+                                            continue;
+                                        }
+                                    }
+                                }
+                            }
+                            ColKind::F32 => {
+                                if v.tag == 0x2a {
+                                    v.data
+                                } else {
+                                    fallbacks.push((id, m.field, v));
+                                    continue;
+                                }
+                            }
+                            _ => {
+                                let max = match kind {
+                                    ColKind::Bit => 1,
+                                    ColKind::U8 => 255,
+                                    ColKind::U16 => 65535,
+                                    _ => u32::MAX,
+                                };
+                                let n = v.as_f32();
+                                if v.tag != 0x2a
+                                    || n.is_sign_negative()
+                                    || n.fract() != 0.0
+                                    || f64::from(n) > f64::from(max)
+                                {
+                                    fallbacks.push((id, m.field, v));
+                                    continue;
+                                }
+                                n as u32
+                            }
+                        };
+                        mark(&mut page.present, pi, true);
+                        mark(&mut page.changed, pi, true);
+                        page.payload
+                            .get_or_insert_with(|| Payload::new(kind))
+                            .set(pi, v, word);
+                        wrote_any = true;
+                        if counted::tracked(v) {
+                            on_tracked(id, v);
+                        }
+                    }
+                }
+                if page.present != [0; 4] {
+                    if wrote_any && page.changed == [0; 4] {
+                        page.payload = None;
+                    }
+                    column.pages.insert(base, page);
+                }
+            }
+        }
+        if let Some((_, prev_idx, pending)) = last_pal
+            && pending != 0
+        {
+            column.palette.values[prev_idx as usize].1 += pending;
+        }
+    }
+
+    /// Bulk-install newly created non-default `Val` entries (e.g. `atmos_adjacent_turfs`)
+    /// into a `ColKind::Val` tile column on freshly cleared tiles.
+    pub(crate) fn install_tile_val_batch(
+        &self,
+        col: ColumnId,
+        entries: &[(u32, Val)],
+        mut on_tracked: impl FnMut(u32, Val),
+    ) {
+        let mut columns = self.data.borrow_mut();
+        let column = &mut columns[usize::from(col.0)];
+        debug_assert_eq!(column.kind, ColKind::Val);
+        let mut cur_base = u32::MAX;
+        let mut cur_page: Option<Page> = None;
+        for &(id, v) in entries {
+            let (base, pi) = address(id);
+            if base != cur_base {
+                if let Some(p) = cur_page.take() {
+                    column.pages.insert(cur_base, p);
+                }
+                cur_base = base;
+                cur_page = Some(column.pages.remove(&base).unwrap_or_default());
+            }
+            let page = cur_page.as_mut().unwrap();
+            mark(&mut page.present, pi, true);
+            mark(&mut page.changed, pi, true);
+            page.payload
+                .get_or_insert_with(|| Payload::new(ColKind::Val))
+                .set(pi, v, 0);
+            if counted::tracked(v) {
+                on_tracked(id, v);
+            }
+        }
+        if let Some(p) = cur_page {
+            column.pages.insert(cur_base, p);
+        }
+    }
+
     pub(crate) fn entries(&self, id: u32, class: u32, mut visit: impl FnMut(Member, Val)) {
         let schema = self.schema.borrow();
         let Some(row) = schema.row(class) else { return };

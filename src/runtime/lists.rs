@@ -300,6 +300,31 @@ impl Assoc {
         self.get_pair(key).is_some()
     }
 
+    pub(crate) fn from_tile_adj(links: &[Val]) -> Self {
+        let one = Val::num(1.);
+        let akey = |v: Val| AKey { rank: 0x01, ord: v.data };
+        let storage = match links {
+            [] => return Self { storage: None },
+            &[v0] => AssocStorage::Single {
+                key: akey(v0),
+                pair: (v0, one),
+            },
+            &[v0, v1] => {
+                let (a, b) = ((akey(v0), (v0, one)), (akey(v1), (v1, one)));
+                let (first, second) = if a.0 <= b.0 { (a, b) } else { (b, a) };
+                AssocStorage::Pair(Box::new(PairData { first, second }))
+            }
+            _ => {
+                let mut table = AssocTable::with_capacity(links.len());
+                for &v in links {
+                    table.insert(akey(v), (v, one));
+                }
+                AssocStorage::Hashed(Box::new(table))
+            }
+        };
+        Self { storage: Some(Box::new(storage)) }
+    }
+
     pub(crate) fn set(&mut self, akey: AKey, key: Val, value: Val, ordered: bool) -> Option<Val> {
         let storage = self.storage.get_or_insert_with(Box::default).as_mut();
         match storage {
@@ -626,6 +651,9 @@ pub(crate) struct Lists<'a> {
     pub(crate) dead: &'a PhaseCell<IdBits>,
     /// Lists whose vector is exactly their assoc keys (see `WorldState::assoc_only`).
     pub(crate) assoc_only: &'a PhaseCell<IdBits>,
+    pub(crate) native_adj: &'a PhaseCell<IdBits>,
+    pub(crate) native_adj_tainted_z: &'a PhaseCell<IdBits>,
+    pub(crate) native_adj_all_tainted: &'a std::cell::Cell<bool>,
     /// Lazy multiplicity index for large non-`assoc_only` lists.
     pub(crate) pos_index: &'a PhaseCell<HashMap<u32, PosIndex>>,
     /// Lists backing a frame's `args` special list.
@@ -1022,6 +1050,7 @@ impl Lists<'_> {
         RefCounts::guard_dirty(self.counts, false, id);
         self.filters.forget_list(id);
         self.clear_assoc_only(id);
+        self.native_adj.borrow_mut().remove(id);
         self.drop_pos_index(id);
         self.args_lists.borrow_mut().remove(id);
         self.verb_lists.borrow_mut().remove(id);
@@ -1067,6 +1096,7 @@ impl Lists<'_> {
         self.filters.forget_lists(ids);
         let mut dead = self.dead.borrow_mut();
         let mut assoc_only = self.assoc_only.borrow_mut();
+        let mut native_adj = self.native_adj.borrow_mut();
         let mut pos_index = self.pos_index.borrow_mut();
         let mut args_lists = self.args_lists.borrow_mut();
         let mut verb_lists = self.verb_lists.borrow_mut();
@@ -1085,6 +1115,7 @@ impl Lists<'_> {
             collected += 1;
             table.mark_list_dirty(id);
             assoc_only.remove(id);
+            native_adj.remove(id);
             if !pos_index.is_empty() {
                 pos_index.remove(&id);
             }
@@ -1216,10 +1247,100 @@ impl Lists<'_> {
         self.assoc.borrow_mut().grow_empty(id as usize + 1);
     }
 
+    #[inline]
+    fn taint_native_adj(&self, id: u32) {
+        if !self.native_adj.borrow().contains(id) {
+            return;
+        }
+        self.native_adj.borrow_mut().remove(id);
+        let z = self.items.try_borrow().ok().and_then(|rows| {
+            let first = rows.get(id as usize)?.first().copied()?;
+            (first.tag == 0x29 && crate::engine::tiles::is_tile(first.data))
+                .then(|| crate::engine::tiles::tile_xyz(first.data).2)
+        });
+        if let Some(z) = z {
+            self.native_adj_tainted_z.borrow_mut().insert(u32::from(z));
+        } else {
+            self.native_adj_all_tainted.set(true);
+        }
+    }
+
+    pub(crate) fn native_adj_clean_z(&self, z: u16) -> bool {
+        !self.native_adj_all_tainted.get()
+            && !self.native_adj_tainted_z.borrow().contains(u32::from(z))
+    }
+
+    /// Batch-allocate horizontal `atmos_adjacent_turfs` lists (`1..=4` distinct tile
+    /// keys on one Z level -> `Val::num(1.)`) under single store borrows. Caller
+    /// immediately attaches each returned list to its owning tile.
+    pub(crate) fn create_tile_adj_batch(
+        &self,
+        entries: &[(u32, [Val; 4], u8)],
+        out: &mut Vec<(u32, Val)>,
+    ) {
+        out.clear();
+        if entries.is_empty() {
+            return;
+        }
+        out.reserve(entries.len());
+        let mut items_store = self.items.borrow_mut();
+        let mut assoc_store = self.assoc.borrow_mut();
+        let mut assoc_only = self.assoc_only.borrow_mut();
+        let mut native_adj = self.native_adj.borrow_mut();
+        let start_id = items_store.len() as u32;
+        assoc_store.grow_empty(items_store.len() + entries.len());
+        for (offset, &(tile_id, ref links, count)) in entries.iter().enumerate() {
+            vm_count!(list_allocations);
+            let id = start_id + offset as u32;
+            let slice = &links[..usize::from(count)];
+            let mut pos = Positions::with_capacity(slice.len());
+            pos.extend_from_slice(slice);
+            items_store.push(pos);
+            assoc_store[id as usize] = Assoc::from_tile_adj(slice);
+            assoc_only.insert(id);
+            native_adj.insert(id);
+            probe::list(id);
+            #[cfg(feature = "level-check")]
+            if let Some(check) = self.region_profile.and_then(|p| p.checker.as_ref()) {
+                check.list_alloc(id);
+            }
+            out.push((tile_id, Val { tag: 0x28, data: id }));
+        }
+        drop(native_adj);
+        drop(assoc_only);
+        drop(assoc_store);
+        drop(items_store);
+        for &(_, list_val) in out.iter() {
+            self.bind_text_reference(list_val.data, false);
+        }
+    }
+
+    /// Insert a same-Z tile neighbor into an existing horizontal adjacency list
+    /// during cross-band commit join without tainting the Z level's vertical-air flag.
+    pub(crate) fn join_tile_adj(&self, id: u32, insert_at: Option<usize>, other: Val) {
+        let was_native = {
+            let mut native = self.native_adj.borrow_mut();
+            if native.contains(id) {
+                native.remove(id);
+                true
+            } else {
+                false
+            }
+        };
+        if let Some(at) = insert_at {
+            self.insert_items(id, at, &[other]);
+        }
+        self.set(id, other, Val::num(1.));
+        if was_native {
+            self.native_adj.borrow_mut().insert(id);
+        }
+    }
+
     /// Notify write barriers and profiling without discarding `assoc_only` or
     /// `pos_index` (for mutations that maintain those invariants).
     fn touch(&self, id: u32) {
         probe::list(id);
+        self.taint_native_adj(id);
         RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.dirty"); }
     }
@@ -1230,6 +1351,7 @@ impl Lists<'_> {
     pub(crate) fn dirty(&self, id: u32) {
         self.touch(id);
         self.clear_assoc_only(id);
+        self.native_adj.borrow_mut().remove(id);
         self.drop_pos_index(id);
     }
 
@@ -1325,6 +1447,7 @@ impl Lists<'_> {
     pub(crate) fn set(&self, id: u32, key: Val, value: Val) {
         vm_count!(list_assoc_set);
         probe::list(id);
+        self.taint_native_adj(id);
         RefCounts::guard_dirty(self.counts, false, id);
         if let Some(p) = self.region_profile { p.list(id, true, "list.set"); }
         if key.tag == 0x2A && key.as_f32().is_nan() {
@@ -2002,6 +2125,9 @@ impl WorldState {
             alists: &self.alist_ids,
             dead: &self.dead_lists,
             assoc_only: &self.assoc_only,
+            native_adj: &self.native_adj,
+            native_adj_tainted_z: &self.native_adj_tainted_z,
+            native_adj_all_tainted: &self.native_adj_all_tainted,
             pos_index: &self.pos_index,
             args_lists: &self.args_lists,
             verb_lists: &self.verb_lists,
