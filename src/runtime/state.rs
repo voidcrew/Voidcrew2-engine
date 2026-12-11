@@ -1624,12 +1624,8 @@ pub(super) fn atom_contents(f: &Frame, object: u32, kind: u8) -> Val {
             contents.atom_views.insert(object, id);
             contents.view_atoms.insert(id, (object, kind));
         }
-        if kind == 0x0b {
-            f.world.ref_counts.borrow_mut().pin_list(id);
-        } else {
-            counted::track_add(&f.world.ref_counts, Val { tag: 0x28, data: id });
-            super::refcount::RefCounts::guard_dirty(&f.world.ref_counts, true, object);
-        }
+        counted::track_add(&f.world.ref_counts, Val { tag: 0x28, data: id });
+        super::refcount::RefCounts::guard_dirty(&f.world.ref_counts, true, object);
         id
     });
     Val { tag: 0x28, data: id }

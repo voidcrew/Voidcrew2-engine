@@ -895,6 +895,7 @@ impl JobSystem {
                 drop(result);
                 elapsed += done.duration;
                 if j.signal.cancel.load(Ordering::Acquire) {
+                    self.defer_drop(done.value);
                     j.status = JobStatus::Cancelled;
                     j.error = Some("cancelled".into());
                 } else {

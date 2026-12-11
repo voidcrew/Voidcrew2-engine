@@ -553,9 +553,16 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
                 objs.insert(v.data);
                 mark_sig_lists(v.data, &mut lists);
                 heap.own_fields(v.data, &mut elem_fields);
-                for &(_, fv) in &elem_fields {
+                for &(fid, fv) in &elem_fields {
                     if fv.tag == LIST && fv.data != NONE && list_store.is_live(fv.data) {
                         lists.insert(fv.data);
+                        if cx.vm.string_of(fid) == "generated_visual_overlays" {
+                            list_store.for_each_assoc(fv.data, |_, ov| {
+                                if ov.tag == OBJ {
+                                    objs.insert(ov.data);
+                                }
+                            });
+                        }
                     } else if fv.tag == OBJ
                         && (heap.kind_of(fv.data) == 0x0d
                             || heap.class_of(fv.data).is_some_and(|c| cx.vm.is_image_family(c)))
@@ -728,11 +735,60 @@ fn collect_singletons(cx: &BridgeCx) -> (HashSet<u32>, HashSet<u32>) {
         && list_store.is_live(al.data)
     {
         lists.insert(al.data);
-        for v in list_store.with_positions(al.data, <[Val]>::to_vec) {
+        list_store.with_positions(al.data, |items| {
+            for &v in items {
+                if v.tag == OBJ {
+                    objs.insert(v.data);
+                }
+            }
+        });
+    }
+    // 11. /obj/machinery/computer/arcade/orion_trail.orion_events -> lazy static weighted event singletons
+    if let Some(oe) = global_val("orion_events")
+        && oe.tag == LIST
+        && list_store.is_live(oe.data)
+    {
+        lists.insert(oe.data);
+        list_store.with_positions(oe.data, |items| {
+            for &v in items {
+                if v.tag == OBJ {
+                    objs.insert(v.data);
+                }
+            }
+        });
+        list_store.for_each_assoc(oe.data, |k, v| {
+            if k.tag == OBJ {
+                objs.insert(k.data);
+            }
             if v.tag == OBJ {
                 objs.insert(v.data);
             }
-        }
+        });
+    }
+    // 12. /datum/action/chameleon_outfit.standard_outfit_options -> lazy static job outfit singletons
+    if let Some(soo) = global_val("standard_outfit_options")
+        && soo.tag == LIST
+        && list_store.is_live(soo.data)
+    {
+        lists.insert(soo.data);
+        list_store.for_each_assoc(soo.data, |_, v| {
+            if v.tag == OBJ {
+                objs.insert(v.data);
+            }
+        });
+    }
+    // 13. SSradio.frequencies -> lazy /datum/radio_frequency singletons
+    if let Some(ssr) = global_val("SSradio")
+        && let Some(freqs) = field_val(ssr, "frequencies")
+        && freqs.tag == LIST
+        && list_store.is_live(freqs.data)
+    {
+        lists.insert(freqs.data);
+        list_store.for_each_assoc(freqs.data, |_, v| {
+            if v.tag == OBJ {
+                objs.insert(v.data);
+            }
+        });
     }
     (objs, lists)
 }
@@ -846,13 +902,15 @@ fn live_outside_roots(
                 }
             }
             Node::List(l) => {
-                for v in lists.with_positions(l, <[Val]>::to_vec) {
-                    push_val(v, &mut live_objs, &mut live_lists, &mut work);
-                }
-                for (k, v) in lists.values_of(l) {
+                lists.with_positions(l, |items| {
+                    for &v in items {
+                        push_val(v, &mut live_objs, &mut live_lists, &mut work);
+                    }
+                });
+                lists.for_each_assoc(l, |k, v| {
                     push_val(k, &mut live_objs, &mut live_lists, &mut work);
                     push_val(v, &mut live_objs, &mut live_lists, &mut work);
-                }
+                });
             }
             Node::Res(_) => {}
         }
@@ -991,7 +1049,7 @@ fn reach(
                     }
                 }
                 Node::List(l) => {
-                    for (k, v) in lists.values_of(l) {
+                    lists.for_each_assoc(l, |k, v| {
                         if stable_key(k)
                             && let Some(c) = node_of(v)
                             && !from.contains_key(&c)
@@ -999,16 +1057,14 @@ fn reach(
                             from.insert(c, (Some(n), Step::Key(k)));
                             sure.push_back(c);
                         }
-                    }
+                    });
                     refs.clear();
                     lists.with_positions(l, |items| {
-                        refs.extend(
-                            items
-                                .iter()
-                                .copied()
-                                .enumerate()
-                                .filter(|(_, item)| matches!(item.tag, OBJ | LIST)),
-                        );
+                        for (i, &item) in items.iter().enumerate() {
+                            if matches!(item.tag, OBJ | LIST) {
+                                refs.push((i, item));
+                            }
+                        }
                     });
                     for &(i, item) in &refs {
                         if let Some(c) = node_of(item)
@@ -1186,7 +1242,12 @@ fn holder_meta(
 }
 
 /// Build an optional create-or-alias (`coa`) descriptor for an outside singleton or static global.
-fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
+fn build_coa(
+    cap: &mut Cap,
+    from: &HashMap<Node, (Option<Node>, Step)>,
+    n: Node,
+    steps: &[Value],
+) -> Option<Value> {
     let cx = cap.cx;
     let heap = cx.frame.heap();
     let lists = cx.frame.lists();
@@ -1197,6 +1258,17 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
     }
     let gname = s0.get(1)?.as_str()?;
     let gslot = s0.get(2)?.as_u64()? as usize;
+
+    // 0. Lazy DM-constructed global singleton tables (orion_events, standard_outfit_options, RPD recipes).
+    if gname == "orion_events" && (steps.len() == 1 || steps.len() == 2) {
+        return Some(json!({"kind": "orion_events"}));
+    }
+    if gname == "standard_outfit_options" && (steps.len() == 1 || steps.len() == 2) {
+        return Some(json!({"kind": "chameleon_outfits"}));
+    }
+    if matches!(gname, "first_atmos" | "first_disposal" | "first_transit") && steps.len() == 1 {
+        return Some(json!({"kind": "rpd_pipe_recipes"}));
+    }
 
     // 1. Direct static global pure-constant list or image (e.g. proc-local var/static/list/..., atvcover)
     if steps.len() == 1 {
@@ -1502,6 +1574,65 @@ fn build_coa(cap: &mut Cap, n: Node, steps: &[Value]) -> Option<Value> {
         }));
     }
 
+    // 8b. g:SSradio / f:frequencies / k:<freq> -> lazy /datum/radio_frequency singleton
+    if gname == "SSradio"
+        && steps.len() == 3
+        && step_field_name(1).as_deref() == Some("frequencies")
+        && step_tag(2) == Some("k")
+        && matches!(n, Node::Obj(_))
+    {
+        let key_val = steps[2].as_array()?.get(1)?;
+        let freq_str = match key_val.as_array() {
+            Some(a) if a.first().and_then(Value::as_str) == Some("k") => {
+                a.get(2).and_then(Value::as_u64).map(|id| cx.vm.string_of(id as u32))
+            }
+            Some(a) if a.first().and_then(Value::as_str) == Some("s") => {
+                a.get(2).and_then(Value::as_u64).and_then(|i| cap.strings.get(i as usize).cloned())
+            }
+            Some(a) if a.first().and_then(Value::as_str) == Some("n") => {
+                a.get(1).and_then(Value::as_f64).map(|f| format!("{f}"))
+            }
+            _ => None,
+        };
+        if let Some(freq_str) = freq_str {
+            return Some(json!({"kind": "radio_frequency", "freq": freq_str}));
+        }
+    }
+
+    // 8c. g:SSdcs / f:elements_by_type / k:<ekey> / f:generated_visual_overlays / k:<okey>
+    // -> cached /atom/movable/immerse_overlay flyweight on /datum/element/immerse
+    if gname == "SSdcs"
+        && steps.len() == 5
+        && step_field_name(1).as_deref() == Some("elements_by_type")
+        && step_tag(2) == Some("k")
+        && step_field_name(3).as_deref() == Some("generated_visual_overlays")
+        && step_tag(4) == Some("k")
+        && matches!(n, Node::Obj(_))
+    {
+        let okey_val = steps[4].as_array()?.get(1)?;
+        let okey_str = match okey_val.as_array() {
+            Some(a) if a.first().and_then(Value::as_str) == Some("k") => {
+                a.get(2).and_then(Value::as_u64).map(|id| cx.vm.string_of(id as u32))
+            }
+            Some(a) if a.first().and_then(Value::as_str) == Some("s") => {
+                a.get(2).and_then(Value::as_u64).and_then(|i| cap.strings.get(i as usize).cloned())
+            }
+            _ => None,
+        };
+        if let Some(okey_str) = okey_str
+            && let Some((Some(list_node), _)) = from.get(&n)
+            && let Some((Some(elem_node), _)) = from.get(list_node)
+            && matches!(elem_node, Node::Obj(_))
+        {
+            let elem_ext = cap.ext(*elem_node);
+            return Some(json!({
+                "kind": "immerse_overlay",
+                "element_ext": elem_ext,
+                "overlay_key": okey_str,
+            }));
+        }
+    }
+
     // 9. Pure-value list inside an element (e.g. /datum/element/decal.pic.color referenced by key).
     if gname == "SSdcs"
         && steps.len() >= 4
@@ -1572,7 +1703,7 @@ fn name_rows(
         if let Some(c) = hc {
             cap.used_classes.insert(c);
         }
-        let coa = build_coa(cap, n, &steps);
+        let coa = build_coa(cap, from, n, &steps);
         found += 1;
         by_index += u64::from(positional);
         let mut row = Map::new();
@@ -1600,7 +1731,7 @@ fn name_rows(
 }
 
 /// `rd_ho_capture(spec)`: captures a built ruin into a portable JSON file.
-pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
     let (area, spec) = super::area_of(cx, args[0])?;
     let marks: Marks = cx.vm.engine.handover.marks.get().ok_or("rd_ho_mark has not been called")?;
@@ -2001,13 +2132,49 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let light_counts = (light_sources.len(), light_receivers.len());
     let encoded = ms(started);
 
-    // Sound GC-root reachability proof for all live outside objects and lists.
-    let (live_outside_objs, live_outside_lists) = live_outside_roots(cx, &w.owned, &w.owned_lists, &anchors);
-    let mut dead_garbage_objs_skipped = 0u64;
-    let mut dead_garbage_lists_skipped = 0u64;
+    // Extract builder pad's pre-mark baseturfs so live installs rebase load_on_top chains onto
+    // the live planet's ground turf (open or closed) identically to normal DM load_on_top().
+    let (pad_baseturfs_prefix, pad_baseturfs_raw) = {
+        let pre_turfs = cx.vm.engine.handover.pre_turf_state.borrow();
+        let mut prefix = Vec::new();
+        let mut raw = Vec::new();
+        for &id in &w.order {
+            if is_tile(id)
+                && let Some(pre) = pre_turfs.get(&id)
+                && pre.turf_class != NONE
+            {
+                raw = extract_baseturf_classes(cx, pre.baseturfs);
+                prefix = raw.clone();
+                if !is_closed_turf_class(cx, pre.turf_class) {
+                    prefix.push(pre.turf_class);
+                }
+                break;
+            }
+        }
+        if prefix.is_empty() {
+            for &(_, _, _, tid) in &noop_coords {
+                if let Some(pre) = pre_turfs.get(&tid)
+                    && pre.turf_class != NONE
+                {
+                    raw = extract_baseturf_classes(cx, pre.baseturfs);
+                    prefix = raw.clone();
+                    if !is_closed_turf_class(cx, pre.turf_class) {
+                        prefix.push(pre.turf_class);
+                    }
+                    break;
+                }
+            }
+        }
+        (prefix, raw)
+    };
 
     // Inbound registrations: separate `_listen_lookup` and `_signal_procs` into structured
     // signal tables (`in_listen`, `in_sig_procs`), and scan remaining live outside fields & lists.
+    // Sound GC-root reachability (`live_outside_roots`) is computed lazily only when an outside
+    // holder referencing owned objects/lists is not already proven live in `from`.
+    let mut lazy_live: Option<(HashSet<u32>, HashSet<u32>)> = None;
+    let mut dead_garbage_objs_skipped = 0u64;
+    let mut dead_garbage_lists_skipped = 0u64;
     let listen_ids: HashSet<u32> = cx.vm.string_ids("_listen_lookup").into_iter().collect();
     let sig_proc_ids: HashSet<u32> = cx.vm.string_ids("_signal_procs").into_iter().collect();
     let gc_destroyed_ids: HashSet<u32> = cx.vm.string_ids("gc_destroyed").into_iter().collect();
@@ -2023,35 +2190,59 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         _ => false,
     };
     let mut in_fields = Vec::new();
+    let mut suspect_objs: Vec<u32> = Vec::new();
     let mut ids = Vec::new();
     heap.visit_live_rows(|id, _| ids.push(id));
     if let Some(tile_map) = cx.frame.world.tiles.as_deref() {
         ids.extend(tile_map.ids());
     }
-    for id in ids {
-        if w.owned.contains(&id) || heap.class_of(id).is_none() {
-            continue;
+    let listen_list_touches_owned = |lid: u32| -> bool {
+        if w.owned_lists.contains(&lid) {
+            return true;
         }
-        if !live_outside_objs.contains(&id) {
-            // Check if this dead datum even references anything owned (count only if so).
-            heap.own_fields(id, &mut scratch);
-            if scratch.iter().any(|&(_, v)| owned_value(v)) {
-                if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
-                    qdeleted_outside_skipped += 1;
-                } else {
-                    dead_garbage_objs_skipped += 1;
-                }
+        let mut hit = false;
+        lists.for_each_assoc(lid, |_, lv| {
+            if hit {
+                return;
             }
-            continue;
-        }
-        heap.own_fields(id, &mut scratch);
-        if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
-            if scratch.iter().any(|&(_, v)| owned_value(v)) {
-                qdeleted_outside_skipped += 1;
+            if lv.tag == OBJ && w.owned.contains(&lv.data) {
+                hit = true;
+            } else if lv.tag == LIST && lv.data != NONE && lists.is_live(lv.data) {
+                lists.with_positions(lv.data, |items| {
+                    if items.iter().any(|item| item.tag == OBJ && w.owned.contains(&item.data)) {
+                        hit = true;
+                    }
+                });
             }
-            continue;
+        });
+        hit
+    };
+    let sig_proc_list_touches_owned = |lid: u32| -> bool {
+        if w.owned_lists.contains(&lid) {
+            return true;
         }
-        for &(field, v) in &scratch {
+        let mut hit = false;
+        lists.for_each_assoc(lid, |target, tp_val| {
+            if !hit
+                && target.tag == OBJ
+                && w.owned.contains(&target.data)
+                && tp_val.tag == LIST
+                && tp_val.data != NONE
+                && lists.is_live(tp_val.data)
+            {
+                hit = true;
+            }
+        });
+        hit
+    };
+    let process_live_obj = |id: u32,
+                                scratch: &[(u32, Val)],
+                                cap: &mut Cap,
+                                signal_handled_lists: &mut HashSet<u32>,
+                                in_listen: &mut Vec<Value>,
+                                in_sig_procs: &mut Vec<Value>,
+                                in_fields: &mut Vec<Value>| {
+        for &(field, v) in scratch {
             if vis_locs_ids.contains(&field) {
                 if v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
                     signal_handled_lists.insert(v.data);
@@ -2060,6 +2251,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
             // Handle `_listen_lookup` on outside target -> owned listener(s)
             if listen_ids.contains(&field) && v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
+                if !listen_list_touches_owned(v.data) {
+                    continue;
+                }
                 let mut touched = false;
                 for (sig, lv) in lists.values_of(v.data) {
                     if lv.tag == OBJ && w.owned.contains(&lv.data) {
@@ -2086,6 +2280,9 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
             // Handle `_signal_procs` on outside listener -> owned target(s)
             if sig_proc_ids.contains(&field) && v.tag == LIST && v.data != NONE && lists.is_live(v.data) {
+                if !sig_proc_list_touches_owned(v.data) {
+                    continue;
+                }
                 let mut touched = false;
                 for (target, tp_val) in lists.values_of(v.data) {
                     if target.tag == OBJ
@@ -2120,6 +2317,92 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 in_fields.push(json!([cap.ext(Node::Obj(id)), cap.field(field), cap.value(v)]));
             }
         }
+    };
+    for id in ids {
+        if w.owned.contains(&id) || heap.class_of(id).is_none() {
+            continue;
+        }
+        heap.own_fields(id, &mut scratch);
+        let mut interesting = false;
+        let mut direct_owned = false;
+        for &(field, v) in &scratch {
+            if owned_value(v) {
+                interesting = true;
+                direct_owned = true;
+                break;
+            }
+            if vis_locs_ids.contains(&field)
+                && v.tag == LIST
+                && v.data != NONE
+                && lists.is_live(v.data)
+                && lists.any_entry(v.data, owned_value)
+            {
+                interesting = true;
+                break;
+            }
+            if listen_ids.contains(&field)
+                && v.tag == LIST
+                && v.data != NONE
+                && lists.is_live(v.data)
+                && listen_list_touches_owned(v.data)
+            {
+                interesting = true;
+                break;
+            }
+            if sig_proc_ids.contains(&field)
+                && v.tag == LIST
+                && v.data != NONE
+                && lists.is_live(v.data)
+                && sig_proc_list_touches_owned(v.data)
+            {
+                interesting = true;
+                break;
+            }
+        }
+        if !interesting {
+            continue;
+        }
+        if scratch.iter().any(|&(f, v)| gc_destroyed_ids.contains(&f) && v.tag != 0) {
+            if direct_owned || scratch.iter().any(|&(_, v)| owned_value(v)) {
+                qdeleted_outside_skipped += 1;
+            }
+            continue;
+        }
+        if from.contains_key(&Node::Obj(id)) {
+            process_live_obj(
+                id,
+                &scratch,
+                &mut cap,
+                &mut signal_handled_lists,
+                &mut in_listen,
+                &mut in_sig_procs,
+                &mut in_fields,
+            );
+        } else {
+            suspect_objs.push(id);
+        }
+    }
+    if !suspect_objs.is_empty() {
+        let (live_outside_objs, _) = lazy_live
+            .get_or_insert_with(|| live_outside_roots(cx, &w.owned, &w.owned_lists, &anchors));
+        for id in suspect_objs {
+            heap.own_fields(id, &mut scratch);
+            if !live_outside_objs.contains(&id) {
+                if scratch.iter().any(|&(_, v)| owned_value(v)) {
+                    dead_garbage_objs_skipped += 1;
+                }
+                continue;
+            }
+            process_live_obj(
+                id,
+                &scratch,
+                &mut cap,
+                &mut signal_handled_lists,
+                &mut in_listen,
+                &mut in_sig_procs,
+                &mut in_fields,
+            );
+        }
     }
 
     // Capture post-mark overlay/trait/lighting/signal deltas applied onto /turf/template_noop tiles.
@@ -2137,7 +2420,6 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let light_color_id = cx.vm.string_ids("light_color").first().copied();
         let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
         let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-        let excited_id = cx.vm.string_ids("excited").first().copied();
         let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
         let mut noop_new_listeners: HashSet<(u32, u32)> = HashSet::new();
         let mut sorted_noops: Vec<u32> = noop_turfs.iter().copied().collect();
@@ -2209,7 +2491,7 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             } else {
                 Value::Null
             };
-            let cur_baseturfs = baseturfs_id.and_then(|fid| heap.own(tid, fid)).unwrap_or_else(Val::null);
+            let cur_baseturfs = baseturfs_id.and_then(|fid| heap.get(tid, fid)).unwrap_or_else(Val::null);
             let new_baseturfs = if cur_baseturfs != pre_baseturfs && cur_baseturfs.tag != 0 {
                 if cur_baseturfs.tag == LIST && cur_baseturfs.data != NONE && lists.is_live(cur_baseturfs.data) {
                     let mut budget = 64;
@@ -2290,11 +2572,10 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 .map_or(0, |v| v.as_f32() as u32);
             let added_tflags = cur_tflags & !pre_tflags;
             let new_tflags_val = if added_tflags != 0 { json!(added_tflags) } else { Value::Null };
-            let pre_excited = pre.is_some_and(|p| p.excited);
-            let cur_excited = excited_id
-                .and_then(|fid| heap.get(tid, fid))
-                .is_some_and(|v| v.truthy());
-            let new_excited_val = if cur_excited && !pre_excited { json!(true) } else { Value::Null };
+            // Never carry `excited = 1` onto live noop turfs: a noop tile on an open builder pad
+            // can land on a closed live rock/mineral turf where `excited` is meaningless, and
+            // `builder_border_finish` re-activates live open edge turfs natively.
+            let new_excited_val = Value::Null;
             let pre_er = pre.map_or(0.0, |p| p.explosive_resistance);
             let cur_er = exp_res_id
                 .and_then(|fid| heap.get(tid, fid))
@@ -2395,31 +2676,29 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut in_lists = Vec::new();
     let mut entry_count = 0u64;
     for l in 0..slots as u32 {
-        if !lists.is_live(l) || w.owned_lists.contains(&l) || signal_handled_lists.contains(&l) {
+        if !lists.is_live(l)
+            || w.owned_lists.contains(&l)
+            || signal_handled_lists.contains(&l)
+            || !lists.any_entry(l, owned_value)
+        {
             continue;
+        }
+        if !from.contains_key(&Node::List(l)) {
+            let (_, live_outside_lists) = lazy_live
+                .get_or_insert_with(|| live_outside_roots(cx, &w.owned, &w.owned_lists, &anchors));
+            if !live_outside_lists.contains(&l) {
+                dead_garbage_lists_skipped += 1;
+                continue;
+            }
         }
         let pairs = lists.values_of(l);
         let mut keyed: HashSet<(u8, u32)> = HashSet::new();
         let mut entries = Vec::new();
         for &(k, v) in &pairs {
             if owned_value(k) || owned_value(v) {
-                if !live_outside_lists.contains(&l) {
-                    dead_garbage_lists_skipped += 1;
-                    entries.clear();
-                    break;
-                }
                 keyed.insert((k.tag, k.data));
                 entries.push(json!(["a", cap.value(k), cap.value(v)]));
             }
-        }
-        if !live_outside_lists.contains(&l) {
-            // Check positional items only to count dead garbage list if it held owned values.
-            if entries.is_empty()
-                && lists.with_positions(l, |items| items.iter().any(|&item| owned_value(item)))
-            {
-                dead_garbage_lists_skipped += 1;
-            }
-            continue;
         }
         let plain: Vec<Val> = lists.with_positions(l, |items| {
             items
@@ -2531,6 +2810,8 @@ pub(super) fn capture(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         "planes": area.0.iter().map(|r| json!([r.x1 - r.x0 + 1, r.y1 - r.y0 + 1])).collect::<Vec<_>>(),
         "origin_z": first.z,
         "ground_area": ground_area_name,
+        "pad_baseturfs_prefix": pad_baseturfs_prefix,
+        "pad_baseturfs_raw": pad_baseturfs_raw,
         "time": time,
         "tick": cx.vm.now.get(),
         "anchors": anchors.iter().map(|(name, _)| name.clone()).collect::<Vec<_>>(),
@@ -3530,14 +3811,20 @@ fn validate_and_resolve(
     }
     let mut dep_q: Vec<usize> = active_exts.iter().copied().collect();
     while let Some(idx) = dep_q.pop() {
-        if let Some(row) = ext_rows.get(idx)
-            && let Some(steps) = row["p"].as_array()
-        {
-            let mut found_deps = Vec::new();
-            for step in steps {
-                collect_x_deps(step, &mut found_deps);
+        if let Some(row) = ext_rows.get(idx) {
+            if let Some(steps) = row["p"].as_array() {
+                let mut found_deps = Vec::new();
+                for step in steps {
+                    collect_x_deps(step, &mut found_deps);
+                }
+                for dep in found_deps {
+                    if active_exts.insert(dep) {
+                        dep_q.push(dep);
+                    }
+                }
             }
-            for dep in found_deps {
+            if let Some(eext) = row.get("coa").and_then(|c| c.get("element_ext")).and_then(Value::as_u64) {
+                let dep = eext as usize;
                 if active_exts.insert(dep) {
                     dep_q.push(dep);
                 }
@@ -3656,6 +3943,85 @@ fn validate_and_resolve(
                         summary.refuse("missing_fantasy_affixes");
                     }
                     coa_handled.insert(i);
+                }
+                Some("orion_events") => {
+                    summary.missing_orion_events = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_orion_events");
+                    }
+                    coa_handled.insert(i);
+                }
+                Some("chameleon_outfits") => {
+                    summary.missing_chameleon_outfits = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_chameleon_outfits");
+                    }
+                    coa_handled.insert(i);
+                }
+                Some("rpd_pipe_recipes") => {
+                    summary.missing_rpd_pipe_recipes = true;
+                    if let Some(steps) = row["p"].as_array() {
+                        pending_coa_prefixes.push(steps.clone());
+                    }
+                    if !allow_dm_coa_pending && rules.strict {
+                        summary.refuse("missing_rpd_pipe_recipes");
+                    }
+                    coa_handled.insert(i);
+                }
+                Some("radio_frequency") => {
+                    if let Some(freq) = coa["freq"].as_str() {
+                        summary.missing_radio_frequencies.insert(freq.to_owned());
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
+                        if !allow_dm_coa_pending && rules.strict {
+                            summary.refuse(format!("missing_radio_frequency: {freq}"));
+                        }
+                        coa_handled.insert(i);
+                    }
+                }
+                Some("immerse_overlay") => {
+                    if let Some(okey) = coa["overlay_key"].as_str()
+                        && let Some(eext) = coa["element_ext"].as_u64()
+                    {
+                        let elem_val = inst.exts.get(eext as usize).copied().unwrap_or_else(Val::null);
+                        if elem_val.tag == OBJ {
+                            let ekey_json = ext_rows
+                                .get(eext as usize)
+                                .and_then(|er| er.get("coa"))
+                                .and_then(|ec| ec.get("key"))
+                                .and_then(|kv| {
+                                    inst.key_deps_ready(kv).then(|| {
+                                        let v = inst.val(kv);
+                                        if matches!(v.tag, 0x06 | 0x0d) {
+                                            Value::String(cx.vm.string_of(v.data))
+                                        } else {
+                                            Value::Null
+                                        }
+                                    })
+                                });
+                            summary
+                                .missing_immerse_overlays
+                                .push((elem_val, okey.to_owned(), ekey_json));
+                        } else {
+                            // Parent /datum/element/immerse is being created in this COA round;
+                            // request a follow-up COA round once the element is populated.
+                            summary.pending_immerse_overlays += 1;
+                        }
+                        if let Some(steps) = row["p"].as_array() {
+                            pending_coa_prefixes.push(steps.clone());
+                        }
+                        if !allow_dm_coa_pending && rules.strict {
+                            summary.refuse(format!("missing_immerse_overlay: {okey}"));
+                        }
+                        coa_handled.insert(i);
+                    }
                 }
                 Some("shared_particle") => {
                     if let Some(key) = coa["key"].as_str() {
@@ -3917,6 +4283,160 @@ fn new_inst<'c, 'v, 'a>(
     }
 }
 
+/// Extract the sequence of `/turf` class IDs from a turf's `baseturfs` field (bare typepath or list).
+fn extract_baseturf_classes(cx: &BridgeCx, val: Val) -> Vec<u32> {
+    match val.tag {
+        0x0a | 0x20 => vec![val.data],
+        LIST if val.data != NONE && cx.frame.lists().is_live(val.data) => {
+            cx.frame.lists().with_positions(val.data, |items| {
+                items
+                    .iter()
+                    .filter(|v| matches!(v.tag, 0x0a | 0x20))
+                    .map(|v| v.data)
+                    .collect()
+            })
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn is_closed_turf_class(cx: &BridgeCx, class: u32) -> bool {
+    super::rules::class_matches(&class_name(cx, class), "/turf/closed")
+}
+
+fn is_blacklisted_baseturf(cx: &BridgeCx, class: u32) -> bool {
+    let cname = class_name(cx, class);
+    super::rules::class_matches(&cname, "/turf/open/space")
+        || super::rules::class_matches(&cname, "/turf/baseturf_bottom")
+}
+
+fn doc_class_vec(doc: &Value, key: &str) -> Vec<u32> {
+    doc[key]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(|v| v.as_u64().map(|n| n as u32)).collect())
+        .unwrap_or_default()
+}
+
+/// Intern a baseturf class chain in `GLOB.string_lists[paths.join("-")]`, matching
+/// `code/__HELPERS/string_lists.dm:baseturfs_string_list()`.
+fn intern_baseturfs_list(cx: &BridgeCx, globals: &HashMap<String, usize>, classes: &[u32]) -> Val {
+    let lists = cx.frame.lists();
+    let vals: Vec<Val> = classes
+        .iter()
+        .map(|&c| Val {
+            tag: cx.frame.world.class_tags.get(c as usize).copied().unwrap_or(0x0a),
+            data: c,
+        })
+        .collect();
+    if let Some(&sl_slot) = globals.get("string_lists") {
+        let sl_val = cx.frame.world.globals.borrow().get(sl_slot).copied().unwrap_or_else(Val::null);
+        if sl_val.tag == LIST && sl_val.data != NONE && lists.is_live(sl_val.data) {
+            let key_str: String = classes
+                .iter()
+                .map(|&c| class_name(cx, c))
+                .collect::<Vec<_>>()
+                .join("-");
+            let key_val = api::make_text(cx, &key_str);
+            if let Some(existing) = lists.get(sl_val.data, key_val)
+                && existing.tag == LIST
+                && existing.data != NONE
+                && lists.is_live(existing.data)
+            {
+                return existing;
+            }
+            let lid = lists.create(vals, false);
+            let lv = Val { tag: LIST, data: lid };
+            lists.set(sl_val.data, key_val, lv);
+            return lv;
+        }
+    }
+    Val { tag: LIST, data: lists.create(vals, false) }
+}
+
+/// Rebase a captured turf's `baseturfs` list from the builder scratch pad's prefix onto the live
+/// turf's ground stack (`old_bt` + `old_class` when open), preserving `baseturf_helper` bottom
+/// inserts and explicit `.dmm` overrides identically to normal `load_on_top()`.
+pub(super) fn rebase_baseturfs_val(
+    cx: &BridgeCx,
+    globals: &HashMap<String, usize>,
+    old_class: Option<u32>,
+    old_bt: Val,
+    cap_bt: Val,
+    pad_prefix: &[u32],
+    is_noop: bool,
+) -> Val {
+    let lists = cx.frame.lists();
+    if pad_prefix.is_empty() || cap_bt.tag != LIST || cap_bt.data == NONE || !lists.is_live(cap_bt.data) {
+        return cap_bt;
+    }
+    let cap_classes = extract_baseturf_classes(cx, cap_bt);
+    if cap_classes.len() < pad_prefix.len() {
+        return cap_bt;
+    }
+    let Some(k) = (0..=cap_classes.len() - pad_prefix.len())
+        .find(|&pos| cap_classes[pos..pos + pad_prefix.len()] == *pad_prefix)
+    else {
+        return cap_bt;
+    };
+    let mut live_prefix = extract_baseturf_classes(cx, old_bt);
+    if !is_noop
+        && let Some(oc) = old_class
+        && !is_closed_turf_class(cx, oc)
+    {
+        live_prefix.push(oc);
+    }
+    if live_prefix.is_empty() {
+        return cap_bt;
+    }
+    let suffix = &cap_classes[k + pad_prefix.len()..];
+    let mut out = Vec::with_capacity(k + live_prefix.len() + suffix.len());
+    if k == 0 {
+        out.extend_from_slice(&live_prefix);
+        out.extend_from_slice(suffix);
+    } else {
+        // A baseturf_helper stripped blacklisted space/baseturf_bottom and prepended `head` at bottom.
+        let filtered_live: Vec<u32> = live_prefix
+            .into_iter()
+            .filter(|&c| !is_blacklisted_baseturf(cx, c))
+            .collect();
+        if !filtered_live.is_empty() && filtered_live[0] == cap_classes[k - 1] {
+            out.extend_from_slice(&filtered_live);
+        } else {
+            out.extend_from_slice(&cap_classes[..k]);
+            out.extend_from_slice(&filtered_live);
+        }
+        out.extend_from_slice(suffix);
+    }
+    if out == cap_classes {
+        return cap_bt;
+    }
+    intern_baseturfs_list(cx, globals, &out)
+}
+
+/// Merge a captured assoc-list-of-lists field (such as `/datum/radio_frequency.devices`) into an
+/// existing live list without clobbering existing buckets under the same key.
+fn merge_assoc_list_field(cx: &BridgeCx, cur_id: u32, src_id: u32) {
+    let lists = cx.frame.lists();
+    let items = lists.with_positions(src_id, <[Val]>::to_vec);
+    for k in items {
+        if let Some(val) = lists.get(src_id, k) {
+            match lists.get(cur_id, k) {
+                Some(existing) if existing == val => {}
+                Some(existing) if existing.tag == LIST && val.tag == LIST => {
+                    let inner = lists.with_positions(val.data, <[Val]>::to_vec);
+                    lists.append(existing.data, &inner, &lists.values_of(val.data));
+                }
+                Some(existing) if existing.tag != 0 => {}
+                _ => {
+                    lists.set(cur_id, k, val);
+                }
+            }
+        } else {
+            lists.append(cur_id, &[k], &[]);
+        }
+    }
+}
+
 /// Write a global variable slot with full refcount and dirty-guard barriers.
 fn set_global_tracked(cx: &BridgeCx, slot: usize, value: Val) -> bool {
     let world = &cx.frame.world;
@@ -3982,6 +4502,45 @@ fn resolve_compiled_rules(cx: &BridgeCx, spec: &[(String, Val)]) -> Result<Arc<C
     Ok(Arc::new(CompiledRules { rules, time_fields, skip_fields }))
 }
 
+fn fixup_one_lighting_object_layer(
+    cx: &BridgeCx,
+    id: u32,
+    affected_id: u32,
+    underlay_id: u32,
+    layer_id: u32,
+    underlays_id: u32,
+    target_layer: Val,
+) {
+    let heap = cx.frame.heap();
+    let lists = cx.frame.lists();
+    let Some(turf_v) = heap.own(id, affected_id) else { return };
+    if turf_v.tag != OBJ || !is_tile(turf_v.data) {
+        return;
+    }
+    let Some(mask_v) = heap.own(id, underlay_id) else { return };
+    if mask_v.tag != OBJ || is_tile(mask_v.data) {
+        return;
+    }
+    let tid = turf_v.data;
+    let underlays_list = heap
+        .get(tid, underlays_id)
+        .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
+        .map(|v| v.data);
+    if let Some(ulist) = underlays_list
+        && cx.vm.overlay_list_owner(ulist) == Some((tid, true))
+    {
+        let _ = cx.vm.overlay_list_method("Remove", ulist, &[mask_v], cx.frame);
+    }
+    let mut mf = cx.vm.standalone_frame(mask_v, cx.depth);
+    mf.set_cache(mask_v);
+    let _ = cx.vm.assign(&mut mf, Var::Field(layer_id), target_layer, cx.depth);
+    if let Some(ulist) = underlays_list
+        && cx.vm.overlay_list_owner(ulist) == Some((tid, true))
+    {
+        let _ = cx.vm.overlay_list_method("Add", ulist, &[mask_v], cx.frame);
+    }
+}
+
 /// Rewrite installed `/datum/lighting_object.current_underlay.layer` (and its matching turf
 /// underlay entry) when a ruin captured on `origin_z` is installed onto a different `target_z`.
 fn fixup_lighting_object_layers(cx: &BridgeCx, objs: &[u32], origin_z: i32, target_z: i32) {
@@ -3994,7 +4553,6 @@ fn fixup_lighting_object_layers(cx: &BridgeCx, objs: &[u32], origin_z: i32, targ
     let underlays_id = cx.vm.special_list_ids()[1];
     let target_layer = Val::num((target_z as f32) * 0.01);
     let heap = cx.frame.heap();
-    let lists = cx.frame.lists();
     for &id in objs {
         if id == NONE || is_tile(id) {
             continue;
@@ -4003,32 +4561,7 @@ fn fixup_lighting_object_layers(cx: &BridgeCx, objs: &[u32], origin_z: i32, targ
         if (cx.vm.engine.handover.semantic_mask_for(cx, class) & SEM_LIGHTING_OBJECT) == 0 {
             continue;
         }
-        let Some(turf_v) = heap.own(id, affected_id) else { continue };
-        if turf_v.tag != OBJ || !is_tile(turf_v.data) {
-            continue;
-        }
-        let Some(mask_v) = heap.own(id, underlay_id) else { continue };
-        if mask_v.tag != OBJ || is_tile(mask_v.data) {
-            continue;
-        }
-        let tid = turf_v.data;
-        let underlays_list = heap
-            .get(tid, underlays_id)
-            .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
-            .map(|v| v.data);
-        if let Some(ulist) = underlays_list
-            && cx.vm.overlay_list_owner(ulist) == Some((tid, true))
-        {
-            let _ = cx.vm.overlay_list_method("Remove", ulist, &[mask_v], cx.frame);
-        }
-        let mut mf = cx.vm.standalone_frame(mask_v, cx.depth);
-        mf.set_cache(mask_v);
-        let _ = cx.vm.assign(&mut mf, Var::Field(layer_id), target_layer, cx.depth);
-        if let Some(ulist) = underlays_list
-            && cx.vm.overlay_list_owner(ulist) == Some((tid, true))
-        {
-            let _ = cx.vm.overlay_list_method("Add", ulist, &[mask_v], cx.frame);
-        }
+        fixup_one_lighting_object_layer(cx, id, affected_id, underlay_id, layer_id, underlays_id, target_layer);
     }
 }
 
@@ -4487,11 +5020,20 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     // 3. Turfs take their class and area, retiring stale snapshots/filters/vertical/lighting cleanly.
     let ground_area_name = doc["ground_area"].as_str().unwrap_or("ground_area");
     let ground_area_anchor = anchors.get(ground_area_name).copied();
+    let pad_baseturfs_prefix = doc_class_vec(&doc, "pad_baseturfs_prefix");
+    let pad_baseturfs_raw = doc_class_vec(&doc, "pad_baseturfs_raw");
+    let baseturfs_field_id = cx.vm.string_ids("baseturfs").first().copied();
+    let mut old_turf_base: HashMap<u32, (Option<u32>, Val)> = HashMap::with_capacity(turfs.len());
     let mut area_changes: Vec<(u32, Val, Val)> = Vec::new();
     let mut replaced_turfs: Vec<u32> = Vec::with_capacity(turfs.len());
     for &(i, id, class) in &turfs {
         let o = &objects[i];
         let old_area = heap.own(id, loc_field).unwrap_or_else(Val::null);
+        let old_class = heap.class_of(id);
+        let old_bt = baseturfs_field_id
+            .and_then(|fid| heap.get(id, fid))
+            .unwrap_or_else(Val::null);
+        old_turf_base.insert(id, (old_class, old_bt));
         let mut area_value = Val::null();
         for pair in o[3].as_array().unwrap_or(&empty) {
             if inst.field(&pair[0]) == Some(loc_field) {
@@ -4513,7 +5055,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             crate::engine::level::vertical::retire_air(cx.vm, tiles, id);
         }
         cx.vm.appearances.borrow_mut().forget_snapshot(id);
+        cx.vm.forget_animation_target(id);
         cx.vm.forget_owned_filters(id);
+        cx.vm.world.ref_counts.borrow_mut().forget_finalizer(id);
+        cx.vm.vis_forget(id);
         if area_value != old_area {
             set_loc(f, id, area_value);
             if old_area.tag == OBJ {
@@ -4579,7 +5124,6 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let light_color_id = cx.vm.string_ids("light_color").first().copied();
         let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
         let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-        let excited_id = cx.vm.string_ids("excited").first().copied();
         let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
         for row in rows("noop_deltas") {
             let plane = row[0].as_u64().unwrap_or(0) as usize;
@@ -4649,7 +5193,16 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 && !bt_val.is_null()
                 && let Some(btid) = baseturfs_id
             {
-                let nb = inst.decode_coa_val(bt_val);
+                let old_bt = heap.get(tid, btid).unwrap_or_else(Val::null);
+                let nb = rebase_baseturfs_val(
+                    cx,
+                    &globals,
+                    heap.class_of(tid),
+                    old_bt,
+                    inst.decode_coa_val(bt_val),
+                    &pad_baseturfs_raw,
+                    true,
+                );
                 if nb.tag != 0 {
                     heap.set(tid, btid, nb);
                 }
@@ -4698,7 +5251,11 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 && la.len() >= 5
             {
                 if let Some(fid) = light_on_id {
-                    heap.set(tid, fid, inst.val(&la[0]));
+                    let lv = inst.val(&la[0]);
+                    heap.set(tid, fid, lv);
+                    if !lv.truthy() {
+                        f.world.light_deleted(tid);
+                    }
                 }
                 if let Some(fid) = light_range_id {
                     heap.set(tid, fid, inst.val(&la[1]));
@@ -4723,11 +5280,6 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             {
                 let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0, |v| v.as_f32() as u32);
                 heap.set(tid, fid, Val::num((cur | (add_flags as u32)) as f32));
-            }
-            if row.get(10).and_then(Value::as_bool) == Some(true)
-                && let Some(fid) = excited_id
-            {
-                heap.set(tid, fid, Val::num(1.0));
             }
             if let Some(delta_er) = row.get(11).and_then(Value::as_f64)
                 && let Some(fid) = exp_res_id
@@ -4762,6 +5314,10 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
         } else if !items.is_empty() {
             lists.append(id, &items, &pairs);
+        } else if !pairs.is_empty() {
+            for (k, v) in pairs {
+                lists.set(id, k, v);
+            }
         }
     }
     let filled = ms(started);
@@ -4840,6 +5396,13 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 continue;
             }
             let mut v = inst.val(&pair[1]);
+            if is_tile(id)
+                && baseturfs_field_id == Some(field)
+                && !pad_baseturfs_prefix.is_empty()
+                && let Some(&(old_class, old_bt)) = old_turf_base.get(&id)
+            {
+                v = rebase_baseturfs_val(cx, &globals, old_class, old_bt, v, &pad_baseturfs_prefix, false);
+            }
             if v.tag == NUM && time_fields.contains(&field) && v.as_f32() > 0.0 {
                 v = Val::num(v.as_f32() + time_shift);
             }
@@ -4954,8 +5517,12 @@ pub(super) fn install(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 tally[1] += 1;
             }
             Some(cur) if cur.tag == LIST && v.tag == LIST => {
-                let items = lists.with_positions(v.data, <[Val]>::to_vec);
-                lists.append(cur.data, &items, &lists.values_of(v.data));
+                if action == Some(RuleAction::MergeAssocList) {
+                    merge_assoc_list_field(cx, cur.data, v.data);
+                } else {
+                    let items = lists.with_positions(v.data, <[Val]>::to_vec);
+                    lists.append(cur.data, &items, &lists.values_of(v.data));
+                }
                 reg_done += 1;
                 tally[0] += 1;
             }
@@ -5448,16 +6015,46 @@ impl SessionPhase {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PostTurfStage {
+    Prepare,
+    Movables,
+    DeferredLocs,
+    DeferredLiveFields,
+    FreshCreated,
+    AreaOverrides,
+    StaticGlobals,
+    NoopDeltas,
+    FilterOwners,
+    LightingFixup,
+    LightingPrepare,
+    LightingClearSpans,
+    LightingRecvSpans,
+    LightingSources,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegStage {
+    InSigProcs,
+    InListen,
+    InFields,
+    InGlobals,
+    InLists,
+    SharedHolders,
+}
+
 pub(crate) struct InstallSession {
     from_pool: bool,
+    pool_entry: Option<Arc<pool::PoolEntry>>,
     doc: Arc<Value>,
-    noop_offsets: Vec<(i32, i32)>,
     compiled: Arc<CompiledRules>,
     anchors: HashMap<String, Val>,
     area_noop_keep_existing: bool,
     time_shift: f32,
     origin_z: i32,
     target_z: i32,
+    pad_baseturfs_prefix: Vec<u32>,
+    pad_baseturfs_raw: Vec<u32>,
     field_actions: Vec<Option<RuleAction>>,
     list_actions: Vec<Option<(RuleAction, bool)>>,
     listen_actions: Vec<Option<RuleAction>>,
@@ -5470,14 +6067,23 @@ pub(crate) struct InstallSession {
     turfs: Vec<(usize, u32, u32)>,
     fresh_objs: HashSet<u32>,
     fresh_lists: HashSet<u32>,
+    lighting_objs: Vec<u32>,
     filter_owners_to_link: Vec<(u32, u32)>,
     detached_placed: HashSet<u32>,
     deferred_turf_locs: Vec<(u32, u32)>,
     deferred_loc_vals: Vec<(u32, Val)>,
+    deferred_live_fields: Vec<(u32, u32, Val)>,
     non_turf_write_order: Vec<usize>,
     turf_write_order: Vec<usize>,
     // Incremental commit state (sliced across ticks via rd_ho_session_commit_step).
     turf_movables: HashMap<u32, Vec<u32>>,
+    pending_turf_movables: Vec<(u32, u32)>,
+    pending_fresh_created: Vec<u32>,
+    pending_light_clear_spans: Vec<(i32, i32, i32, i32)>,
+    pending_light_recv_spans: Vec<(i32, i32, i32, i32)>,
+    pending_light_sources: Vec<(u32, [f32; 10])>,
+    post_turf_stage: PostTurfStage,
+    reg_stage: RegStage,
     area_changes: Vec<(u32, Val, Val)>,
     replaced_turfs: Vec<u32>,
     commit_sub_cursor: usize,
@@ -5547,6 +6153,49 @@ impl InstallSession {
                 visit(Val { tag: LIST, data: lid });
             }
         }
+        for &sid in &self.state.strings {
+            if let Some(id) = sid {
+                visit(Val { tag: 0x06, data: id });
+            }
+        }
+        for &app in &self.state.apps {
+            if let Some(v) = app
+                && v.tag != 0
+            {
+                visit(v);
+            }
+        }
+        for &(id, loc) in &self.deferred_loc_vals {
+            if id != NONE && !is_tile(id) {
+                visit(Val::object(id));
+            }
+            if loc.tag != 0 {
+                visit(loc);
+            }
+        }
+        for &(id, _, v) in &self.deferred_live_fields {
+            if id != NONE && !is_tile(id) {
+                visit(Val::object(id));
+            }
+            if v.tag != 0 {
+                visit(v);
+            }
+        }
+        for &(cid, _) in &self.pending_turf_movables {
+            if cid != NONE && !is_tile(cid) {
+                visit(Val::object(cid));
+            }
+        }
+        for &id in &self.lighting_objs {
+            if id != NONE && !is_tile(id) {
+                visit(Val::object(id));
+            }
+        }
+        for &(id, _) in &self.pending_light_sources {
+            if id != NONE && !is_tile(id) {
+                visit(Val::object(id));
+            }
+        }
     }
 
     fn record_slice(&mut self, slice_ms: f64) {
@@ -5584,25 +6233,51 @@ fn noop_offsets_dm_list(cx: &BridgeCx, offsets: &[(i32, i32)]) -> Val {
 
 /// `rd_ho_session_begin(spec)`: pop a single-use capture from the in-memory pool (or load `file`),
 /// run fail-closed validation, and open a GC-rooted sliced install session.
-pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
-    let (area, spec) = super::area_of(cx, args[0])?;
+    // Claim any pre-parsed async job handle up front so early validation errors return its
+    // pool entry and defer-drop the parsed JSON off the game thread instead of leaking the job.
+    let pre_parsed: Option<(Arc<pool::PoolEntry>, Arc<Value>)> = api::assoc_items(cx, args[0])
+        .ok()
+        .and_then(|pairs| {
+            pairs.into_iter().find_map(|(k, v)| {
+                (k.tag == 0x06 && cx.vm.string_of(k.data) == "parsed_job" && v.tag == NUM)
+                    .then(|| v.as_f32() as i32)
+                    .filter(|&h| h > 0)
+                    .map(|h| JobHandle(h as u32))
+            })
+        })
+        .map(|jh| {
+            let taken = cx.vm.engine.jobs.take_output::<pool::ParsedPoolEntry>(jh);
+            let _ = cx.vm.engine.jobs.free(jh);
+            taken.map(|p| p.take_parts())
+        })
+        .transpose()?;
+
+    let release_pre = |pre: Option<(Arc<pool::PoolEntry>, Arc<Value>)>| {
+        if let Some((entry, doc)) = pre {
+            pool::return_entry(entry);
+            cx.vm.engine.jobs.defer_drop(doc);
+        }
+    };
+
+    let (area, spec) = match super::area_of(cx, args[0]) {
+        Ok(v) => v,
+        Err(e) => {
+            release_pre(pre_parsed);
+            return Err(e);
+        }
+    };
     let text = |name: &str| {
         spec.iter()
             .find(|(k, _)| k == name)
             .filter(|(_, v)| v.tag == 0x06)
             .map(|(_, v)| cx.vm.string_of(v.data))
     };
-    let parsed_job = spec
-        .iter()
-        .find(|(k, _)| k == "parsed_job")
-        .filter(|(_, v)| v.tag == NUM)
-        .map(|(_, v)| v.as_f32() as i32)
-        .filter(|&h| h > 0)
-        .map(|h| JobHandle(h as u32));
     let pool_key = text("pool_key");
     let file = text("file");
-    if parsed_job.is_none() && pool_key.is_none() && file.is_none() {
+    if pre_parsed.is_none() && pool_key.is_none() && file.is_none() {
+        release_pre(pre_parsed);
         return Err("spec needs parsed_job, pool_key, or file".into());
     }
     let now = spec.iter().find(|(k, _)| k == "time").map_or(0.0, |(_, v)| f64::from(v.as_f32()));
@@ -5610,15 +6285,25 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         .iter()
         .find(|(k, _)| k == "area_noop_keep_existing")
         .is_some_and(|(_, v)| v.truthy());
-    let compiled = resolve_compiled_rules(cx, &spec)?;
-    let anchors = parse_anchors(cx, &spec)?;
+    let compiled = match resolve_compiled_rules(cx, &spec) {
+        Ok(v) => v,
+        Err(e) => {
+            release_pre(pre_parsed);
+            return Err(e);
+        }
+    };
+    let anchors = match parse_anchors(cx, &spec) {
+        Ok(v) => v,
+        Err(e) => {
+            release_pre(pre_parsed);
+            return Err(e);
+        }
+    };
 
-    let (from_pool, doc, stale_tokens, pure_lists, noop_offsets) = if let Some(jh) = parsed_job {
-        let parsed = cx.vm.engine.jobs.take_output::<pool::ParsedPoolEntry>(jh)?;
-        let _ = cx.vm.engine.jobs.free(jh);
-        let doc = parsed.doc;
+    let (from_pool, pool_entry, doc, stale_tokens, pure_lists, noop_offsets) = if let Some((entry, doc)) = pre_parsed {
         let stale = alloc_stale_tokens(cx, &doc);
-        (true, doc, stale, Rc::new(RefCell::new(HashMap::new())), parsed.entry.noop_offsets.clone())
+        let noop_offsets = entry.noop_offsets.clone();
+        (true, Some(entry), doc, stale, Rc::new(RefCell::new(HashMap::new())), noop_offsets)
     } else if let Some(pkey) = pool_key {
         let Some(entry) = pool::take_entry(&pkey) else {
             return Ok(BridgeOut::Value(api::make_assoc(
@@ -5630,18 +6315,36 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 ],
             )));
         };
-        let parsed: Value = serde_json::from_slice(&entry.doc_json).map_err(|e| e.to_string())?;
+        let parsed: Value = match serde_json::from_slice(&entry.doc_json) {
+            Ok(v) => v,
+            Err(e) => {
+                pool::return_entry(entry);
+                return Err(e.to_string());
+            }
+        };
         let doc = Arc::new(parsed);
         let stale = alloc_stale_tokens(cx, &doc);
-        (true, doc, stale, Rc::new(RefCell::new(HashMap::new())), entry.noop_offsets.clone())
+        let noop_offsets = entry.noop_offsets.clone();
+        (true, Some(entry), doc, stale, Rc::new(RefCell::new(HashMap::new())), noop_offsets)
     } else {
         let (doc, stale, pure_lists, _, _, _) = load_capture_doc(cx, file.as_deref().unwrap())?;
-        (false, doc, stale, pure_lists, Vec::new())
+        (false, None, doc, stale, pure_lists, Vec::new())
     };
 
-    let planes = check_header(cx, &doc, &area)?;
+    let planes = match check_header(cx, &doc, &area) {
+        Ok(v) => v,
+        Err(e) => {
+            if let Some(entry) = pool_entry {
+                pool::return_entry(entry);
+            }
+            cx.vm.engine.jobs.defer_drop(doc);
+            return Err(e);
+        }
+    };
     let origin_z = doc["origin_z"].as_i64().unwrap_or(0) as i32;
     let target_z = planes[0].2;
+    let pad_baseturfs_prefix = doc_class_vec(&doc, "pad_baseturfs_prefix");
+    let pad_baseturfs_raw = doc_class_vec(&doc, "pad_baseturfs_raw");
     let time_shift = (now - doc["time"].as_f64().unwrap_or(0.0)) as f32;
     let globals = cx.vm.engine.handover.globals_map(cx);
 
@@ -5719,14 +6422,16 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let inst_state = inst.into_state();
     let mut session = InstallSession {
         from_pool,
+        pool_entry,
         doc,
-        noop_offsets,
         compiled,
         anchors,
         area_noop_keep_existing,
         time_shift,
         origin_z,
         target_z,
+        pad_baseturfs_prefix,
+        pad_baseturfs_raw,
         field_actions: fa,
         list_actions: la,
         listen_actions: lia,
@@ -5739,13 +6444,22 @@ pub(super) fn session_begin(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         turfs: Vec::new(),
         fresh_objs: HashSet::new(),
         fresh_lists: HashSet::new(),
+        lighting_objs: Vec::new(),
         filter_owners_to_link: Vec::new(),
         detached_placed: HashSet::new(),
         deferred_turf_locs: Vec::new(),
         deferred_loc_vals: Vec::new(),
+        deferred_live_fields: Vec::new(),
         non_turf_write_order: Vec::new(),
         turf_write_order: Vec::new(),
         turf_movables: HashMap::new(),
+        pending_turf_movables: Vec::new(),
+        pending_fresh_created: Vec::new(),
+        pending_light_clear_spans: Vec::new(),
+        pending_light_recv_spans: Vec::new(),
+        pending_light_sources: Vec::new(),
+        post_turf_stage: PostTurfStage::Prepare,
+        reg_stage: RegStage::InSigProcs,
         area_changes: Vec::new(),
         replaced_turfs: Vec::new(),
         commit_sub_cursor: 0,
@@ -5901,7 +6615,7 @@ pub(super) fn session_coa_done(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 
 /// `rd_ho_session_step(handle, budget_ms)`: execute bounded detached allocation, list population,
 /// detached container placement, and non-turf field writes without mutating any live turf or registry.
-pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let started = Instant::now();
     let handle = args[0].as_f32() as u32;
     let budget_ms = f64::from(args[1].as_f32()).clamp(0.5, 50.0);
@@ -5976,6 +6690,9 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             if let Some(path) = o[6].as_str() {
                                 cx.vm.register_builtin(id, path);
                             }
+                            if (cx.vm.engine.handover.semantic_mask_for(cx, class) & SEM_LIGHTING_OBJECT) != 0 {
+                                session.lighting_objs.push(id);
+                            }
                             inst.objs[i] = id;
                             session.fresh_objs.insert(id);
                         }
@@ -6038,6 +6755,10 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                         }
                     } else if !items.is_empty() {
                         lists.append(id, &items, &pairs);
+                    } else if !pairs.is_empty() {
+                        for (k, v) in pairs {
+                            lists.set(id, k, v);
+                        }
                     }
                     if (session.cursor & 63) == 0 && ms(started) >= budget_ms {
                         break 'outer;
@@ -6099,6 +6820,9 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             SessionPhase::DetachedFields => {
                 let time_fields = &session.compiled.time_fields;
                 let skip_fields = &session.compiled.skip_fields;
+                let vis_contents_id = cx.vm.special_list_ids()[4];
+                let vis_locs_id = cx.vm.special_list_ids()[5];
+                let particles_id = cx.vm.string_ids("particles").first().copied();
                 while session.cursor < session.non_turf_write_order.len() {
                     let i = session.non_turf_write_order[session.cursor];
                     session.cursor += 1;
@@ -6150,6 +6874,17 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             session.writes += 1;
                             continue;
                         }
+                        // Defer vis_contents, vis_locs, and particles until CommitPostTurfs so
+                        // detached movables never mutate live vis_locs, Server::dm_vis, or
+                        // world.particle_holders while yielding across ticks before commit.
+                        if field == vis_contents_id
+                            || field == vis_locs_id
+                            || particles_id == Some(field)
+                        {
+                            session.deferred_live_fields.push((id, field, v));
+                            session.writes += 1;
+                            continue;
+                        }
                         frame.set_cache(target);
                         session.writes += 1;
                         if let Err(e) = cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth) {
@@ -6171,7 +6906,7 @@ pub(super) fn session_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                             preserve_dir: word & 0x20000 != 0,
                         },
                     );
-                    if (session.cursor & 31) == 0 && ms(started) >= budget_ms {
+                    if (session.cursor & 7) == 7 && ms(started) >= budget_ms {
                         break 'outer;
                     }
                 }
@@ -6242,16 +6977,32 @@ fn cleanup_aborted_session(cx: &BridgeCx, session: InstallSession) {
     cx.vm.engine.jobs.defer_drop(session.doc);
 }
 
-/// `rd_ho_session_abort(handle)`: discard a detached install session cleanly with zero live
-/// map mutations and zero leaked atoms/datums/lists.
+/// `rd_ho_session_abort(handle, return_to_pool = 1)`: discard a detached install session cleanly
+/// with zero live map mutations and zero leaked atoms/datums/lists. Refuses to abort once commit
+/// has started so partially replaced turfs/objects are never left tombstoned without Delete deltas.
 pub(super) fn session_abort(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = args[0].as_f32() as u32;
-    if let Some(session) = cx.vm.engine.handover.sessions.borrow_mut().remove(&handle) {
-        cleanup_aborted_session(cx, session);
-        Ok(BridgeOut::Value(api::make_num(1.0)))
-    } else {
-        Ok(BridgeOut::Value(api::make_num(0.0)))
+    let return_to_pool = args.get(1).is_none_or(|v| v.truthy());
+    let Some(mut session) = cx.vm.engine.handover.sessions.borrow_mut().remove(&handle) else {
+        return Ok(BridgeOut::Value(api::make_num(0.0)));
+    };
+    if matches!(
+        session.phase,
+        SessionPhase::CommitTurfs
+            | SessionPhase::CommitPostTurfs
+            | SessionPhase::CommitRegs
+            | SessionPhase::CommitSemantics
+    ) {
+        cx.vm.engine.handover.sessions.borrow_mut().insert(handle, session);
+        return Err("cannot abort handover session after commit has started".into());
     }
+    if return_to_pool
+        && let Some(entry) = session.pool_entry.take()
+    {
+        pool::return_entry(entry);
+    }
+    cleanup_aborted_session(cx, session);
+    Ok(BridgeOut::Value(api::make_num(1.0)))
 }
 
 /// `rd_ho_session_commit(handle)`: run the full commit to completion in a single call.
@@ -6264,7 +7015,7 @@ pub(super) fn session_commit(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
 /// install native lighting, replay ruled registrations, and collect semantic join lists within a
 /// bounded wall-time budget. Returns `done = 0` until the final slice returns `done = 1` and the
 /// full semantic join tables (identical to `rd_ho_session_commit`).
-pub(super) fn session_commit_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+pub(crate) fn session_commit_step(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let handle = args[0].as_f32() as u32;
     let budget_ms = f64::from(args[1].as_f32()).clamp(0.5, 50.0);
     session_commit_inner(cx, handle, budget_ms)
@@ -6288,6 +7039,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
     }
 
     if session.phase == SessionPhase::ReadyToCommit {
+        session.pool_entry = None;
         for (cid, tid) in std::mem::take(&mut session.deferred_turf_locs) {
             session.turf_movables.entry(tid).or_default().push(cid);
         }
@@ -6322,11 +7074,16 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
     'commit: loop {
         match session.phase {
             SessionPhase::CommitTurfs => {
+                let baseturfs_field_id = cx.vm.string_ids("baseturfs").first().copied();
                 while session.cursor < session.turfs.len() {
                     let (i, id, class) = session.turfs[session.cursor];
                     session.cursor += 1;
                     let o = &objects[i];
                     let old_area = heap.own(id, loc_field).unwrap_or_else(Val::null);
+                    let old_class = heap.class_of(id);
+                    let old_bt = baseturfs_field_id
+                        .and_then(|fid| heap.get(id, fid))
+                        .unwrap_or_else(Val::null);
                     let mut area_value = Val::null();
                     for pair in o[3].as_array().unwrap_or(&empty) {
                         if inst.field(&pair[0]) == Some(loc_field) {
@@ -6348,7 +7105,10 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                         crate::engine::level::vertical::retire_air(cx.vm, tiles, id);
                     }
                     cx.vm.appearances.borrow_mut().forget_snapshot(id);
+                    cx.vm.forget_animation_target(id);
                     cx.vm.forget_owned_filters(id);
+                    cx.vm.world.ref_counts.borrow_mut().forget_finalizer(id);
+                    cx.vm.vis_forget(id);
                     if area_value != old_area {
                         set_loc(f, id, area_value);
                         if old_area.tag == OBJ {
@@ -6377,6 +7137,17 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             continue;
                         }
                         let mut v = inst.val(&pair[1]);
+                        if baseturfs_field_id == Some(field) && !session.pad_baseturfs_prefix.is_empty() {
+                            v = rebase_baseturfs_val(
+                                cx,
+                                &globals,
+                                old_class,
+                                old_bt,
+                                v,
+                                &session.pad_baseturfs_prefix,
+                                false,
+                            );
+                        }
                         if v.tag == NUM && time_fields.contains(&field) && v.as_f32() > 0.0 {
                             v = Val::num(v.as_f32() + time_shift);
                         }
@@ -6405,508 +7176,788 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             set_loc(f, cid, Val::object(id));
                         }
                     }
-                    if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                    if (session.cursor & 3) == 3 && ms(started) >= budget_ms {
                         break 'commit;
                     }
                 }
                 session.phase = SessionPhase::CommitPostTurfs;
-                session.cursor = 0;
-            }
-            SessionPhase::CommitPostTurfs => {
-                // Place any remaining movables (e.g. sitting on /turf/template_noop tiles) and
-                // announce newly created movables.
-                for (tid, mobs) in session.turf_movables.drain() {
-                    for cid in mobs {
-                        set_loc(f, cid, Val::object(tid));
-                    }
-                }
-                for (cid, loc) in std::mem::take(&mut session.deferred_loc_vals) {
-                    set_loc(f, cid, loc);
-                }
-                for &id in &session.fresh_objs {
-                    if matches!(heap.kind_of(id), 0x08 | 0x09) {
-                        f.world.note_mutation(MapMutation::Created(id));
-                    }
-                }
-
-                // Area overrides on noop turfs.
-                for row in rows("area_overrides") {
-                    let plane = row[0].as_u64().unwrap_or(0) as usize;
-                    let dx = row[1].as_i64().unwrap_or(0) as i32;
-                    let dy = row[2].as_i64().unwrap_or(0) as i32;
-                    let Some(&(px, py, pz)) = inst.planes.get(plane) else { continue };
-                    let Some(tid) = cx.vm.turf_at(px + dx, py + dy, pz) else { continue };
-                    let new_area = inst.val(&row[3]);
-                    let old_area = heap.own(tid, loc_field).unwrap_or_else(Val::null);
-                    if new_area.tag == OBJ && new_area != old_area {
-                        set_loc(f, tid, new_area);
-                        if old_area.tag == OBJ {
-                            session.area_changes.push((tid, old_area, new_area));
-                        }
-                    }
-                }
-
-                // Lazy static globals initialized during build (only if still null).
-                for row in rows("init_static_globals") {
-                    if let Some(slot) = row[0].as_u64() {
-                        let slot = slot as usize;
-                        let is_null = f.world.globals.borrow().get(slot).is_some_and(|v| v.tag == 0);
-                        if is_null {
-                            let raw = &row[1];
-                            let lv = if raw.as_array().and_then(|a| a.first()).and_then(Value::as_str).is_some() {
-                                inst.decode_coa_val(raw)
-                            } else {
-                                inst.decode_pure_list(raw)
-                            };
-                            if lv.tag != 0 {
-                                set_global_tracked(cx, slot, lv);
-                            }
-                        }
-                    }
-                }
-
-                // Noop turf deltas.
-                if !rows("noop_deltas").is_empty() {
-                    let overlays_id = cx.vm.special_list_ids()[0];
-                    let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
-                    let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
-                    let dyn_lum_id = cx.vm.string_ids("dynamic_lumcount").first().copied();
-                    let traits_id = cx.vm.string_ids("_status_traits").first().copied();
-                    let light_on_id = cx.vm.string_ids("light_on").first().copied();
-                    let light_range_id = cx.vm.string_ids("light_range").first().copied();
-                    let light_power_id = cx.vm.string_ids("light_power").first().copied();
-                    let light_color_id = cx.vm.string_ids("light_color").first().copied();
-                    let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
-                    let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
-                    let excited_id = cx.vm.string_ids("excited").first().copied();
-                    let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
-                    for row in rows("noop_deltas") {
-                        let plane = row[0].as_u64().unwrap_or(0) as usize;
-                        let dx = row[1].as_i64().unwrap_or(0) as i32;
-                        let dy = row[2].as_i64().unwrap_or(0) as i32;
-                        let Some(&(px, py, pz)) = inst.planes.get(plane) else { continue };
-                        let Some(tid) = cx.vm.turf_at(px + dx, py + dy, pz) else { continue };
-                        let new_ovs: Vec<Val> = row[3]
-                            .as_array()
-                            .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
-                            .unwrap_or_default();
-                        if !new_ovs.is_empty() {
-                            let mut merged = heap
-                                .own(tid, overlays_id)
-                                .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
-                                .map(|v| lists.with_positions(v.data, <[Val]>::to_vec))
-                                .unwrap_or_default();
-                            merged.extend(new_ovs);
-                            let tmp_list = lists.create(merged, false);
-                            let target = Val::object(tid);
-                            let mut frame = cx.vm.standalone_frame(target, cx.depth);
-                            frame.set_cache(target);
-                            let _ = cx.vm.assign(&mut frame, Var::Field(overlays_id), Val { tag: LIST, data: tmp_list }, cx.depth);
-                        }
-                        if !row[4].is_null()
-                            && let Some(mid) = managed_id
-                        {
-                            let nm = if let Some(a) = row[4].as_array()
-                                && a.first().and_then(Value::as_str) == Some("OVL")
-                            {
-                                let items: Vec<Val> = a
-                                    .get(1)
-                                    .and_then(Value::as_array)
-                                    .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
-                                    .unwrap_or_default();
-                                Val { tag: LIST, data: lists.create(items, false) }
-                            } else {
-                                inst.val(&row[4])
-                            };
-                            if nm.tag != 0 {
-                                match heap.own(tid, mid) {
-                                    Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
-                                        if nm.tag == LIST && nm.data != NONE && lists.is_live(nm.data) {
-                                            let items = lists.with_positions(nm.data, <[Val]>::to_vec);
-                                            lists.append(cur.data, &items, &lists.values_of(nm.data));
-                                        } else {
-                                            lists.append(cur.data, &[nm], &[]);
-                                        }
-                                    }
-                                    Some(cur) if cur.tag != 0 => {
-                                        let mut items = vec![cur];
-                                        if nm.tag == LIST && nm.data != NONE && lists.is_live(nm.data) {
-                                            items.extend(lists.with_positions(nm.data, <[Val]>::to_vec));
-                                        } else {
-                                            items.push(nm);
-                                        }
-                                        let combined = lists.create(items, false);
-                                        heap.set(tid, mid, Val { tag: LIST, data: combined });
-                                    }
-                                    _ => {
-                                        heap.set(tid, mid, nm);
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(bt_val) = row.get(5)
-                            && !bt_val.is_null()
-                            && let Some(btid) = baseturfs_id
-                        {
-                            let nb = inst.decode_coa_val(bt_val);
-                            if nb.tag != 0 {
-                                heap.set(tid, btid, nb);
-                            }
-                        }
-                        if let Some(dyn_val) = row.get(6).and_then(Value::as_f64)
-                            && let Some(dlid) = dyn_lum_id
-                        {
-                            let cur = heap.own(tid, dlid).filter(|v| v.tag == NUM).map_or(0.0, |v| v.as_f32());
-                            heap.set(tid, dlid, Val::num(cur + dyn_val as f32));
-                        }
-                        if let Some(tr_arr) = row.get(7).and_then(Value::as_array)
-                            && let Some(tfid) = traits_id
-                        {
-                            let tmap = match heap.own(tid, tfid) {
-                                Some(v) if v.tag == LIST && v.data != NONE && lists.is_live(v.data) => v.data,
-                                _ => {
-                                    let l = lists.create(Vec::new(), false);
-                                    heap.set(tid, tfid, Val { tag: LIST, data: l });
-                                    l
-                                }
-                            };
-                            for pair in tr_arr {
-                                let Some(pa) = pair.as_array() else { continue };
-                                let k = inst.val(&pa[0]);
-                                let srcs: Vec<Val> = pa
-                                    .get(1)
-                                    .and_then(Value::as_array)
-                                    .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
-                                    .unwrap_or_default();
-                                match lists.get(tmap, k) {
-                                    Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
-                                        let existing = lists.with_positions(cur.data, <[Val]>::to_vec);
-                                        let add: Vec<Val> = srcs.into_iter().filter(|s| !existing.contains(s)).collect();
-                                        if !add.is_empty() {
-                                            lists.append(cur.data, &add, &[]);
-                                        }
-                                    }
-                                    _ => {
-                                        let sl = lists.create(srcs, false);
-                                        lists.set(tmap, k, Val { tag: LIST, data: sl });
-                                    }
-                                }
-                            }
-                        }
-                        if let Some(la) = row.get(8).and_then(Value::as_array)
-                            && la.len() >= 5
-                        {
-                            if let Some(fid) = light_on_id { heap.set(tid, fid, inst.val(&la[0])); }
-                            if let Some(fid) = light_range_id { heap.set(tid, fid, inst.val(&la[1])); }
-                            if let Some(fid) = light_power_id { heap.set(tid, fid, inst.val(&la[2])); }
-                            if let Some(fid) = light_color_id { heap.set(tid, fid, inst.val(&la[3])); }
-                            if let Some(fid) = light_changed_id {
-                                let mut lv = inst.val(&la[4]);
-                                if lv.tag == NUM && lv.as_f32() > 0.0 {
-                                    lv = Val::num(lv.as_f32() + time_shift);
-                                }
-                                heap.set(tid, fid, lv);
-                            }
-                        }
-                        if let Some(add_flags) = row.get(9).and_then(Value::as_u64)
-                            && add_flags != 0
-                            && let Some(fid) = turf_flags_id
-                        {
-                            let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0, |v| v.as_f32() as u32);
-                            heap.set(tid, fid, Val::num((cur | (add_flags as u32)) as f32));
-                        }
-                        if row.get(10).and_then(Value::as_bool) == Some(true)
-                            && let Some(fid) = excited_id
-                        {
-                            heap.set(tid, fid, Val::num(1.0));
-                        }
-                        if let Some(delta_er) = row.get(11).and_then(Value::as_f64)
-                            && let Some(fid) = exp_res_id
-                        {
-                            let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0.0, |v| v.as_f32());
-                            heap.set(tid, fid, Val::num(cur + delta_er as f32));
-                        }
-                    }
-                }
-
-                for &(fid, owner_ix) in &session.filter_owners_to_link {
-                    if let Some(&owner_id) = inst.objs.get(owner_ix as usize)
-                        && owner_id != NONE
-                        && is_tile(owner_id)
-                    {
-                        cx.vm.attach_filter_owner(fid, owner_id);
-                    }
-                }
-                fixup_lighting_object_layers(cx, &inst.objs, session.origin_z, session.target_z);
-
-                // Native lighting registry.
-                let light_receivers: Vec<u32> = doc["light"]["receivers"]
-                    .as_array()
-                    .unwrap_or(&empty)
-                    .iter()
-                    .filter_map(|i| inst.objs.get(i.as_u64()? as usize).copied())
-                    .filter(|&id| id != NONE && is_tile(id))
-                    .collect();
-                let light_sources: Vec<(u32, [f32; 10])> = doc["light"]["sources"]
-                    .as_array()
-                    .unwrap_or(&empty)
-                    .iter()
-                    .filter_map(|row| {
-                        let id = inst.objs.get(row[0].as_u64()? as usize).copied().filter(|&id| id != NONE)?;
-                        let mut numbers = [0f32; 10];
-                        for (slot, n) in numbers.iter_mut().zip(row[1].as_array()?) {
-                            *slot = n.as_f64()? as f32;
-                        }
-                        Some((id, numbers))
-                    })
-                    .collect();
-                lighting::handover_install(cx, &session.replaced_turfs, &light_receivers, &light_sources);
-
-                session.phase = SessionPhase::CommitRegs;
+                session.post_turf_stage = PostTurfStage::Prepare;
                 session.cursor = 0;
                 session.commit_sub_cursor = 0;
-                session.commit_batch_appended.clear();
+            }
+            SessionPhase::CommitPostTurfs => {
+                loop {
+                    match session.post_turf_stage {
+                        PostTurfStage::Prepare => {
+                            session.pending_turf_movables.clear();
+                            for (tid, mobs) in session.turf_movables.drain() {
+                                for cid in mobs {
+                                    session.pending_turf_movables.push((cid, tid));
+                                }
+                            }
+                            session.pending_fresh_created.clear();
+                            session.pending_fresh_created.reserve(session.fresh_objs.len());
+                            for &id in &session.fresh_objs {
+                                if matches!(heap.kind_of(id), 0x08 | 0x09) {
+                                    session.pending_fresh_created.push(id);
+                                }
+                            }
+                            session.post_turf_stage = PostTurfStage::Movables;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::Movables => {
+                            while session.cursor < session.pending_turf_movables.len() {
+                                let (cid, tid) = session.pending_turf_movables[session.cursor];
+                                session.cursor += 1;
+                                set_loc(f, cid, Val::object(tid));
+                                if (session.cursor & 31) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.pending_turf_movables.clear();
+                            session.post_turf_stage = PostTurfStage::DeferredLocs;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::DeferredLocs => {
+                            while session.cursor < session.deferred_loc_vals.len() {
+                                let (cid, loc) = session.deferred_loc_vals[session.cursor];
+                                session.cursor += 1;
+                                set_loc(f, cid, loc);
+                                if (session.cursor & 31) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.deferred_loc_vals.clear();
+                            session.post_turf_stage = PostTurfStage::DeferredLiveFields;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::DeferredLiveFields => {
+                            while session.cursor < session.deferred_live_fields.len() {
+                                let (id, field, v) = session.deferred_live_fields[session.cursor];
+                                session.cursor += 1;
+                                let target = Val::object(id);
+                                let mut frame = cx.vm.standalone_frame(target, cx.depth);
+                                frame.set_cache(target);
+                                if let Err(e) = cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth) {
+                                    *session
+                                        .write_errors
+                                        .entry(format!("{}: {e}", cx.vm.string_of(field)))
+                                        .or_default() += 1;
+                                }
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.deferred_live_fields.clear();
+                            session.post_turf_stage = PostTurfStage::FreshCreated;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::FreshCreated => {
+                            while session.cursor < session.pending_fresh_created.len() {
+                                let id = session.pending_fresh_created[session.cursor];
+                                session.cursor += 1;
+                                f.world.note_mutation(MapMutation::Created(id));
+                                if (session.cursor & 63) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.pending_fresh_created.clear();
+                            session.post_turf_stage = PostTurfStage::AreaOverrides;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::AreaOverrides => {
+                            let ao_rows = rows("area_overrides");
+                            while session.cursor < ao_rows.len() {
+                                let row = &ao_rows[session.cursor];
+                                session.cursor += 1;
+                                let plane = row[0].as_u64().unwrap_or(0) as usize;
+                                let dx = row[1].as_i64().unwrap_or(0) as i32;
+                                let dy = row[2].as_i64().unwrap_or(0) as i32;
+                                let Some(&(px, py, pz)) = inst.planes.get(plane) else { continue };
+                                let Some(tid) = cx.vm.turf_at(px + dx, py + dy, pz) else { continue };
+                                let new_area = inst.val(&row[3]);
+                                let old_area = heap.own(tid, loc_field).unwrap_or_else(Val::null);
+                                if new_area.tag == OBJ && new_area != old_area {
+                                    set_loc(f, tid, new_area);
+                                    if old_area.tag == OBJ {
+                                        session.area_changes.push((tid, old_area, new_area));
+                                    }
+                                }
+                                if (session.cursor & 31) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.post_turf_stage = PostTurfStage::StaticGlobals;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::StaticGlobals => {
+                            let sg_rows = rows("init_static_globals");
+                            while session.cursor < sg_rows.len() {
+                                let row = &sg_rows[session.cursor];
+                                session.cursor += 1;
+                                if let Some(slot) = row[0].as_u64() {
+                                    let slot = slot as usize;
+                                    let is_null = f.world.globals.borrow().get(slot).is_some_and(|v| v.tag == 0);
+                                    if is_null {
+                                        let raw = &row[1];
+                                        let lv = if raw
+                                            .as_array()
+                                            .and_then(|a| a.first())
+                                            .and_then(Value::as_str)
+                                            .is_some()
+                                        {
+                                            inst.decode_coa_val(raw)
+                                        } else {
+                                            inst.decode_pure_list(raw)
+                                        };
+                                        if lv.tag != 0 {
+                                            set_global_tracked(cx, slot, lv);
+                                        }
+                                    }
+                                }
+                                if (session.cursor & 7) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.post_turf_stage = PostTurfStage::NoopDeltas;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::NoopDeltas => {
+                            let nd_rows = rows("noop_deltas");
+                            if !nd_rows.is_empty() {
+                                let overlays_id = cx.vm.special_list_ids()[0];
+                                let managed_id = cx.vm.string_ids("managed_overlays").first().copied();
+                                let baseturfs_id = cx.vm.string_ids("baseturfs").first().copied();
+                                let dyn_lum_id = cx.vm.string_ids("dynamic_lumcount").first().copied();
+                                let traits_id = cx.vm.string_ids("_status_traits").first().copied();
+                                let light_on_id = cx.vm.string_ids("light_on").first().copied();
+                                let light_range_id = cx.vm.string_ids("light_range").first().copied();
+                                let light_power_id = cx.vm.string_ids("light_power").first().copied();
+                                let light_color_id = cx.vm.string_ids("light_color").first().copied();
+                                let light_changed_id = cx.vm.string_ids("rd_light_changed_at").first().copied();
+                                let turf_flags_id = cx.vm.string_ids("turf_flags").first().copied();
+                                let exp_res_id = cx.vm.string_ids("explosive_resistance").first().copied();
+                                while session.cursor < nd_rows.len() {
+                                    let row = &nd_rows[session.cursor];
+                                    session.cursor += 1;
+                                    let plane = row[0].as_u64().unwrap_or(0) as usize;
+                                    let dx = row[1].as_i64().unwrap_or(0) as i32;
+                                    let dy = row[2].as_i64().unwrap_or(0) as i32;
+                                    let Some(&(px, py, pz)) = inst.planes.get(plane) else { continue };
+                                    let Some(tid) = cx.vm.turf_at(px + dx, py + dy, pz) else { continue };
+                                    let new_ovs: Vec<Val> = row[3]
+                                        .as_array()
+                                        .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
+                                        .unwrap_or_default();
+                                    if !new_ovs.is_empty() {
+                                        let mut merged = heap
+                                            .own(tid, overlays_id)
+                                            .filter(|v| v.tag == LIST && v.data != NONE && lists.is_live(v.data))
+                                            .map(|v| lists.with_positions(v.data, <[Val]>::to_vec))
+                                            .unwrap_or_default();
+                                        merged.extend(new_ovs);
+                                        let tmp_list = lists.create(merged, false);
+                                        let target = Val::object(tid);
+                                        let mut frame = cx.vm.standalone_frame(target, cx.depth);
+                                        frame.set_cache(target);
+                                        let _ = cx.vm.assign(
+                                            &mut frame,
+                                            Var::Field(overlays_id),
+                                            Val { tag: LIST, data: tmp_list },
+                                            cx.depth,
+                                        );
+                                    }
+                                    if !row[4].is_null()
+                                        && let Some(mid) = managed_id
+                                    {
+                                        let nm = if let Some(a) = row[4].as_array()
+                                            && a.first().and_then(Value::as_str) == Some("OVL")
+                                        {
+                                            let items: Vec<Val> = a
+                                                .get(1)
+                                                .and_then(Value::as_array)
+                                                .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
+                                                .unwrap_or_default();
+                                            Val { tag: LIST, data: lists.create(items, false) }
+                                        } else {
+                                            inst.val(&row[4])
+                                        };
+                                        if nm.tag != 0 {
+                                            match heap.own(tid, mid) {
+                                                Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
+                                                    if nm.tag == LIST && nm.data != NONE && lists.is_live(nm.data) {
+                                                        let items = lists.with_positions(nm.data, <[Val]>::to_vec);
+                                                        lists.append(cur.data, &items, &lists.values_of(nm.data));
+                                                    } else {
+                                                        lists.append(cur.data, &[nm], &[]);
+                                                    }
+                                                }
+                                                Some(cur) if cur.tag != 0 => {
+                                                    let mut items = vec![cur];
+                                                    if nm.tag == LIST && nm.data != NONE && lists.is_live(nm.data) {
+                                                        items.extend(lists.with_positions(nm.data, <[Val]>::to_vec));
+                                                    } else {
+                                                        items.push(nm);
+                                                    }
+                                                    let combined = lists.create(items, false);
+                                                    heap.set(tid, mid, Val { tag: LIST, data: combined });
+                                                }
+                                                _ => {
+                                                    heap.set(tid, mid, nm);
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(bt_val) = row.get(5)
+                                        && !bt_val.is_null()
+                                        && let Some(btid) = baseturfs_id
+                                    {
+                                        let old_bt = heap.get(tid, btid).unwrap_or_else(Val::null);
+                                        let nb = rebase_baseturfs_val(
+                                            cx,
+                                            &globals,
+                                            heap.class_of(tid),
+                                            old_bt,
+                                            inst.decode_coa_val(bt_val),
+                                            &session.pad_baseturfs_raw,
+                                            true,
+                                        );
+                                        if nb.tag != 0 {
+                                            heap.set(tid, btid, nb);
+                                        }
+                                    }
+                                    if let Some(dyn_val) = row.get(6).and_then(Value::as_f64)
+                                        && let Some(dlid) = dyn_lum_id
+                                    {
+                                        let cur = heap.own(tid, dlid).filter(|v| v.tag == NUM).map_or(0.0, |v| v.as_f32());
+                                        heap.set(tid, dlid, Val::num(cur + dyn_val as f32));
+                                    }
+                                    if let Some(tr_arr) = row.get(7).and_then(Value::as_array)
+                                        && let Some(tfid) = traits_id
+                                    {
+                                        let tmap = match heap.own(tid, tfid) {
+                                            Some(v) if v.tag == LIST && v.data != NONE && lists.is_live(v.data) => v.data,
+                                            _ => {
+                                                let l = lists.create(Vec::new(), false);
+                                                heap.set(tid, tfid, Val { tag: LIST, data: l });
+                                                l
+                                            }
+                                        };
+                                        for pair in tr_arr {
+                                            let Some(pa) = pair.as_array() else { continue };
+                                            let k = inst.val(&pa[0]);
+                                            let srcs: Vec<Val> = pa
+                                                .get(1)
+                                                .and_then(Value::as_array)
+                                                .map(|arr| arr.iter().map(|v| inst.val(v)).collect())
+                                                .unwrap_or_default();
+                                            match lists.get(tmap, k) {
+                                                Some(cur) if cur.tag == LIST && cur.data != NONE && lists.is_live(cur.data) => {
+                                                    let existing = lists.with_positions(cur.data, <[Val]>::to_vec);
+                                                    let add: Vec<Val> = srcs.into_iter().filter(|s| !existing.contains(s)).collect();
+                                                    if !add.is_empty() {
+                                                        lists.append(cur.data, &add, &[]);
+                                                    }
+                                                }
+                                                _ => {
+                                                    let sl = lists.create(srcs, false);
+                                                    lists.set(tmap, k, Val { tag: LIST, data: sl });
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(la) = row.get(8).and_then(Value::as_array)
+                                        && la.len() >= 5
+                                    {
+                                        if let Some(fid) = light_on_id {
+                                            let lv = inst.val(&la[0]);
+                                            heap.set(tid, fid, lv);
+                                            if !lv.truthy() {
+                                                f.world.light_deleted(tid);
+                                            }
+                                        }
+                                        if let Some(fid) = light_range_id { heap.set(tid, fid, inst.val(&la[1])); }
+                                        if let Some(fid) = light_power_id { heap.set(tid, fid, inst.val(&la[2])); }
+                                        if let Some(fid) = light_color_id { heap.set(tid, fid, inst.val(&la[3])); }
+                                        if let Some(fid) = light_changed_id {
+                                            let mut lv = inst.val(&la[4]);
+                                            if lv.tag == NUM && lv.as_f32() > 0.0 {
+                                                lv = Val::num(lv.as_f32() + time_shift);
+                                            }
+                                            heap.set(tid, fid, lv);
+                                        }
+                                    }
+                                    if let Some(add_flags) = row.get(9).and_then(Value::as_u64)
+                                        && add_flags != 0
+                                        && let Some(fid) = turf_flags_id
+                                    {
+                                        let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0, |v| v.as_f32() as u32);
+                                        heap.set(tid, fid, Val::num((cur | (add_flags as u32)) as f32));
+                                    }
+                                    if let Some(delta_er) = row.get(11).and_then(Value::as_f64)
+                                        && let Some(fid) = exp_res_id
+                                    {
+                                        let cur = heap.get(tid, fid).filter(|v| v.tag == NUM).map_or(0.0, |v| v.as_f32());
+                                        heap.set(tid, fid, Val::num(cur + delta_er as f32));
+                                    }
+                                    if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                        break 'commit;
+                                    }
+                                }
+                            }
+                            session.post_turf_stage = PostTurfStage::FilterOwners;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::FilterOwners => {
+                            while session.cursor < session.filter_owners_to_link.len() {
+                                let (fid, owner_ix) = session.filter_owners_to_link[session.cursor];
+                                session.cursor += 1;
+                                if let Some(&owner_id) = inst.objs.get(owner_ix as usize)
+                                    && owner_id != NONE
+                                    && is_tile(owner_id)
+                                {
+                                    cx.vm.attach_filter_owner(fid, owner_id);
+                                }
+                                if (session.cursor & 63) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.post_turf_stage = PostTurfStage::LightingFixup;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::LightingFixup => {
+                            if session.origin_z != session.target_z
+                                && session.target_z >= 1
+                                && !session.lighting_objs.is_empty()
+                                && let Some(affected_id) = cx.vm.string_ids("affected_turf").first().copied()
+                                && let Some(underlay_id) = cx.vm.string_ids("current_underlay").first().copied()
+                                && let Some(layer_id) = cx.vm.string_ids("layer").first().copied()
+                            {
+                                let underlays_id = cx.vm.special_list_ids()[1];
+                                let target_layer = Val::num((session.target_z as f32) * 0.01);
+                                while session.cursor < session.lighting_objs.len() {
+                                    let id = session.lighting_objs[session.cursor];
+                                    session.cursor += 1;
+                                    fixup_one_lighting_object_layer(
+                                        cx,
+                                        id,
+                                        affected_id,
+                                        underlay_id,
+                                        layer_id,
+                                        underlays_id,
+                                        target_layer,
+                                    );
+                                    if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                        break 'commit;
+                                    }
+                                }
+                            }
+                            session.lighting_objs.clear();
+                            session.post_turf_stage = PostTurfStage::LightingPrepare;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::LightingPrepare => {
+                            let light_receivers: Vec<u32> = doc["light"]["receivers"]
+                                .as_array()
+                                .unwrap_or(&empty)
+                                .iter()
+                                .filter_map(|i| inst.objs.get(i.as_u64()? as usize).copied())
+                                .filter(|&id| id != NONE && is_tile(id))
+                                .collect();
+                            session.pending_light_clear_spans =
+                                lighting::handover_prepare_clear_spans(cx, &session.replaced_turfs, &light_receivers);
+                            session.pending_light_recv_spans = lighting::handover_coalesce_spans(&light_receivers);
+                            session.pending_light_sources = doc["light"]["sources"]
+                                .as_array()
+                                .unwrap_or(&empty)
+                                .iter()
+                                .filter_map(|row| {
+                                    let id = inst
+                                        .objs
+                                        .get(row[0].as_u64()? as usize)
+                                        .copied()
+                                        .filter(|&id| id != NONE)?;
+                                    let mut numbers = [0f32; 10];
+                                    for (slot, n) in numbers.iter_mut().zip(row[1].as_array()?) {
+                                        *slot = n.as_f64()? as f32;
+                                    }
+                                    Some((id, numbers))
+                                })
+                                .collect();
+                            session.post_turf_stage = PostTurfStage::LightingClearSpans;
+                            session.cursor = 0;
+                            if ms(started) >= budget_ms {
+                                break 'commit;
+                            }
+                        }
+                        PostTurfStage::LightingClearSpans => {
+                            const SPAN_CHUNK: usize = 8;
+                            while session.cursor < session.pending_light_clear_spans.len() {
+                                let end = (session.cursor + SPAN_CHUNK).min(session.pending_light_clear_spans.len());
+                                lighting::handover_apply_receiver_spans(
+                                    cx,
+                                    &session.pending_light_clear_spans[session.cursor..end],
+                                    false,
+                                );
+                                session.cursor = end;
+                                if ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.pending_light_clear_spans.clear();
+                            session.post_turf_stage = PostTurfStage::LightingRecvSpans;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::LightingRecvSpans => {
+                            const SPAN_CHUNK: usize = 8;
+                            while session.cursor < session.pending_light_recv_spans.len() {
+                                let end = (session.cursor + SPAN_CHUNK).min(session.pending_light_recv_spans.len());
+                                lighting::handover_apply_receiver_spans(
+                                    cx,
+                                    &session.pending_light_recv_spans[session.cursor..end],
+                                    true,
+                                );
+                                session.cursor = end;
+                                if ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.pending_light_recv_spans.clear();
+                            session.post_turf_stage = PostTurfStage::LightingSources;
+                            session.cursor = 0;
+                        }
+                        PostTurfStage::LightingSources => {
+                            const SRC_CHUNK: usize = 8;
+                            while session.cursor < session.pending_light_sources.len() {
+                                let end = (session.cursor + SRC_CHUNK).min(session.pending_light_sources.len());
+                                lighting::handover_apply_sources(
+                                    cx,
+                                    &session.pending_light_sources[session.cursor..end],
+                                );
+                                session.cursor = end;
+                                if ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.pending_light_sources.clear();
+                            session.phase = SessionPhase::CommitRegs;
+                            session.reg_stage = RegStage::InSigProcs;
+                            session.cursor = 0;
+                            session.commit_sub_cursor = 0;
+                            session.commit_batch_appended.clear();
+                            break;
+                        }
+                    }
+                }
                 if ms(started) >= budget_ms {
                     break 'commit;
                 }
             }
             SessionPhase::CommitRegs => {
-                if session.cursor == 0 && session.commit_sub_cursor == 0 {
-                    for (idx, row) in rows("in_fields").iter().enumerate() {
-                        let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
-                        let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
-                        let Some(field) = inst.field(&row[1]) else { continue };
-                        let action = session.field_actions[idx];
-                        if action.is_some_and(RuleAction::is_skip) || holder.tag != OBJ {
-                            continue;
-                        }
-                        let v = inst.val(&row[2]);
-                        match heap.own(holder.data, field) {
-                            Some(cur) if cur == v => {}
-                            Some(cur) if cur.tag == LIST && v.tag == LIST => {
-                                let items = lists.with_positions(v.data, <[Val]>::to_vec);
-                                lists.append(cur.data, &items, &lists.values_of(v.data));
-                            }
-                            Some(cur) if cur.tag != 0 && action != Some(RuleAction::Overwrite) => {}
-                            _ => {
-                                let mut frame = cx.vm.standalone_frame(holder, cx.depth);
-                                frame.set_cache(holder);
-                                let _ = cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth);
-                            }
-                        }
-                    }
-                }
-
-                let in_lists_rows = rows("in_lists");
-                let target_z = session.target_z;
-                while session.cursor < in_lists_rows.len() {
-                    let idx = session.cursor;
-                    let row = &in_lists_rows[idx];
-                    let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
-                    let mut holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
-                    let entries = row[1].as_array().unwrap_or(&empty);
-                    let (action, shift_time) = match session.list_actions[idx] {
-                        Some((a, st)) => (Some(a), st),
-                        None => (None, false),
-                    };
-                    if action.is_some_and(RuleAction::is_skip) {
-                        session.cursor += 1;
-                        session.commit_sub_cursor = 0;
-                        session.commit_batch_appended.clear();
-                        continue;
-                    }
-                    if action.is_some_and(RuleAction::is_z_indexed)
-                        && let Some(erow) = ext_rows.get(at)
-                        && let Some(steps) = erow["p"].as_array()
-                        && steps.len() >= 2
-                    {
-                        let parent = inst.resolve_steps(&steps[..steps.len() - 1], &session.anchors, &globals);
-                        if parent.tag == LIST
-                            && let Some(sub) = ensure_z_sublist(cx, parent.data, target_z)
-                        {
-                            holder = Val { tag: LIST, data: sub };
-                        }
-                    }
-                    if holder.tag != LIST
-                        && session.auto_vivify_exts.contains(&at)
-                        && let Some(erow) = ext_rows.get(at)
-                        && let Some(steps) = erow["p"].as_array()
-                        && !steps.is_empty()
-                    {
-                        let last = &steps[steps.len() - 1];
-                        match last[0].as_str() {
-                            Some("g") if steps.len() == 1 => {
-                                let slot = last[2].as_u64().map(|n| n as usize)
-                                    .or_else(|| last[1].as_str().and_then(|name| globals.get(name).copied()));
-                                if let Some(slot) = slot {
-                                    let cur = cx.frame.world.globals.borrow().get(slot).copied().unwrap_or_else(Val::null);
-                                    let lv = if cur.tag == LIST {
-                                        cur
-                                    } else {
-                                        let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
-                                        set_global_tracked(cx, slot, fresh);
-                                        fresh
-                                    };
-                                    holder = lv;
-                                    if at < inst.exts.len() {
-                                        inst.exts[at] = lv;
-                                    }
-                                }
-                            }
-                            Some("k") if steps.len() >= 2 => {
-                                let parent = inst.resolve_steps(&steps[..steps.len() - 1], &session.anchors, &globals);
-                                if parent.tag == LIST && inst.key_deps_ready(&last[1]) {
-                                    let k = inst.val(&last[1]);
-                                    let lv = lists.get(parent.data, k).filter(|v| v.tag == LIST).unwrap_or_else(|| {
-                                        let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
-                                        lists.set(parent.data, k, fresh);
-                                        fresh
-                                    });
-                                    holder = lv;
-                                    if at < inst.exts.len() {
-                                        inst.exts[at] = lv;
-                                    }
-                                }
-                            }
-                            Some("f") if steps.len() >= 2 => {
-                                let parent = inst.resolve_steps(&steps[..steps.len() - 1], &session.anchors, &globals);
-                                if parent.tag == OBJ
-                                    && let Some(fid) = inst.field(&last[1])
+                // Wire external signal listeners (`InSigProcs`, then `InListen`) and field/global
+                // ties BEFORE `InLists` registers mobs/machines/effects into processing subsystems,
+                // so a tick yield between slices can never dispatch `_SendSignal` on a live atom
+                // whose external listener does not yet have its `_signal_procs` entry merged.
+                loop {
+                    match session.reg_stage {
+                        RegStage::InSigProcs => {
+                            let signal_procs_id = cx.vm.string_ids("_signal_procs").first().copied().unwrap_or(0);
+                            let sp_rows = rows("in_sig_procs");
+                            while session.cursor < sp_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &sp_rows[idx];
+                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
+                                if session.sig_proc_actions[idx].is_some_and(RuleAction::is_skip)
+                                    || holder.tag != OBJ
+                                    || signal_procs_id == 0
                                 {
-                                    let lv = heap.own(parent.data, fid).filter(|v| v.tag == LIST).unwrap_or_else(|| {
-                                        let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
-                                        heap.set(parent.data, fid, fresh);
-                                        fresh
-                                    });
-                                    holder = lv;
-                                    if at < inst.exts.len() {
-                                        inst.exts[at] = lv;
+                                    continue;
+                                }
+                                let target = inst.val(&row[1]);
+                                let pairs: Vec<(Val, Val)> = row[2]
+                                    .as_array()
+                                    .unwrap_or(&empty)
+                                    .iter()
+                                    .map(|p| (inst.val(&p[0]), inst.val(&p[1])))
+                                    .collect();
+                                apply_sig_procs_merge(cx, holder.data, signal_procs_id, target, &pairs);
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.reg_stage = RegStage::InListen;
+                            session.cursor = 0;
+                        }
+                        RegStage::InListen => {
+                            let listen_lookup_id = cx.vm.string_ids("_listen_lookup").first().copied().unwrap_or(0);
+                            let listen_rows = rows("in_listen");
+                            while session.cursor < listen_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &listen_rows[idx];
+                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
+                                if session.listen_actions[idx].is_some_and(RuleAction::is_skip)
+                                    || holder.tag != OBJ
+                                    || listen_lookup_id == 0
+                                {
+                                    continue;
+                                }
+                                apply_listen_merge(cx, holder.data, listen_lookup_id, inst.val(&row[1]), inst.val(&row[2]));
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.reg_stage = RegStage::InFields;
+                            session.cursor = 0;
+                        }
+                        RegStage::InFields => {
+                            let in_fields_rows = rows("in_fields");
+                            while session.cursor < in_fields_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &in_fields_rows[idx];
+                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+                                let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
+                                let Some(field) = inst.field(&row[1]) else { continue };
+                                let action = session.field_actions[idx];
+                                if action.is_some_and(RuleAction::is_skip) || holder.tag != OBJ {
+                                    continue;
+                                }
+                                let v = inst.val(&row[2]);
+                                match heap.own(holder.data, field) {
+                                    Some(cur) if cur == v => {}
+                                    Some(cur) if cur.tag == LIST && v.tag == LIST => {
+                                        if action == Some(RuleAction::MergeAssocList) {
+                                            merge_assoc_list_field(cx, cur.data, v.data);
+                                        } else {
+                                            let items = lists.with_positions(v.data, <[Val]>::to_vec);
+                                            lists.append(cur.data, &items, &lists.values_of(v.data));
+                                        }
+                                    }
+                                    Some(cur) if cur.tag != 0 && action != Some(RuleAction::Overwrite) => {}
+                                    _ => {
+                                        let mut frame = cx.vm.standalone_frame(holder, cx.depth);
+                                        frame.set_cache(holder);
+                                        let _ = cx.vm.assign(&mut frame, Var::Field(field), v, cx.depth);
                                     }
                                 }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if holder.tag != LIST {
-                        session.cursor += 1;
-                        session.commit_sub_cursor = 0;
-                        session.commit_batch_appended.clear();
-                        continue;
-                    }
-                    let unique = matches!(
-                        action,
-                        Some(RuleAction::AppendUnique | RuleAction::ZIndexedAppend { unique: true })
-                    );
-                    let merge_assoc = matches!(action, Some(RuleAction::MergeAssocList));
-                    let keep_if_present = matches!(action, Some(RuleAction::KeepIfPresent));
-                    while session.commit_sub_cursor < entries.len() {
-                        let entry_i = session.commit_sub_cursor;
-                        session.commit_sub_cursor += 1;
-                        let entry = &entries[entry_i];
-                        if entry[0].as_str() == Some("i") {
-                            let v = inst.val(&entry[1]);
-                            let is_fresh = (v.tag == OBJ && session.fresh_objs.contains(&v.data))
-                                || (v.tag == LIST && session.fresh_lists.contains(&v.data));
-                            let already = if !unique {
-                                false
-                            } else if is_fresh {
-                                !session.commit_batch_appended.insert((v.tag, v.data))
-                            } else {
-                                lists.with_positions(holder.data, |items| items.contains(&v))
-                            };
-                            if !already {
-                                lists.append(holder.data, &[v], &[]);
-                            }
-                        } else {
-                            let k = inst.val(&entry[1]);
-                            let mut v = inst.val(&entry[2]);
-                            if shift_time && v.tag == NUM && v.as_f32() > 0.0 {
-                                v = Val::num(v.as_f32() + time_shift);
-                            }
-                            match lists.get(holder.data, k) {
-                                Some(cur) if cur == v => {}
-                                Some(cur) if merge_assoc && cur.tag == LIST && v.tag == LIST => {
-                                    let items = lists.with_positions(v.data, <[Val]>::to_vec);
-                                    lists.append(cur.data, &items, &lists.values_of(v.data));
-                                }
-                                Some(cur) if keep_if_present && cur.tag != 0 => {}
-                                Some(cur) if cur.tag != 0 => {}
-                                _ => {
-                                    lists.set(holder.data, k, v);
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
                                 }
                             }
+                            session.reg_stage = RegStage::InGlobals;
+                            session.cursor = 0;
                         }
-                        if (entry_i & 63) == 63 && ms(started) >= budget_ms {
-                            break 'commit;
+                        RegStage::InGlobals => {
+                            let g_rows = rows("in_globals");
+                            while session.cursor < g_rows.len() {
+                                let idx = session.cursor;
+                                session.cursor += 1;
+                                let row = &g_rows[idx];
+                                let action = session.global_actions[idx];
+                                if action.is_some_and(RuleAction::is_skip) || (!rules.strict && action.is_none()) {
+                                    continue;
+                                }
+                                if let Some(slot) = row[1].as_u64() {
+                                    let v = inst.val(&row[2]);
+                                    if let Some(cell) = f.world.globals.borrow().get(slot as usize).copied()
+                                        && (cell.tag == 0 || cell == v)
+                                    {
+                                        set_global_tracked(cx, slot as usize, v);
+                                    }
+                                }
+                                if (session.cursor & 15) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.reg_stage = RegStage::InLists;
+                            session.cursor = 0;
+                            session.commit_sub_cursor = 0;
+                            session.commit_batch_appended.clear();
+                        }
+                        RegStage::InLists => {
+                            let in_lists_rows = rows("in_lists");
+                            let target_z = session.target_z;
+                            while session.cursor < in_lists_rows.len() {
+                                let idx = session.cursor;
+                                let row = &in_lists_rows[idx];
+                                let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
+                                let mut holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
+                                let entries = row[1].as_array().unwrap_or(&empty);
+                                let (action, shift_time) = match session.list_actions[idx] {
+                                    Some((a, st)) => (Some(a), st),
+                                    None => (None, false),
+                                };
+                                if action.is_some_and(RuleAction::is_skip) {
+                                    session.cursor += 1;
+                                    session.commit_sub_cursor = 0;
+                                    session.commit_batch_appended.clear();
+                                    continue;
+                                }
+                                if action.is_some_and(RuleAction::is_z_indexed)
+                                    && let Some(erow) = ext_rows.get(at)
+                                    && let Some(steps) = erow["p"].as_array()
+                                    && steps.len() >= 2
+                                {
+                                    let parent = inst.resolve_steps(&steps[..steps.len() - 1], &session.anchors, &globals);
+                                    if parent.tag == LIST
+                                        && let Some(sub) = ensure_z_sublist(cx, parent.data, target_z)
+                                    {
+                                        holder = Val { tag: LIST, data: sub };
+                                    }
+                                }
+                                if holder.tag != LIST
+                                    && session.auto_vivify_exts.contains(&at)
+                                    && let Some(erow) = ext_rows.get(at)
+                                    && let Some(steps) = erow["p"].as_array()
+                                    && !steps.is_empty()
+                                {
+                                    let last = &steps[steps.len() - 1];
+                                    match last[0].as_str() {
+                                        Some("g") if steps.len() == 1 => {
+                                            let slot = last[2].as_u64().map(|n| n as usize)
+                                                .or_else(|| last[1].as_str().and_then(|name| globals.get(name).copied()));
+                                            if let Some(slot) = slot {
+                                                let cur = cx.frame.world.globals.borrow().get(slot).copied().unwrap_or_else(Val::null);
+                                                let lv = if cur.tag == LIST {
+                                                    cur
+                                                } else {
+                                                    let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                                                    set_global_tracked(cx, slot, fresh);
+                                                    fresh
+                                                };
+                                                holder = lv;
+                                                if at < inst.exts.len() {
+                                                    inst.exts[at] = lv;
+                                                }
+                                            }
+                                        }
+                                        Some("k") if steps.len() >= 2 => {
+                                            let parent = inst.resolve_steps(&steps[..steps.len() - 1], &session.anchors, &globals);
+                                            if parent.tag == LIST && inst.key_deps_ready(&last[1]) {
+                                                let k = inst.val(&last[1]);
+                                                let lv = lists.get(parent.data, k).filter(|v| v.tag == LIST).unwrap_or_else(|| {
+                                                    let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                                                    lists.set(parent.data, k, fresh);
+                                                    fresh
+                                                });
+                                                holder = lv;
+                                                if at < inst.exts.len() {
+                                                    inst.exts[at] = lv;
+                                                }
+                                            }
+                                        }
+                                        Some("f") if steps.len() >= 2 => {
+                                            let parent = inst.resolve_steps(&steps[..steps.len() - 1], &session.anchors, &globals);
+                                            if parent.tag == OBJ
+                                                && let Some(fid) = inst.field(&last[1])
+                                            {
+                                                let lv = heap.own(parent.data, fid).filter(|v| v.tag == LIST).unwrap_or_else(|| {
+                                                    let fresh = Val { tag: LIST, data: lists.create(Vec::new(), false) };
+                                                    heap.set(parent.data, fid, fresh);
+                                                    fresh
+                                                });
+                                                holder = lv;
+                                                if at < inst.exts.len() {
+                                                    inst.exts[at] = lv;
+                                                }
+                                            }
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                if holder.tag != LIST {
+                                    session.cursor += 1;
+                                    session.commit_sub_cursor = 0;
+                                    session.commit_batch_appended.clear();
+                                    continue;
+                                }
+                                let unique = matches!(
+                                    action,
+                                    Some(RuleAction::AppendUnique | RuleAction::ZIndexedAppend { unique: true })
+                                );
+                                let merge_assoc = matches!(action, Some(RuleAction::MergeAssocList));
+                                let keep_if_present = matches!(action, Some(RuleAction::KeepIfPresent));
+                                while session.commit_sub_cursor < entries.len() {
+                                    let entry_i = session.commit_sub_cursor;
+                                    session.commit_sub_cursor += 1;
+                                    let entry = &entries[entry_i];
+                                    if entry[0].as_str() == Some("i") {
+                                        let v = inst.val(&entry[1]);
+                                        let is_fresh = (v.tag == OBJ && session.fresh_objs.contains(&v.data))
+                                            || (v.tag == LIST && session.fresh_lists.contains(&v.data));
+                                        let already = if !unique {
+                                            false
+                                        } else if is_fresh {
+                                            !session.commit_batch_appended.insert((v.tag, v.data))
+                                        } else {
+                                            lists.contains(holder.data, v)
+                                        };
+                                        if !already {
+                                            lists.append(holder.data, &[v], &[]);
+                                        }
+                                    } else {
+                                        let k = inst.val(&entry[1]);
+                                        let mut v = inst.val(&entry[2]);
+                                        if shift_time && v.tag == NUM && v.as_f32() > 0.0 {
+                                            v = Val::num(v.as_f32() + time_shift);
+                                        }
+                                        match lists.get(holder.data, k) {
+                                            Some(cur) if cur == v => {}
+                                            Some(cur) if merge_assoc && cur.tag == LIST && v.tag == LIST => {
+                                                let items = lists.with_positions(v.data, <[Val]>::to_vec);
+                                                lists.append(cur.data, &items, &lists.values_of(v.data));
+                                            }
+                                            Some(cur) if keep_if_present && cur.tag != 0 => {}
+                                            Some(cur) if cur.tag != 0 => {}
+                                            _ => {
+                                                lists.set(holder.data, k, v);
+                                            }
+                                        }
+                                    }
+                                    if ((entry_i & 7) == 7 || (unique && entry[0].as_str() == Some("i")))
+                                        && ms(started) >= budget_ms
+                                    {
+                                        break 'commit;
+                                    }
+                                }
+                                session.cursor += 1;
+                                session.commit_sub_cursor = 0;
+                                session.commit_batch_appended.clear();
+                                if (session.cursor & 7) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.shared_holder_to_key.clear();
+                            session.reg_stage = RegStage::SharedHolders;
+                            session.cursor = 0;
+                        }
+                        RegStage::SharedHolders => {
+                            while session.cursor < ext_rows.len() {
+                                let i = session.cursor;
+                                session.cursor += 1;
+                                let row = &ext_rows[i];
+                                if let Some(coa) = row.get("coa")
+                                    && coa["kind"].as_str() == Some("shared_particle")
+                                    && coa["is_holder"].as_bool() == Some(true)
+                                    && inst.exts[i].tag == OBJ
+                                    && let Some(key) = coa["key"].as_str()
+                                {
+                                    session.shared_holder_to_key.insert(inst.exts[i].data, key.to_owned());
+                                }
+                                if (session.cursor & 63) == 0 && ms(started) >= budget_ms {
+                                    break 'commit;
+                                }
+                            }
+                            session.phase = SessionPhase::CommitSemantics;
+                            session.cursor = 0;
+                            break;
                         }
                     }
-                    session.cursor += 1;
-                    session.commit_sub_cursor = 0;
-                    session.commit_batch_appended.clear();
-                    if (session.cursor & 7) == 0 && ms(started) >= budget_ms {
-                        break 'commit;
-                    }
                 }
-
-                let listen_lookup_id = cx.vm.string_ids("_listen_lookup").first().copied().unwrap_or(0);
-                let signal_procs_id = cx.vm.string_ids("_signal_procs").first().copied().unwrap_or(0);
-                for (idx, row) in rows("in_listen").iter().enumerate() {
-                    let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
-                    let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
-                    if session.listen_actions[idx].is_some_and(RuleAction::is_skip)
-                        || holder.tag != OBJ
-                        || listen_lookup_id == 0
-                    {
-                        continue;
-                    }
-                    apply_listen_merge(cx, holder.data, listen_lookup_id, inst.val(&row[1]), inst.val(&row[2]));
-                }
-                for (idx, row) in rows("in_sig_procs").iter().enumerate() {
-                    let at = row[0].as_u64().unwrap_or(u64::MAX) as usize;
-                    let holder = inst.exts.get(at).copied().unwrap_or_else(Val::null);
-                    if session.sig_proc_actions[idx].is_some_and(RuleAction::is_skip)
-                        || holder.tag != OBJ
-                        || signal_procs_id == 0
-                    {
-                        continue;
-                    }
-                    let target = inst.val(&row[1]);
-                    let pairs: Vec<(Val, Val)> = row[2]
-                        .as_array()
-                        .unwrap_or(&empty)
-                        .iter()
-                        .map(|p| (inst.val(&p[0]), inst.val(&p[1])))
-                        .collect();
-                    apply_sig_procs_merge(cx, holder.data, signal_procs_id, target, &pairs);
-                }
-                for (idx, row) in rows("in_globals").iter().enumerate() {
-                    let action = session.global_actions[idx];
-                    if action.is_some_and(RuleAction::is_skip) || (!rules.strict && action.is_none()) {
-                        continue;
-                    }
-                    if let Some(slot) = row[1].as_u64() {
-                        let v = inst.val(&row[2]);
-                        if let Some(cell) = f.world.globals.borrow().get(slot as usize).copied()
-                            && (cell.tag == 0 || cell == v)
-                        {
-                            set_global_tracked(cx, slot as usize, v);
-                        }
-                    }
-                }
-
-                session.shared_holder_to_key.clear();
-                for (i, row) in ext_rows.iter().enumerate() {
-                    if let Some(coa) = row.get("coa")
-                        && coa["kind"].as_str() == Some("shared_particle")
-                        && coa["is_holder"].as_bool() == Some(true)
-                        && inst.exts[i].tag == OBJ
-                        && let Some(key) = coa["key"].as_str()
-                    {
-                        session.shared_holder_to_key.insert(inst.exts[i].data, key.to_owned());
-                    }
-                }
-                session.phase = SessionPhase::CommitSemantics;
-                session.cursor = 0;
                 if ms(started) >= budget_ms {
                     break 'commit;
                 }
@@ -6966,7 +8017,7 @@ fn session_commit_inner(cx: &BridgeCx, handle: u32, budget_ms: f64) -> BridgeRes
                             }
                         }
                     }
-                    if (session.cursor & 127) == 0 && ms(started) >= budget_ms {
+                    if (session.cursor & 63) == 0 && ms(started) >= budget_ms {
                         break 'commit;
                     }
                 }

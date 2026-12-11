@@ -2115,4 +2115,37 @@ mod tests {
             assert!(matches!(task.frames[0].action, ResumeAction::PushConst(v) if v == Val::null()));
         });
     }
+
+    #[test]
+    fn delete_area_with_contents_view_releases_without_underflow() {
+        use super::*;
+        crate::runtime::with_test_vm(|vm| {
+            let before_underflows = super::super::refcount::underflows();
+            let area_class = vm
+                .world
+                .class_tags
+                .iter()
+                .position(|&tag| tag == 0x0b)
+                .expect("area class") as u32;
+            let area_id = vm.heap().alloc(area_class, &[]);
+            let area = Val::object(area_id);
+            let f = vm.standalone_frame(area, 0);
+
+            // Reading area.contents creates the area's live contents view with refcount 1 (unpinned).
+            let view = super::super::state::atom_contents(&f, area_id, 0x0b);
+            assert_eq!(view.tag, 0x28);
+            assert_eq!(vm.world.ref_counts.borrow().list(view.data), 1);
+            assert!(!vm.world.ref_counts.borrow().is_pinned(view.data));
+
+            // Keep a stored alias in a list to verify hard-delete scrubs it without underflow.
+            let holder_list = vm.lists().create(vec![view], false);
+            assert_eq!(vm.world.ref_counts.borrow().list(view.data), 2);
+
+            vm.delete_object(&f, area, 0).unwrap();
+            assert!(vm.lists().is_dead(view.data));
+            assert_eq!(vm.world.ref_counts.borrow().list(view.data), 0);
+            assert_eq!(vm.lists().items(holder_list), vec![Val::null()]);
+            assert_eq!(super::super::refcount::underflows(), before_underflows);
+        });
+    }
 }

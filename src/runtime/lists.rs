@@ -917,6 +917,21 @@ impl Lists<'_> {
         true
     }
 
+    /// True when any positional item or association key/value satisfies `pred`, without allocating.
+    pub(crate) fn any_entry(&self, id: u32, mut pred: impl FnMut(Val) -> bool) -> bool {
+        !self.all_entries(id, |v| !pred(v))
+    }
+
+    /// Visit each `(key, value)` association pair on `id` without allocating a temporary `Vec`.
+    pub(crate) fn for_each_assoc(&self, id: u32, mut visit: impl FnMut(Val, Val)) {
+        let assoc = self.assoc.borrow();
+        if let Some(tree) = assoc.get(id as usize) {
+            for (k, v) in tree.iter() {
+                visit(k, v);
+            }
+        }
+    }
+
     /// Visit physical positions and both sides of associations in bounded
     /// slices. A caller that interleaves writes must journal them and rescan.
     pub(crate) fn reference_page(

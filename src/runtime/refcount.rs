@@ -631,6 +631,7 @@ impl RefCounts {
             UNDERFLOWS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             let kind = if object { "object" } else { "/list" };
             let class = self.underflow_class(value);
+            let role = if crate::engine::handover::is_builder() { "builder" } else { "live" };
             let message = format!("[rustyond] reference count underflow {kind} id={} class={class}", value.data);
             if collector_mode() == CollectorMode::Guard { panic!("{message}"); }
             // An underflow means a store site skipped its barrier. Tests and strict
@@ -639,7 +640,35 @@ impl RefCounts {
             panic!("{message}");
             #[cfg(not(test))]
             {
+                let released = self.released(value);
+                let dead_holder = self.dead_holders[usize::from(object)].contains(value.data);
+                let pinned = !object && self.pinned.contains(&value.data);
+                let holders = self.holders_for(&[value]);
+                let dm_ctx = self.exec.upgrade().map(|exec| {
+                    let cur = exec.cur_proc.get();
+                    let stack = exec
+                        .call_stack
+                        .try_borrow()
+                        .map(|s| format!("{:?}", &s[s.len().saturating_sub(8)..]))
+                        .unwrap_or_else(|_| "<borrowed>".into());
+                    let trace = exec
+                        .trace
+                        .try_borrow()
+                        .map(|t| {
+                            t.iter()
+                                .rev()
+                                .take(8)
+                                .map(|tf| format!("p{}:f{}:L{}", tf.proc, tf.file, tf.line))
+                                .collect::<Vec<_>>()
+                                .join(" <- ")
+                        })
+                        .unwrap_or_else(|_| "<borrowed>".into());
+                    format!("cur_proc={cur} call_stack={stack} trace=[{trace}]")
+                }).unwrap_or_else(|| "exec=<dropped>".into());
                 eprintln!("{message}");
+                eprintln!(
+                    "[rustyond] underflow-diag role={role} released={released} dead_holder={dead_holder} pinned={pinned} holders={holders:?} {dm_ctx}"
+                );
                 if strict_underflow() {
                     crate::engine::report::fail(&[format!("[rustyond] strict game check failed: {message}")]);
                 }
@@ -2319,13 +2348,14 @@ impl<'a> Vm<'a> {
             let id = v.data;
             if v.tag == 0x28 {
                 let expired = {
-                    let vis = &self.world.contents.borrow().vis;
-                    !vis.expired.is_empty() && vis.expired.contains(&id)
+                    let contents = self.world.contents.borrow();
+                    (!contents.vis.expired.is_empty() && contents.vis.expired.contains(&id))
+                        || (!contents.expired_views.is_empty() && contents.expired_views.contains(&id))
                 };
                 if expired || self.ordinary_list(id) || self.detach_unheld_overlay(id) {
                     self.guard_release(&mut guard, &roots, v);
                     if expired {
-                        self.world.contents.borrow_mut().vis.expired.remove(&id);
+                        self.world.contents.borrow_mut().clear_expired_view(id);
                     }
                     ordinary_lists.push(id);
                     if ordinary_lists.len() >= list_batch_cap {
