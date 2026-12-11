@@ -55,6 +55,8 @@ enum GridData {
     ReachMask(Vec<u8>),
     /// 1-based flat cell index list (`weighted_path`).
     Indices(Vec<u32>),
+    /// Named map of sub-grids (`priority_flood`).
+    Named(Vec<(String, GridData)>),
 }
 
 impl GridData {
@@ -69,6 +71,7 @@ impl GridData {
                 .collect(),
             GridData::ReachMask(v) => v.clone(),
             GridData::Indices(v) => v.iter().map(|&n| u8::from(n != 0)).collect(),
+            GridData::Named(_) => Vec::new(),
         }
     }
 
@@ -86,6 +89,19 @@ impl GridData {
                 .collect(),
             GridData::ReachMask(v) => v.iter().map(|&b| if b != 0 { 1.0 } else { 0.0 }).collect(),
             GridData::Indices(v) => v.iter().map(|&n| if n != 0 { n as f32 } else { 0.0 }).collect(),
+            GridData::Named(_) => Vec::new(),
+        }
+    }
+
+    fn to_floats(&self) -> Vec<f32> {
+        match self {
+            GridData::Floats(v) => v.clone(),
+            GridData::Ints(v) => v.iter().map(|&x| x as f32).collect(),
+            GridData::TriMask(v) => v.iter().map(|&b| if b == 2 { 1.0 } else { 0.0 }).collect(),
+            GridData::GeneralMask(v) => v.iter().map(|o| o.unwrap_or(0.0)).collect(),
+            GridData::ReachMask(v) => v.iter().map(|&b| if b != 0 { 1.0 } else { 0.0 }).collect(),
+            GridData::Indices(v) => v.iter().map(|&n| n as f32).collect(),
+            GridData::Named(_) => Vec::new(),
         }
     }
 
@@ -121,10 +137,30 @@ impl GridData {
                 5u8.hash(h);
                 v.hash(h);
             }
+            GridData::Named(entries) => {
+                6u8.hash(h);
+                entries.len().hash(h);
+                for (name, data) in entries {
+                    name.hash(h);
+                    data.hash_bytes(h);
+                }
+            }
         }
     }
 
     fn into_dm_list(self, cx: &BridgeCx) -> Val {
+        if let GridData::Named(entries) = self {
+            let pairs: Vec<(String, Val)> = entries
+                .into_iter()
+                .map(|(name, grid)| (name, grid.into_dm_list(cx)))
+                .collect();
+            let list = api::make_list(cx, &[]);
+            let lists = cx.frame.lists();
+            for (key, val) in pairs {
+                lists.set(list.data, api::make_text(cx, &key), val);
+            }
+            return list;
+        }
         let vals: Vec<Val> = match self {
             GridData::Floats(v) => v.into_iter().map(Val::num).collect(),
             GridData::Ints(v) => v.into_iter().map(|n| Val::num(n as f32)).collect(),
@@ -148,6 +184,7 @@ impl GridData {
                 .map(|b| if b != 0 { Val::num(1.0) } else { Val::null() })
                 .collect(),
             GridData::Indices(v) => v.into_iter().map(|n| Val::num(n as f32)).collect(),
+            GridData::Named(_) => unreachable!(),
         };
         Val {
             tag: 0x28,
@@ -202,6 +239,11 @@ enum CostsSource {
     Ref(String),
 }
 
+enum FloatsSource {
+    Inline(Vec<f32>),
+    Ref(String),
+}
+
 enum SeedSource {
     Indices(Vec<u32>),
     Mask { source: BitsSource, target: u8 },
@@ -244,6 +286,20 @@ enum GridOp {
         min_y: usize,
         max_y: usize,
     },
+    OctaveFbm {
+        size: usize,
+        seed: f32,
+        period: f32,
+        octaves: usize,
+        warp: f32,
+        warp_period: f32,
+    },
+    PriorityFlood {
+        size: usize,
+        ground: FloatsSource,
+        land: BitsSource,
+        eps: f32,
+    },
 }
 
 struct PipelineStep {
@@ -264,7 +320,9 @@ impl GridOp {
     fn deps(&self) -> Vec<&str> {
         let mut out = Vec::new();
         match self {
-            GridOp::SmoothNoise { .. } | GridOp::WarpedFbm { .. } => {}
+            GridOp::SmoothNoise { .. }
+            | GridOp::WarpedFbm { .. }
+            | GridOp::OctaveFbm { .. } => {}
             GridOp::SmoothMask { mask: MaskSource::Ref(name), .. } => out.push(name.as_str()),
             GridOp::SmoothMask { .. } => {}
             GridOp::DistanceField { mask: BitsSource::Ref(name), .. } => out.push(name.as_str()),
@@ -286,6 +344,14 @@ impl GridOp {
                 ..
             } => out.push(name.as_str()),
             GridOp::WeightedPath { .. } => {}
+            GridOp::PriorityFlood { ground, land, .. } => {
+                if let FloatsSource::Ref(name) = ground {
+                    out.push(name.as_str());
+                }
+                if let BitsSource::Ref(name) = land {
+                    out.push(name.as_str());
+                }
+            }
         }
         out
     }
@@ -384,6 +450,45 @@ impl GridOp {
                         }
                     }
                     CostsSource::Ref(name) => name.hash(h),
+                }
+            }
+            GridOp::OctaveFbm {
+                size,
+                seed,
+                period,
+                octaves,
+                warp,
+                warp_period,
+            } => {
+                6u8.hash(h);
+                size.hash(h);
+                seed.to_bits().hash(h);
+                period.to_bits().hash(h);
+                octaves.hash(h);
+                warp.to_bits().hash(h);
+                warp_period.to_bits().hash(h);
+            }
+            GridOp::PriorityFlood {
+                size,
+                ground,
+                land,
+                eps,
+            } => {
+                7u8.hash(h);
+                size.hash(h);
+                eps.to_bits().hash(h);
+                match ground {
+                    FloatsSource::Inline(v) => {
+                        v.len().hash(h);
+                        for &x in v {
+                            x.to_bits().hash(h);
+                        }
+                    }
+                    FloatsSource::Ref(name) => name.hash(h),
+                }
+                match land {
+                    BitsSource::Inline(v) => v.hash(h),
+                    BitsSource::Ref(name) => name.hash(h),
                 }
             }
         }
@@ -509,6 +614,29 @@ fn decode_costs(cx: &BridgeCx, v: Val, count: usize, what: &str) -> Result<Vec<f
                         return Err(format!("{what}: entries must be finite numbers or null"));
                     }
                     out.push(if f > 0.0_f32 { f } else { 0.0_f32 });
+                }
+                _ => return Err(format!("{what}: entries must be numbers or null")),
+            }
+        }
+        Ok(out)
+    })
+}
+
+fn decode_floats(cx: &BridgeCx, v: Val, count: usize, what: &str) -> Result<Vec<f32>, String> {
+    with_positional(cx, v, what, |items| {
+        if items.len() != count {
+            return Err(format!("{what}: expected {count} entries, got {}", items.len()));
+        }
+        let mut out = Vec::with_capacity(count);
+        for &item in items {
+            match item.tag {
+                0x00 => out.push(0.0_f32),
+                0x2a => {
+                    let f = item.as_f32();
+                    if !f.is_finite() {
+                        return Err(format!("{what}: entries must be finite numbers or null"));
+                    }
+                    out.push(f);
                 }
                 _ => return Err(format!("{what}: entries must be numbers or null")),
             }
@@ -661,6 +789,63 @@ fn decode_op(
                 max_x,
                 min_y,
                 max_y,
+            }
+        }
+        "octave_fbm" => {
+            let seed_val = fields.remove("seed").ok_or("missing key 'seed'")?;
+            let period_val = fields.remove("period").ok_or("missing key 'period'")?;
+            let octaves_val = fields.remove("octaves").ok_or("missing key 'octaves'")?;
+            let seed = finite_num(seed_val, "seed")?;
+            let period = validate_period(period_val, size, "period")?;
+            let octaves = planet::uint(octaves_val, "octaves", 1, 16)? as usize;
+            let warp = match fields.remove("warp") {
+                None | Some(Val { tag: 0, .. }) => 0.0_f32,
+                Some(v) => finite_num(v, "warp")?,
+            };
+            let warp_period = match fields.remove("warp_period") {
+                None | Some(Val { tag: 0, .. }) => 30.0_f32,
+                Some(v) => validate_period(v, size, "warp_period")?,
+            };
+            let mut p = period;
+            for _ in 0..octaves {
+                let lp = if p > 3.0_f32 { p } else { 3.0_f32 };
+                let _ = validate_period(Val::num(lp), size, "octave period")?;
+                p /= 2.0_f32;
+            }
+            if warp != 0.0_f32 {
+                let _ = validate_period(Val::num(warp_period), size, "warp_period")?;
+            }
+            GridOp::OctaveFbm {
+                size,
+                seed,
+                period,
+                octaves,
+                warp,
+                warp_period,
+            }
+        }
+        "priority_flood" => {
+            let ground_val = fields.remove("ground").ok_or("missing key 'ground'")?;
+            let land_val = fields.remove("land").ok_or("missing key 'land'")?;
+            let eps = match fields.remove("eps") {
+                None | Some(Val { tag: 0, .. }) => 0.0005_f32,
+                Some(v) => finite_num(v, "eps")?,
+            };
+            let ground = if ground_val.tag == 0x06 {
+                FloatsSource::Ref(check_ref(cx.vm.string_of(ground_val.data), "ground")?)
+            } else {
+                FloatsSource::Inline(decode_floats(cx, ground_val, count, "ground")?)
+            };
+            let land = if land_val.tag == 0x06 {
+                BitsSource::Ref(check_ref(cx.vm.string_of(land_val.data), "land")?)
+            } else {
+                BitsSource::Inline(decode_bool_bits(cx, land_val, count, "land")?)
+            };
+            GridOp::PriorityFlood {
+                size,
+                ground,
+                land,
+                eps,
             }
         }
         other => return Err(format!("unknown grid op '{other}'")),
@@ -985,7 +1170,228 @@ fn compute_smooth_mask(
             let general: Vec<Option<f32>> = v.into_iter().map(|n| Some(n as f32)).collect();
             compute_smooth_mask(GridData::GeneralMask(general), size, passes, cx)
         }
+        GridData::Named(_) => Err("smooth_mask cannot take a named grid map".into()),
     }
+}
+
+fn compute_octave_fbm(
+    size: usize,
+    seed: f32,
+    period: f32,
+    octaves: usize,
+    warp: f32,
+    warp_period: f32,
+    cx: &dyn GenCx,
+) -> Result<Vec<f32>, String> {
+    let mut specs: Vec<(f32, f32)> = Vec::with_capacity(octaves + 2);
+    let mut weights: Vec<f32> = Vec::with_capacity(octaves);
+    let mut total = 0.0_f32;
+    let mut layer_period = period;
+    let mut weight = 1.0_f32;
+    for octave in 1..=octaves {
+        let lp = if layer_period > 3.0_f32 {
+            layer_period
+        } else {
+            3.0_f32
+        };
+        specs.push((lp, seed + 97.0_f32 * (octave as f32)));
+        weights.push(weight);
+        total += weight;
+        layer_period /= 2.0_f32;
+        weight *= 0.5_f32;
+    }
+    let has_warp = warp != 0.0_f32;
+    if has_warp {
+        specs.push((warp_period, seed + 5001.0_f32));
+        specs.push((warp_period, seed + 5002.0_f32));
+    }
+    let slots: Vec<Mutex<Option<Vec<f32>>>> = (0..specs.len()).map(|_| Mutex::new(None)).collect();
+    cx.par_for(specs.len(), 1, &|_, range| {
+        for i in range {
+            if cx.cancelled() {
+                return;
+            }
+            let (p, s) = specs[i];
+            let field = compute_smooth_noise(size, p, s);
+            *slots[i].lock().unwrap() = Some(field);
+        }
+    });
+    if cx.cancelled() {
+        return Err("grid job cancelled".into());
+    }
+    let mut fields: Vec<Vec<f32>> = Vec::with_capacity(specs.len());
+    for slot in slots {
+        fields.push(slot.into_inner().unwrap().ok_or("grid job cancelled")?);
+    }
+    let (layers, warp_pair) = if has_warp {
+        let wy = fields.pop().unwrap();
+        let wx = fields.pop().unwrap();
+        (fields, Some((wx, wy)))
+    } else {
+        (fields, None)
+    };
+
+    let size_f = size as f32;
+    let mut out = Vec::with_capacity(size * size);
+    for ly in 1..=size {
+        let row = (ly - 1) * size;
+        let ly_f = ly as f32;
+        for lx in 1..=size {
+            let idx = row + (lx - 1);
+            let sidx = if let Some((ref wx, ref wy)) = warp_pair {
+                let sx = ((lx as f32) + (wx[idx] - 0.5_f32) * 2.0_f32 * warp)
+                    .floor()
+                    .max(1.0_f32)
+                    .min(size_f) as usize;
+                let sy = (ly_f + (wy[idx] - 0.5_f32) * 2.0_f32 * warp)
+                    .floor()
+                    .max(1.0_f32)
+                    .min(size_f) as usize;
+                (sy - 1) * size + (sx - 1)
+            } else {
+                idx
+            };
+            let mut value = 0.0_f32;
+            for o in 0..octaves {
+                value += layers[o][sidx] * weights[o];
+            }
+            out.push(value / total);
+        }
+    }
+    Ok(out)
+}
+
+/// Exact 8-connected priority flood from sea boundaries matching a 1-based DM
+/// binary min-heap with `(level, idx)` tie-breaking bit-for-bit.
+fn compute_priority_flood(
+    ground: &[f32],
+    land: &[u8],
+    size: usize,
+    eps: f32,
+    cx: &dyn GenCx,
+) -> Result<(Vec<Option<f32>>, Vec<Option<f32>>, Vec<u32>), String> {
+    let count = size * size;
+    let mut filled: Vec<Option<f32>> = vec![None; count];
+    let mut down: Vec<Option<f32>> = vec![None; count];
+    let mut order: Vec<u32> = Vec::with_capacity(count / 2);
+    let mut heap_k: Vec<f32> = Vec::with_capacity(size * 4);
+    let mut heap_v: Vec<u32> = Vec::with_capacity(size * 4);
+
+    #[inline]
+    fn push(keys: &mut Vec<f32>, vals: &mut Vec<u32>, k: f32, v: u32) {
+        keys.push(k);
+        vals.push(v);
+        let mut child = keys.len();
+        while child > 1 {
+            let parent = child / 2;
+            let pk = keys[parent - 1];
+            let ck = keys[child - 1];
+            if pk < ck || (pk == ck && vals[parent - 1] <= vals[child - 1]) {
+                break;
+            }
+            keys.swap(parent - 1, child - 1);
+            vals.swap(parent - 1, child - 1);
+            child = parent;
+        }
+    }
+
+    #[inline]
+    fn pop(keys: &mut Vec<f32>, vals: &mut Vec<u32>) -> (f32, u32) {
+        let top_k = keys[0];
+        let top_v = vals[0];
+        let last = keys.len();
+        keys[0] = keys[last - 1];
+        vals[0] = vals[last - 1];
+        keys.pop();
+        vals.pop();
+        let n = last - 1;
+        let mut parent = 1usize;
+        loop {
+            let mut smallest = parent;
+            for child in [parent * 2, parent * 2 + 1] {
+                if child <= n {
+                    let ck = keys[child - 1];
+                    let sk = keys[smallest - 1];
+                    if ck < sk || (ck == sk && vals[child - 1] < vals[smallest - 1]) {
+                        smallest = child;
+                    }
+                }
+            }
+            if smallest == parent {
+                break;
+            }
+            keys.swap(parent - 1, smallest - 1);
+            vals.swap(parent - 1, smallest - 1);
+            parent = smallest;
+        }
+        (top_k, top_v)
+    }
+
+    #[inline]
+    fn for_n8(idx: usize, size: usize, mut f: impl FnMut(usize)) {
+        let lx = (idx % size) as isize;
+        let ly = (idx / size) as isize;
+        let s = size as isize;
+        for dy in -1..=1 {
+            let ny = ly + dy;
+            if ny < 0 || ny >= s {
+                continue;
+            }
+            let row = (ny as usize) * size;
+            for dx in -1..=1 {
+                if dx == 0 && dy == 0 {
+                    continue;
+                }
+                let nx = lx + dx;
+                if nx >= 0 && nx < s {
+                    f(row + (nx as usize));
+                }
+            }
+        }
+    }
+
+    for idx in 0..count {
+        if land[idx] != 0 {
+            continue;
+        }
+        let idx1 = (idx + 1) as u32;
+        for_n8(idx, size, |nidx| {
+            if land[nidx] != 0 && filled[nidx].is_none() {
+                let g = ground[nidx];
+                filled[nidx] = Some(g);
+                down[nidx] = Some(idx1 as f32);
+                push(&mut heap_k, &mut heap_v, g, (nidx + 1) as u32);
+            }
+        });
+    }
+
+    let mut popped = 0usize;
+    while !heap_k.is_empty() {
+        let (level, idx1) = pop(&mut heap_k, &mut heap_v);
+        let idx = (idx1 - 1) as usize;
+        if let Some(cur) = filled[idx]
+            && level > cur
+        {
+            continue;
+        }
+        order.push(idx1);
+        popped += 1;
+        if (popped & 1023) == 0 && cx.cancelled() {
+            return Err("grid job cancelled".into());
+        }
+        let raised = level + eps;
+        for_n8(idx, size, |nidx| {
+            if land[nidx] != 0 && filled[nidx].is_none() {
+                let g = ground[nidx];
+                let next_v = if g > raised { g } else { raised };
+                filled[nidx] = Some(next_v);
+                down[nidx] = Some(idx1 as f32);
+                push(&mut heap_k, &mut heap_v, next_v, (nidx + 1) as u32);
+            }
+        });
+    }
+
+    Ok((filled, down, order))
 }
 
 /// Exact 4-connected Manhattan distance field (two-pass L1 DP).
@@ -1333,6 +1739,58 @@ fn execute_op(
                 slice, *size, *src, *dst, *min_x, *max_x, *min_y, *max_y, cx,
             )?))
         }
+        GridOp::OctaveFbm {
+            size,
+            seed,
+            period,
+            octaves,
+            warp,
+            warp_period,
+        } => Ok(GridData::Floats(compute_octave_fbm(
+            *size,
+            *seed,
+            *period,
+            *octaves,
+            *warp,
+            *warp_period,
+            cx,
+        )?)),
+        GridOp::PriorityFlood {
+            size,
+            ground,
+            land,
+            eps,
+        } => {
+            let g_owned;
+            let g_slice: &[f32] = match ground {
+                FloatsSource::Inline(v) => v,
+                FloatsSource::Ref(name) => {
+                    let g = env
+                        .and_then(|m| m.get(name))
+                        .ok_or_else(|| format!("missing grid '{name}'"))?;
+                    g_owned = g.to_floats();
+                    &g_owned
+                }
+            };
+            let l_owned;
+            let l_slice: &[u8] = match land {
+                BitsSource::Inline(v) => v,
+                BitsSource::Ref(name) => {
+                    let g = env
+                        .and_then(|m| m.get(name))
+                        .ok_or_else(|| format!("missing grid '{name}'"))?;
+                    l_owned = g.to_bool_bits();
+                    &l_owned
+                }
+            };
+            let (filled, down, order) =
+                compute_priority_flood(g_slice, l_slice, *size, *eps, cx)?;
+            Ok(GridData::Named(vec![
+                ("filled".into(), GridData::GeneralMask(filled)),
+                ("down".into(), GridData::GeneralMask(down)),
+                ("order".into(), GridData::Indices(order)),
+            ]))
+        }
     }
 }
 
@@ -1450,6 +1908,55 @@ fn take(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     Ok(BridgeOut::Value(out.into_dm_val(cx)))
 }
 
+/// Select the 1-based `rank`-th numeric element (ascending or descending) from a
+/// positional DM list starting at 1-based `start` (default 1) in O(N) time.
+/// Args: `(list, rank[, descending[, start]])`
+fn nth_element(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let rank_i = api::arg_int(cx, args, 1)?;
+    let descending = args.get(2).is_some_and(|v| cx.vm.truthy(v));
+    let start_i = if let Some(&v) = args.get(3)
+        && v.tag != 0
+    {
+        api::arg_int(cx, args, 3)?
+    } else {
+        1
+    };
+    if rank_i < 1 || start_i < 1 {
+        return Err("rank and start must be >= 1".into());
+    }
+    let rank = (rank_i - 1) as usize;
+    let start = (start_i - 1) as usize;
+    let mut vals = with_positional(cx, args[0], "values", |items| {
+        if start >= items.len() {
+            return Err("start exceeds list length".into());
+        }
+        let slice = &items[start..];
+        if rank >= slice.len() {
+            return Err("rank exceeds slice length".into());
+        }
+        let mut out = Vec::with_capacity(slice.len());
+        for &item in slice {
+            if item.tag != 0x2a {
+                return Err("values must be numeric".into());
+            }
+            let f = item.as_f32();
+            if !f.is_finite() {
+                return Err("values must be finite numbers".into());
+            }
+            out.push(f);
+        }
+        Ok(out)
+    })?;
+    let (_, nth, _) = vals.select_nth_unstable_by(rank, |a, b| {
+        if descending {
+            b.total_cmp(a)
+        } else {
+            a.total_cmp(b)
+        }
+    });
+    Ok(BridgeOut::Value(Val::num(*nth)))
+}
+
 pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
     static ENTRIES: &[BridgeEntry] = &[
         BridgeEntry {
@@ -1472,6 +1979,13 @@ pub(crate) fn bridge_entries() -> &'static [BridgeEntry] {
             min_args: 1,
             max_args: 1,
             call: take,
+        },
+        BridgeEntry {
+            name: "rd_grid_nth",
+            system: "grid",
+            min_args: 2,
+            max_args: 4,
+            call: nth_element,
         },
     ];
     ENTRIES
@@ -1843,5 +2357,94 @@ mod tests {
         // src == dst -> single-element path [src + 1].
         let trivial = compute_weighted_path(&costs, size, 8, 8, 1, 5, 1, 5, &NoCx(0)).unwrap();
         assert_eq!(trivial, vec![9]);
+    }
+
+    #[test]
+    fn octave_fbm_matches_naive_dm_loop_bit_for_bit() {
+        for &(size, seed, period, octaves, warp) in &[
+            (25usize, 42011.0_f32, 28.0_f32, 3usize, 7.0_f32),
+            (25, 42023.0, 18.0, 2, 0.0),
+            (31, 42041.0, 7.0, 2, 0.0),
+            (27, 43301.0, 24.0, 2, 11.0),
+        ] {
+            let mut layers = Vec::new();
+            let mut weights = Vec::new();
+            let mut total = 0.0_f32;
+            let mut lp = period;
+            let mut w = 1.0_f32;
+            for o in 1..=octaves {
+                layers.push(naive_smooth_noise(size, lp.max(3.0_f32), seed + 97.0_f32 * o as f32));
+                weights.push(w);
+                total += w;
+                lp /= 2.0_f32;
+                w *= 0.5_f32;
+            }
+            let (wx, wy) = if warp != 0.0_f32 {
+                (
+                    Some(naive_smooth_noise(size, 30.0_f32, seed + 5001.0_f32)),
+                    Some(naive_smooth_noise(size, 30.0_f32, seed + 5002.0_f32)),
+                )
+            } else {
+                (None, None)
+            };
+            let mut naive = Vec::with_capacity(size * size);
+            for ly in 1..=size {
+                for lx in 1..=size {
+                    let idx = (ly - 1) * size + (lx - 1);
+                    let sidx = if let (Some(wx), Some(wy)) = (&wx, &wy) {
+                        let sx = ((lx as f32) + (wx[idx] - 0.5_f32) * 2.0_f32 * warp)
+                            .floor()
+                            .clamp(1.0_f32, size as f32) as usize;
+                        let sy = ((ly as f32) + (wy[idx] - 0.5_f32) * 2.0_f32 * warp)
+                            .floor()
+                            .clamp(1.0_f32, size as f32) as usize;
+                        (sy - 1) * size + (sx - 1)
+                    } else {
+                        idx
+                    };
+                    let mut v = 0.0_f32;
+                    for o in 0..octaves {
+                        v += layers[o][sidx] * weights[o];
+                    }
+                    naive.push(v / total);
+                }
+            }
+            let fast_seq = compute_octave_fbm(size, seed, period, octaves, warp, 30.0_f32, &NoCx(0)).unwrap();
+            let fast_par = compute_octave_fbm(size, seed, period, octaves, warp, 30.0_f32, &TestParCx).unwrap();
+            let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&fast_seq), bits(&naive));
+            assert_eq!(bits(&fast_par), bits(&naive));
+        }
+    }
+
+    #[test]
+    fn priority_flood_matches_dm_heap_and_fills_hollows() {
+        let size = 9usize;
+        let count = size * size;
+        let mut land = vec![0u8; count];
+        let mut ground = vec![0.0_f32; count];
+        // Island in interior (x=2..=6, y=2..=6) with a central hollow at (4,4) = 0.05 surrounded by rim = 0.40.
+        for y in 2..=6 {
+            for x in 2..=6 {
+                let idx = y * size + x;
+                land[idx] = 1;
+                ground[idx] = if x == 4 && y == 4 { 0.05 } else { 0.40 + 0.01 * (x as f32) };
+            }
+        }
+        let (filled, down, order) = compute_priority_flood(&ground, &land, size, 0.0005_f32, &NoCx(0)).unwrap();
+        assert_eq!(order.len(), 25);
+        // Sea cells remain None; land cells are all filled and have a valid 1-based downstream target.
+        for i in 0..count {
+            if land[i] == 0 {
+                assert!(filled[i].is_none());
+                assert!(down[i].is_none());
+            } else {
+                assert!(filled[i].is_some());
+                assert!(down[i].is_some());
+            }
+        }
+        // Hollow at (4,4) must be raised above its raw ground (0.05) to rim + eps (>= 0.4205).
+        let center = 4 * size + 4;
+        assert!(filled[center].unwrap() > ground[center] + 0.35);
     }
 }

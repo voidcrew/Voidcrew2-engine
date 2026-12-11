@@ -246,6 +246,12 @@ fn check_probe(
             }
             continue;
         }
+        if key == "alpha" {
+            if v.tag == 0x2a && v == default("alpha") {
+                continue;
+            }
+            return Err("unsupported probe value for self.alpha".into());
+        }
         image_var(&key)?;
         let valid = match key.as_str() {
             "flags_1" => v.tag == 0x2a && v.as_f32() as u32 & 32 != 0,
@@ -331,6 +337,16 @@ fn check_probe(
         // and exact write sites. Also reject unrelated stores carrying those labels.
         let allowed = match effect.as_str() {
             "temporary list" => target == "/list (new)",
+            "temporary mutable_appearance" => {
+                static_overlay.is_some()
+                    && (target == "/mutable_appearance"
+                        || target.starts_with("/mutable_appearance/"))
+            }
+            "overlay stats" => {
+                static_overlay.is_some()
+                    && target == "/list"
+                    && caller == "/atom/proc/add_overlay"
+            }
             "native smoothing queue" => {
                 caller == "/datum/controller/subsystem/icon_smooth/proc/add_to_queue"
                     && (target == "/list"
@@ -1113,6 +1129,199 @@ mod tests {
                     vm.appearance_field(items[0], vm.alloc_name("plane")),
                     Val::num(-32767.)
                 );
+            },
+        );
+    }
+
+    #[test]
+    fn static_overlay_probe_accepts_add_overlay_and_class_default_alpha() {
+        use crate::runtime::{TestClassDefault, WORLD, with_custom_classes_vm};
+        use std::rc::Rc;
+
+        with_custom_classes_vm(
+            &[
+                ("/turf/open", "/turf"),
+                ("/turf/open/tidal_sea_test", "/turf/open"),
+                ("/turf/open/openspace", "/turf/open"),
+                ("/turf/open/openspace/tidal_water_test", "/turf/open/openspace"),
+                ("/datum/gas_mixture", "/datum"),
+                ("/datum/gas_mixture/immutable", "/datum/gas_mixture"),
+                ("/datum/gas_mixture/immutable/planetary", "/datum/gas_mixture/immutable"),
+                ("/datum/gas_mixture/immutable/planetary/shared_turf", "/datum/gas_mixture/immutable/planetary"),
+                ("/datum/controller", "/datum"),
+                ("/image", "/datum"),
+                ("/mutable_appearance", "/image"),
+            ],
+            &[
+                ("/turf/open/tidal_sea_test", "icon_state", TestClassDefault::Text("water")),
+                ("/turf/open/tidal_sea_test", "alpha", TestClassDefault::Num(165.)),
+                ("/turf/open/tidal_sea_test", "planetary_atmos", TestClassDefault::Num(1.)),
+                ("/turf/open/tidal_sea_test", "initial_gas_mix", TestClassDefault::Text("o2=21")),
+                ("/turf/open/openspace/tidal_water_test", "icon_state", TestClassDefault::Text("pure_open")),
+                ("/turf/open/openspace/tidal_water_test", "planetary_atmos", TestClassDefault::Num(1.)),
+                ("/turf/open/openspace/tidal_water_test", "initial_gas_mix", TestClassDefault::Text("o2=21")),
+                ("/mutable_appearance", "plane", TestClassDefault::Num(-32767.)),
+                ("/mutable_appearance", "alpha", TestClassDefault::Num(255.)),
+            ],
+            |vm| {
+                let class = |path: &str| vm.text_to_path(path).data;
+                let sea_path = vm.text_to_path("/turf/open/tidal_sea_test");
+                let water_path = vm.text_to_path("/turf/open/openspace/tidal_water_test");
+                let shared_air = vm.heap().alloc(class("/datum/gas_mixture/immutable/planetary/shared_turf"), &[]);
+                let planet_air = vm.heap().alloc(class("/datum/gas_mixture/immutable/planetary"), &[]);
+                let ctrl = class("/datum/controller");
+                let glob = vm.heap().alloc(ctrl, &[]);
+                let ssair = vm.heap().alloc(ctrl, &[]);
+                let gas_val = Val { tag: 6, data: vm.alloc_name("o2=21") };
+                let shared_map = vm.lists().create(vec![], false);
+                vm.lists().set(shared_map, gas_val, Val::object(shared_air));
+                let planet_map = vm.lists().create(vec![], false);
+                vm.lists().set(planet_map, gas_val, Val::object(planet_air));
+                vm.heap().set(glob, vm.alloc_name("planetary_shared_turf_air"), Val { tag: 0x28, data: shared_map });
+                vm.heap().set(ssair, vm.alloc_name("planetary"), Val { tag: 0x28, data: planet_map });
+                let ma_class = class("/mutable_appearance");
+                let default_area = vm.heap().alloc(vm.world.default_area, &[]);
+                {
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let tiles = Rc::new(crate::engine::tiles::TileMap::new(
+                        vm.type_field,
+                        vm.density_id,
+                        vm.opacity_id,
+                        vec![],
+                        world.ref_counts.clone(),
+                        world.next_object_creation.clone(),
+                    ));
+                    tiles.resize_xy(2, 2);
+                    tiles.grow_z(1, crate::engine::tiles::Proto {
+                        class: world.default_turf,
+                        area: default_area,
+                    });
+                    world.tiles = Some(tiles.clone());
+                    world.bindings = tiles.bindings.clone();
+                    let grid = world.grid.get_mut();
+                    grid.dimensions = (2, 2, 1);
+                    grid.positions.tiles = Some(tiles.clone());
+                    grid.turfs.clear();
+                    world.contents.get_mut().tiles = Some(tiles);
+                }
+                for (name, id) in [("GLOB", glob), ("SSair", ssair)] {
+                    let name_id = vm.alloc_name(name);
+                    let world = Rc::get_mut(&mut vm.world).unwrap();
+                    let slot = {
+                        let mut globals = world.globals.borrow_mut();
+                        let slot = globals.len();
+                        globals.push(Val::object(id));
+                        slot
+                    };
+                    world.global_vars.entries.push((name_id, slot, 0));
+                    world.global_vars.entries.sort_by_key(|e| e.0);
+                }
+
+                let _binding = vm.exec.bind_world(&vm.world);
+                let frame = vm.standalone_frame(WORLD, 0);
+                let cx = BridgeCx { vm, frame: &frame, depth: 0, func: "rd_class_certify" };
+
+                // 1. self.alpha matching compiled class default (165) certifies; differing (200) is rejected.
+                let try_alpha = |alpha_val: f32| -> Result<(), String> {
+                    let row = api::make_assoc(
+                        &cx,
+                        &[
+                            ("flags_1", Val::num(32.)),
+                            ("baseturfs", sea_path),
+                            ("air", Val::object(shared_air)),
+                            ("planetary_atmos", Val::num(1.)),
+                            ("alpha", Val::num(alpha_val)),
+                        ],
+                    );
+                    let probe = api::make_assoc(
+                        &cx,
+                        &[
+                            ("type", api::make_text(&cx, "/turf/open/tidal_sea_test")),
+                            ("requested", Val::num(2.)),
+                            ("completed", Val::num(2.)),
+                            ("row", row),
+                            ("observed", api::make_list(&cx, &[])),
+                            ("reasons", api::make_list(&cx, &[])),
+                            ("other", api::make_list(&cx, &[])),
+                            ("verdict", api::make_text(&cx, "image")),
+                        ],
+                    );
+                    let claim = api::make_assoc(&cx, &[("evidence", api::make_text(&cx, "probe")), ("probe", probe)]);
+                    let BridgeOut::Value(out) = certify(&cx, &[sea_path, claim]).unwrap() else { panic!() };
+                    if out == Val::num(1.) { Ok(()) } else { Err(vm.string_of(out.data)) }
+                };
+                assert!(try_alpha(200.).unwrap_err().contains("self.alpha"));
+                assert_eq!(try_alpha(165.), Ok(()));
+
+                // 2. static_overlay probe accepts temporary /mutable_appearance and /atom/proc/add_overlay stats writes,
+                //    but rejects them when static_overlay is absent or when caller/target differs.
+                let ma_id = vm.heap().alloc(
+                    ma_class,
+                    &[
+                        (vm.alloc_name("icon_state"), api::make_text(&cx, "water")),
+                        (vm.alloc_name("plane"), Val::num(-32767.)),
+                        (vm.alloc_name("alpha"), Val::num(110.)),
+                    ],
+                );
+                let good_ma = Val::object(ma_id);
+                let good_app = vm.read_appearance(&frame, good_ma);
+                let mk_other_site = |target: &str, member: &str, caller: &str, effect: &str| {
+                    let site = api::make_list(
+                        &cx,
+                        &[
+                            api::make_text(&cx, target),
+                            api::make_text(&cx, member),
+                            api::make_text(&cx, caller),
+                            Val::num(86.),
+                        ],
+                    );
+                    api::make_assoc(&cx, &[("site", site), ("effect", api::make_text(&cx, effect))])
+                };
+                let ok_sites = api::make_list(
+                    &cx,
+                    &[
+                        mk_other_site("/mutable_appearance", "alpha", "/proc/mutable_appearance", "temporary mutable_appearance"),
+                        mk_other_site("/list", "list", "/atom/proc/add_overlay", "overlay stats"),
+                    ],
+                );
+                let bad_sites = api::make_list(
+                    &cx,
+                    &[mk_other_site("/list", "list", "/turf/open/Initialize", "overlay stats")],
+                );
+                let run_water = |with_overlay: bool, other: Val| -> Result<(), String> {
+                    let mut row_fields = vec![
+                        ("flags_1", Val::num(32.)),
+                        ("baseturfs", water_path),
+                        ("air", Val::object(shared_air)),
+                        ("planetary_atmos", Val::num(1.)),
+                    ];
+                    if with_overlay {
+                        row_fields.push(("overlays", api::make_list(&cx, &[good_app])));
+                    }
+                    let probe = api::make_assoc(
+                        &cx,
+                        &[
+                            ("type", api::make_text(&cx, "/turf/open/openspace/tidal_water_test")),
+                            ("requested", Val::num(2.)),
+                            ("completed", Val::num(2.)),
+                            ("row", api::make_assoc(&cx, &row_fields)),
+                            ("observed", api::make_list(&cx, &[])),
+                            ("reasons", api::make_list(&cx, &[])),
+                            ("other", other),
+                            ("verdict", api::make_text(&cx, "image")),
+                        ],
+                    );
+                    let mut claim_fields = vec![("evidence", api::make_text(&cx, "probe")), ("probe", probe)];
+                    if with_overlay {
+                        claim_fields.push(("static_overlay", good_ma));
+                    }
+                    let claim = api::make_assoc(&cx, &claim_fields);
+                    let BridgeOut::Value(out) = certify(&cx, &[water_path, claim]).unwrap() else { panic!() };
+                    if out == Val::num(1.) { Ok(()) } else { Err(vm.string_of(out.data)) }
+                };
+                assert!(run_water(false, ok_sites).is_err(), "overlay stats must be rejected without static_overlay");
+                assert!(run_water(true, bad_sites).is_err(), "mismatched caller must be rejected");
+                assert_eq!(run_water(true, ok_sites), Ok(()));
             },
         );
     }
