@@ -733,7 +733,7 @@ impl Lists<'_> {
         self.with_positions(id, <[Val]>::to_vec)
     }
 
-    pub(super) fn last_position(&self, id: u32, value: Val) -> Option<usize> {
+    pub(crate) fn last_position(&self, id: u32, value: Val) -> Option<usize> {
         if self.assoc_only.borrow().contains(id) {
             if value.tag == 0x2A && value.as_f32().is_nan() {
                 return None;
@@ -1740,15 +1740,30 @@ impl Lists<'_> {
     pub(crate) fn cut(&self, id: u32, range: std::ops::Range<usize>) {
         vm_count!(list_cut);
         if let Some(p) = self.region_profile { p.list(id, true, "list.cut"); }
-        self.touch(id);
+        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync") && !self.is_alist(id);
+        if inc_sync {
+            probe::list(id);
+            self.taint_native_adj(id);
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+        } else {
+            self.touch(id);
+        }
+        let watched = inc_sync && self.watches_cleanup_list(id);
         if self.assoc.borrow().get(id as usize).is_none_or(Assoc::is_empty) {
+            let mut removed_pairs: smallvec::SmallVec<[(Val, Val); 4]> = smallvec::SmallVec::new();
             if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
                 let range = range.start.min(items.len())..range.end.min(items.len());
                 for &item in &items[range.clone()] {
                     counted::track_remove(self.counts, item);
+                    if watched {
+                        removed_pairs.push((item, Val::null()));
+                    }
                 }
                 self.pos_index_remove_slice(id, &items[range.clone()]);
                 items.drain(range);
+            }
+            if watched && !removed_pairs.is_empty() {
+                self.maybe_dirty_cleanup_after_removal(id, &removed_pairs);
             }
             return;
         }
@@ -1762,7 +1777,14 @@ impl Lists<'_> {
             items.drain(range).collect()
         };
         self.pos_index_remove_slice(id, &removed);
-        self.forget(id, &removed);
+        if watched {
+            let pairs = self.forget_returning(id, &removed);
+            if !pairs.is_empty() {
+                self.maybe_dirty_cleanup_after_removal(id, &pairs);
+            }
+        } else {
+            self.forget(id, &removed);
+        }
     }
 
     /// Batch the ordinary-list last-occurrence removals without repeated shifts.
@@ -1945,6 +1967,11 @@ impl Lists<'_> {
         true
     }
 
+    fn watches_cleanup_list(&self, id: u32) -> bool {
+        let counts = self.counts.borrow();
+        counts.cleanup.as_ref().is_some_and(|j| j.watches_list(id))
+    }
+
     /// Notify `cleanup::Journal` only if any removed `(key, value)` entry could hold
     /// a tile reference or an aliased/non-trivial sublist. Dead tile-free sublists
     /// (such as `_signal_procs[movable]` tables) are pruned from `journal.lists`.
@@ -1952,8 +1979,8 @@ impl Lists<'_> {
         let cleanup = {
             let counts = self.counts.borrow();
             match &counts.cleanup {
-                Some(j) => j.clone(),
-                None => return,
+                Some(j) if j.watches_list(id) => j.clone(),
+                _ => return,
             }
         };
         let mut dead_sublists: smallvec::SmallVec<[u32; 4]> = smallvec::SmallVec::new();
@@ -2026,11 +2053,23 @@ impl Lists<'_> {
     /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).
     pub(crate) fn clear(&self, id: u32) {
         if let Some(p) = self.region_profile { p.list(id, true, "list.clear"); }
-        self.touch(id);
+        let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
+        if inc_sync {
+            probe::list(id);
+            self.taint_native_adj(id);
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+        } else {
+            self.touch(id);
+        }
+        let watched = inc_sync && self.watches_cleanup_list(id);
+        let mut removed_pairs: Vec<(Val, Val)> = Vec::new();
         self.drop_pos_index(id);
         if let Some(items) = self.items.borrow_mut().get_mut(id as usize) {
             for &item in items.iter() {
                 counted::track_remove(self.counts, item);
+                if watched {
+                    removed_pairs.push((item, Val::null()));
+                }
             }
             items.clear();
         }
@@ -2039,11 +2078,17 @@ impl Lists<'_> {
             for (key, value) in assoc.iter() {
                 if alist { counted::track_remove(self.counts, key); }
                 counted::track_remove(self.counts, value);
+                if watched {
+                    removed_pairs.push((key, value));
+                }
             }
             *assoc = Assoc::default();
         }
         if !alist {
             self.assoc_only.borrow_mut().insert(id);
+        }
+        if watched && !removed_pairs.is_empty() {
+            self.maybe_dirty_cleanup_after_removal(id, &removed_pairs);
         }
     }
 

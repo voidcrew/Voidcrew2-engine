@@ -36,6 +36,9 @@ const SAFE_MOVABLE_SIGNAL_ELEMENTS: &[&str] = &[
     "/datum/element/openspace_item_click_handler",
     "/datum/element/update_icon_blocker",
     "/datum/element/update_icon_updates_onmob",
+    "/datum/element/slapcrafting",
+    "/datum/element/can_barricade",
+    "/datum/element/climbable",
 ];
 
 const FORBIDDEN_FIELDS: &[&str] = &[

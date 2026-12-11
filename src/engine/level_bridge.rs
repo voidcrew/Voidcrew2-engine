@@ -19,6 +19,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_level_release_begin", 7, release_begin),
         entry("rd_level_release_checked_begin", 7, session::checked_begin),
         entry("rd_cleanup_sync", 0, cleanup::sync),
+        entry("rd_clear_signal_refs", 1, cleanup::clear_signal_refs),
         BridgeEntry { max_args: 8, ..entry("rd_region_released", 7, cleanup::released) },
         BridgeEntry { max_args: 4, ..entry("rd_level_band", 2, band) },
         BridgeEntry { max_args: 2, ..entry("rd_level_finish", 1, finish) },
