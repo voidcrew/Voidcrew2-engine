@@ -2138,14 +2138,22 @@ impl Lists<'_> {
         if active.is_empty() {
             return;
         }
+        let fast = !crate::engine::rustdream_disabled("hard_delete_fast");
+        let skip_native_adj = fast
+            && !active
+                .iter()
+                .any(|v| v.tag == 0x29 && crate::engine::tiles::is_tile(v.data));
         // Pass 1: associative tables (keys removed, values nulled).
         let assoc_hits: Vec<u32> = {
             let dead = self.dead.borrow();
+            let native_adj = self.native_adj.borrow();
             let rows = self.assoc.borrow();
-            rows.entries()
-                .filter(|&(id, row)| !dead.contains(id) && row.contains_any(active))
-                .map(|(id, _)| id)
-                .collect()
+            let active_slice = active.as_slice();
+            rows.find_matching_ids(|id, row| {
+                !dead.contains(id)
+                    && !(skip_native_adj && native_adj.contains(id))
+                    && row.contains_any(active_slice)
+            })
         };
         for id in assoc_hits {
             self.dirty(id);
@@ -2166,18 +2174,18 @@ impl Lists<'_> {
             return;
         }
         // Pass 2: positional vectors (matching slots nulled, keeping length).
-        let item_hits: Vec<u32> = {
+        let mut item_hits: Vec<u32> = {
             let dead = self.dead.borrow();
+            let native_adj = self.native_adj.borrow();
             let rows = self.items.borrow();
-            rows.entries()
-                .filter(|&(id, items)| {
-                    !dead.contains(id)
-                        && items.iter().any(|v| active.contains(v))
-                        && !is_vis_locs(id)
-                })
-                .map(|(id, _)| id)
-                .collect()
+            let active_slice = active.as_slice();
+            rows.find_matching_ids(|id, items| {
+                !dead.contains(id)
+                    && !(skip_native_adj && native_adj.contains(id))
+                    && items.iter().any(|v| active_slice.contains(v))
+            })
         };
+        item_hits.retain(|&id| !is_vis_locs(id));
         for id in item_hits {
             self.dirty(id);
             let mut removed = smallvec::SmallVec::<[Val; 4]>::new();
