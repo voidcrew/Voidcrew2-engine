@@ -1036,6 +1036,10 @@ impl Lists<'_> {
         self.alists.borrow().contains(&id)
     }
 
+    pub(crate) fn is_assoc_only(&self, id: u32) -> bool {
+        self.assoc_only.borrow().contains(id)
+    }
+
     /// A list that exists and has not been killed.
     pub(crate) fn is_live(&self, id: u32) -> bool {
         (id as usize) < self.items.borrow().len() && !self.is_dead(id)
@@ -1723,6 +1727,13 @@ impl Lists<'_> {
     pub(crate) fn subtract_items(&self, id: u32, rhs: &[Val]) {
         if let Some(p) = self.region_profile { p.list(id, true, "list.subtract_items"); }
         self.touch(id);
+        if !crate::engine::rustdream_disabled("cleanup_inc_sync")
+            && !self.is_alist(id)
+            && self.is_assoc_only(id)
+        {
+            let _ = self.subtract_assoc_only_inner(id, rhs);
+            return;
+        }
         let mut remaining = HashMap::<(u8, u32), usize>::with_capacity(rhs.len());
         for &value in rhs {
             if let Some(key) = equality_key(value) {
@@ -1776,6 +1787,111 @@ impl Lists<'_> {
             self.pos_index_remove_slice(id, &removed);
             self.forget(id, &removed);
         }
+    }
+
+    /// Fast single-pass removal for `assoc_only` non-alist lists (unique keys matching `assoc`).
+    /// Returns `(removed_key, removed_assoc_val)` for every key actually removed.
+    fn subtract_assoc_only_inner(&self, id: u32, rhs: &[Val]) -> Vec<(Val, Val)> {
+        if rhs.is_empty() {
+            return Vec::new();
+        }
+        let mut removed_pairs: Vec<(Val, Val)> = Vec::new();
+        let mut present_keys: HashSet<(u8, u32)> = HashSet::new();
+        {
+            let mut rows = self.assoc.borrow_mut();
+            let Some(assoc) = rows.get_mut(id as usize) else {
+                return Vec::new();
+            };
+            if assoc.is_empty() {
+                return Vec::new();
+            }
+            for &key in rhs {
+                let Some(ek) = equality_key(key) else {
+                    continue;
+                };
+                if present_keys.contains(&ek) {
+                    continue;
+                }
+                if let Some(val) = assoc.remove(self.key(key)) {
+                    present_keys.insert(ek);
+                    removed_pairs.push((key, val));
+                }
+            }
+        }
+        if removed_pairs.is_empty() {
+            return Vec::new();
+        }
+        let emptied = {
+            let mut lists = self.items.borrow_mut();
+            let Some(items) = lists.get_mut(id as usize) else {
+                return removed_pairs;
+            };
+            if present_keys.len() >= items.len() {
+                items.clear();
+            } else {
+                items.retain(|v| equality_key(*v).is_none_or(|ek| !present_keys.contains(&ek)));
+            }
+            items.is_empty()
+        };
+        {
+            let mut counts = self.counts.borrow_mut();
+            for &(key, val) in &removed_pairs {
+                counts.remove(key);
+                counts.remove(val);
+            }
+        }
+        if emptied {
+            self.drop_pos_index(id);
+        } else if !self.pos_index.borrow().is_empty() {
+            if let Some(idx) = self.pos_index.borrow_mut().get_mut(&id) {
+                for &ek in &present_keys {
+                    idx.remove(ek);
+                }
+            }
+        }
+        removed_pairs
+    }
+
+    /// Remove scrubbed tile keys from a listener's `_signal_procs` list without
+    /// queueing the cleanup journal, returning `(incremental_ok, Vec<(tile_id, removed_tp_val)>)`.
+    /// Falls back to standard dirtying removal if the list is neither `alist` nor `assoc_only`.
+    pub(crate) fn scrub_signal_procs_keys(&self, id: u32, rhs: &[Val]) -> (bool, Vec<(u32, Val)>) {
+        if self.is_alist(id) {
+            probe::list(id);
+            self.taint_native_adj(id);
+            RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+            if let Some(p) = self.region_profile { p.list(id, true, "list.scrub_signal_procs"); }
+            let mut removed = Vec::new();
+            let mut assoc_rows = self.assoc.borrow_mut();
+            let Some(assoc) = assoc_rows.get_mut(id as usize) else {
+                return (true, removed);
+            };
+            let mut counts = self.counts.borrow_mut();
+            for &key in rhs {
+                if let Some(val) = assoc.remove(self.key(key)) {
+                    counts.remove(key);
+                    counts.remove(val);
+                    if key.tag == 0x29 {
+                        removed.push((key.data, val));
+                    }
+                }
+            }
+            return (true, removed);
+        }
+        if !self.is_assoc_only(id) {
+            self.subtract_items(id, rhs);
+            return (false, Vec::new());
+        }
+        probe::list(id);
+        self.taint_native_adj(id);
+        RefCounts::guard_dirty_skip_cleanup(self.counts, id);
+        if let Some(p) = self.region_profile { p.list(id, true, "list.scrub_signal_procs"); }
+        let pairs = self.subtract_assoc_only_inner(id, rhs);
+        let removed = pairs
+            .into_iter()
+            .filter_map(|(k, v)| (k.tag == 0x29).then_some((k.data, v)))
+            .collect();
+        (true, removed)
     }
 
     /// Empty a `/list` or `/alist`, items and values alike (`L.len = 0`).

@@ -265,6 +265,72 @@ impl Index {
         }
     }
 
+    /// Update `by_owner`, `by_tile`, and `journal.lists` in place after `scrub_safe_signals`
+    /// removed `(tile_id, removed_tp_val)` entries from an external listener's `_signal_procs`
+    /// list (`lsp_id`). Avoids dirtying singleton elements (e.g. watery_tile / decal) that
+    /// still hold tens of thousands of tiles on other live planets.
+    /// Falls back to `journal.list_write(lsp_id)` whenever the owner is not already cleanly indexed.
+    pub(super) fn apply_scrubbed_listener_removals(
+        &mut self,
+        vm: &Vm,
+        listener_id: u32,
+        sigproc_field: u32,
+        lsp_id: u32,
+        removed: &[(u32, Val)],
+    ) {
+        if removed.is_empty() || self.schema.is_none() {
+            return;
+        }
+        let owner = Some(listener_id);
+        let can_apply_in_place = listener_id < self.objects
+            && self.scan.as_ref().and_then(|s| s.owner) != Some(owner)
+            && self.by_owner.contains_key(&owner)
+            && {
+                let journal = self.journal.changes.borrow();
+                !journal.pending.contains(&owner)
+                    && journal
+                        .lists
+                        .get(&lsp_id)
+                        .is_some_and(|owners| owners.len() == 1 && owners.contains(&owner))
+            };
+        if !can_apply_in_place {
+            self.journal.list_write(lsp_id);
+            return;
+        }
+        let Some(tiles) = vm.world.tiles.as_deref() else {
+            self.journal.list_write(lsp_id);
+            return;
+        };
+        let watch = &tiles.band_watch;
+        let watch_checked = watch.checked();
+        let counts = vm.world.ref_counts.borrow();
+        let mut journal = self.journal.changes.borrow_mut();
+        let Some(refs) = self.by_owner.get_mut(&owner) else {
+            return;
+        };
+        for &(tile_id, tp_val) in removed {
+            if refs.targets.remove(&(tile_id, sigproc_field, LISTENER)) {
+                if watch_checked {
+                    watch.write_field(tile_id, Some(sigproc_field), Some(Val::object(listener_id)));
+                }
+                if let Some(edges) = self.by_tile.get_mut(&tile_id) {
+                    edges.remove(&(owner, sigproc_field, LISTENER));
+                    if edges.is_empty() {
+                        self.by_tile.remove(&tile_id);
+                    }
+                }
+            }
+            if tp_val.tag == 0x28 && counts.list(tp_val.data) == 0 && refs.lists.remove(&tp_val.data) {
+                if let Some(owners) = journal.lists.get_mut(&tp_val.data) {
+                    owners.remove(&owner);
+                    if owners.is_empty() {
+                        journal.lists.remove(&tp_val.data);
+                    }
+                }
+            }
+        }
+    }
+
     fn init(&mut self, vm: &Vm) {
         *self = Self::default();
         self.schema = Some(Schema::new(vm));

@@ -719,6 +719,50 @@ fn scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe() {
 }
 
 #[test]
+fn scrub_safe_signals_updates_external_listener_index_in_place() {
+    with_tiles(|vm, _tiles, _proto| {
+        let listen = vm.alloc_name("_listen_lookup");
+        let sigproc = vm.alloc_name("_signal_procs");
+        let sig_dir = Val { tag: 0x06, data: vm.alloc_name("dir_change") };
+        let t_in = tile_id(2, 2, 1);
+        let t_out = tile_id(10, 10, 1);
+        let ext_listener = datum(vm);
+        let ext_sp = vm.lists().create(vec![], false);
+        let tp_in = vm.lists().create(vec![], false);
+        let tp_out = vm.lists().create(vec![], false);
+        vm.lists().set(tp_in, sig_dir, Val::num(1.));
+        vm.lists().set(tp_out, sig_dir, Val::num(1.));
+        vm.lists().set(ext_sp, Val::object(t_in), Val { tag: 0x28, data: tp_in });
+        vm.lists().set(ext_sp, Val::object(t_out), Val { tag: 0x28, data: tp_out });
+        vm.heap().set(ext_listener.data, sigproc, Val { tag: 0x28, data: ext_sp });
+
+        let ll_in = vm.lists().create(vec![], false);
+        vm.lists().set(ll_in, sig_dir, ext_listener);
+        vm.heap().set(t_in, listen, Val { tag: 0x28, data: ll_in });
+        let ll_out = vm.lists().create(vec![], false);
+        vm.lists().set(ll_out, sig_dir, ext_listener);
+        vm.heap().set(t_out, listen, Val { tag: 0x28, data: ll_out });
+
+        // Drain cleanup index before scrubbing.
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
+        let before_in = call(vm, "rd_region_obligations", &[1., 1., 1., 4., 4., 0.].map(Val::num)).unwrap();
+        assert!(field(vm, before_in, "registration_count").as_f32() >= 1.0);
+
+        let res = call(vm, "rd_region_scrub_safe_signals", &[1., 1., 1., 4., 4., 5000.].map(Val::num)).unwrap();
+        assert_eq!(field(vm, res, "scrubbed"), Val::num(1.));
+
+        // Index must already be clean (ext_listener was NOT dirtied in journal.pending),
+        // with t_in's registration removed and t_out's registration preserved.
+        assert_eq!(call(vm, "rd_cleanup_sync", &[]).unwrap(), Val::num(1.));
+        let after_in = call(vm, "rd_region_obligations", &[1., 1., 1., 4., 4., 0.].map(Val::num)).unwrap();
+        assert_eq!(field(vm, after_in, "registration_count"), Val::num(0.));
+        assert_eq!(vm.lists().len(field(vm, after_in, "rows").data), 0);
+        let after_out = call(vm, "rd_region_obligations", &[1., 9., 9., 4., 4., 0.].map(Val::num)).unwrap();
+        assert!(field(vm, after_out, "registration_count").as_f32() >= 1.0);
+    });
+}
+
+#[test]
 fn movable_unload_certification_and_bulk_delete_enforce_contract_and_fallbacks() {
     with_tiles(|vm, _tiles, _proto| {
         let obj_class = vm.class_paths.iter().position(|s| s == "/obj").unwrap() as u32;
