@@ -768,3 +768,4 @@ fn bulk_image_locations_use_live_link_list_contents_and_preserve_delete_notifica
         });
     }
 }
+mod signals;

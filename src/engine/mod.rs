@@ -23,6 +23,7 @@ pub(crate) mod recipe;
 #[path = "recipe/bridge.rs"]
 pub(crate) mod recipe_bridge;
 pub(crate) mod report;
+pub(crate) mod signals;
 pub(crate) mod template;
 pub(crate) mod vars;
 pub(crate) mod world_read;
@@ -77,6 +78,7 @@ pub(crate) struct Engine {
     pub(crate) handover: handover::Handover,
     pub(crate) light_neighbors: std::cell::OnceCell<lighting::NeighborFields>,
     pub(crate) probe: probe::Probe,
+    pub(crate) signals: signals::Signals,
     /// Native paths that declined or switched off, and why (`report`).
     pub(crate) report: std::cell::RefCell<report::Report>,
 }
@@ -93,6 +95,7 @@ impl Engine {
             handover: Default::default(),
             light_neighbors: Default::default(),
             probe: probe::Probe::default(),
+            signals: Default::default(),
             report: Default::default(),
         }
     }
@@ -165,6 +168,10 @@ const SYSTEMS: &[System] = &[System {
     name: "liquids",
     version: 1,
     entries: liquids::bridge::entries,
+}, System {
+    name: "signals",
+    version: 1,
+    entries: signals::entries,
 }, System {
     name: "handover",
     version: 6,
