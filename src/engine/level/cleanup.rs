@@ -54,7 +54,6 @@ const SAFE_DETACH_ELEMENTS: &[&str] = &[
     "/datum/element/soft_landing",
     "/datum/element/elevation_core",
     "/datum/element/rust",
-    "/datum/element/contextual_screentip_tools",
 ];
 
 fn names(vm: &Vm, name: &str) -> Vec<u32> {
@@ -200,18 +199,6 @@ impl Schema {
                 s.metadata.insert(f, name);
             }
         }
-        if !crate::engine::rustdream_disabled("cleanup_turf_metadata") {
-            for name in [
-                "managed_overlays",
-                "fixed_underlay",
-                "atmos_overlay_types",
-                "managed_vis_overlays",
-            ] {
-                for f in names(vm, name) {
-                    s.metadata.insert(f, name);
-                }
-            }
-        }
         for name in [
             "_listen_lookup",
             "_signal_procs",
@@ -251,11 +238,6 @@ impl Schema {
         s.element_detach_ids = vm.string_ids("element_detach");
         s.decal_detached_ids = vm.string_ids("turf_decal_detached");
         for &path in SAFE_DETACH_ELEMENTS {
-            if path == "/datum/element/contextual_screentip_tools"
-                && crate::engine::rustdream_disabled("cleanup_turf_metadata")
-            {
-                continue;
-            }
             if let Some(c) = vm.class_paths.iter().position(|p| p == path)
                 && vm.destructor(c).is_none()
             {
@@ -506,9 +488,7 @@ impl Schema {
                         || (tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c))
                             && self.is_plain_matrix(vm, cx, v.data)))
             }
-            Some("vis_contents" | "vis_locs" | "managed_vis_overlays") => {
-                v.tag == 0x28 && cx.list_len(v.data) == 0
-            }
+            Some("vis_contents" | "vis_locs") => v.tag == 0x28 && cx.list_len(v.data) == 0,
             Some("atmos_adjacent_turfs")
                 if v.tag == 0x28
                     && !crate::engine::rustdream_disabled("cleanup_fast_cert")
@@ -516,8 +496,6 @@ impl Schema {
             {
                 true
             }
-            Some("managed_overlays") if v.tag == 0x29 => class_path(vm, v)
-                .is_some_and(|p| matches!(p, "/image" | "/mutable_appearance" | "/appearance")),
             Some("air") if v.tag == 0x29 => {
                 let Some(air_class) = vm.heap().class_of(v.data) else {
                     return UNKNOWN;
@@ -538,7 +516,7 @@ impl Schema {
                 let safe_value = |v: Val| match v.tag {
                     0x28 => false,
                     0x29 if name == "atmos_adjacent_turfs" => is_tile(v.data),
-                    0x29 if matches!(name, "overlays" | "underlays" | "managed_overlays") => {
+                    0x29 if matches!(name, "overlays" | "underlays") => {
                         class_path(vm, v).is_some_and(|p| {
                             matches!(p, "/image" | "/mutable_appearance" | "/appearance")
                         })
