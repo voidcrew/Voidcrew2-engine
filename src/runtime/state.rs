@@ -194,6 +194,9 @@ pub(crate) struct WorldState {
     pub(crate) show_verb_panel: bool,
     pub(crate) preload_rsc: u8,
     pub(crate) class_defaults: Vec<Vec<(u32, Val)>>,
+    /// Compiled values that `settle_class_defaults` replaced in `class_defaults`,
+    /// sorted by field. `initial()` and a read through a type path use them.
+    pub(crate) class_initials: Vec<Vec<(u32, Val)>>,
     pub(crate) mob_default_keys: Vec<Option<(Val, Val)>>,
     pub(crate) multitile_classes: Vec<bool>,
     pub(crate) bound_x_id: u32,
@@ -209,6 +212,8 @@ pub(crate) struct WorldState {
     pub(crate) atom_fields: std::cell::OnceCell<Box<[AtomField]>>,
     /// Every static spelling of `color`, for the alpha write of a matrix-coloured atom.
     pub(crate) color_fields: std::cell::OnceCell<Box<[u32]>>,
+    /// Every static spelling of `alpha`, for color writes that carry alpha.
+    pub(crate) alpha_fields: std::cell::OnceCell<Box<[u32]>>,
     /// Movables whose `particles` var was last assigned an object. The net layer
     /// reads each one's current value, so a stale id only costs one lookup.
     pub(crate) particle_holders: RefCell<std::collections::BTreeSet<u32>>,
@@ -1687,6 +1692,9 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     {
                         return Val::null();
                     }
+                    if let Some(compiled) = f.world.class_initial_value(cid as u32, *id) {
+                        return compiled;
+                    }
                     if let Some(defs) = f.world.class_defaults.get(cid) {
                         for (k, v) in defs {
                             if k == id {
@@ -1896,6 +1904,9 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 if let Some(sentinel) = class_list_default(f, cid, *id) {
                     return sentinel;
                 }
+                if let Some(compiled) = f.world.class_initial_value(cid, *id) {
+                    return compiled;
+                }
                 if let Some(value) = class_default_value(
                     f.world.class_defaults.as_slice(),
                     f.world.class_tags.as_slice(),
@@ -2021,11 +2032,14 @@ enum AtomCoercion {
     #[default]
     None,
     Alpha,
+    Plane,
     Offset,
     MapSize,
     SignedByte,
     Flag,
     Text,
+    Color,
+    ScreenLoc,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -2040,15 +2054,19 @@ impl AtomField {
     pub(super) const HOLDER: u8 = 4;
     const PARTICLES: u8 = 8;
 
-    fn new(name: &str) -> Self {
+    pub(super) fn new(name: &str) -> Self {
         use AtomCoercion::*;
         let coercion = match name {
             "alpha" => Alpha,
+            "plane" => Plane,
             "pixel_x" | "pixel_y" | "pixel_z" | "pixel_w" | "maptext_x" | "maptext_y" => Offset,
             "maptext_width" | "maptext_height" => MapSize,
             "invisibility" | "infra_luminosity" | "luminosity" => SignedByte,
             "density" | "opacity" | "override" | "mouse_drop_zone" => Flag,
-            "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext" => Text,
+            "name" | "desc" | "suffix" | "text" | "icon_state" | "maptext" | "render_source"
+            | "render_target" => Text,
+            "color" => Color,
+            "screen_loc" => ScreenLoc,
             _ => None,
         };
         // Appearance fields plus placement offsets used by the draw index.
@@ -2078,23 +2096,39 @@ impl AtomField {
 
     fn is_alpha(self) -> bool { matches!(self.coercion, AtomCoercion::Alpha) }
 
-    fn coerce(self, value: Val) -> Val {
+    fn is_color(self) -> bool { matches!(self.coercion, AtomCoercion::Color) }
+
+    pub(super) fn coerce(self, value: Val) -> Val {
+        self.coerce_inner(value, false, false)
+    }
+
+    fn coerce_inner(self, value: Val, is_mutable: bool, empty_text: bool) -> Val {
         use AtomCoercion::*;
         let number = || {
             let x = value.as_f32();
             if x.is_nan() { 0. } else { x.trunc() }
         };
         match self.coercion {
-            None => value,
+            None | Color => value,
             Alpha => Val::num(number().clamp(0., 255.)),
+            Plane => {
+                let x = value.as_f32();
+                Val::num(if !x.is_finite() { 0. } else { (x.trunc() as i64 as i16) as f32 })
+            }
             Offset => Val::num(number().clamp(-32767., 32767.)),
             MapSize => {
                 let n = number();
-                Val::num(if n <= 0. { 32. } else { n.min(65535.) })
+                let floor = if is_mutable { 0. } else { 32. };
+                Val::num(if n <= 0. { floor } else { n.min(65535.) })
             }
             SignedByte => Val::num(number().clamp(-127., 127.)),
             Flag => Val::num(u8::from(value.truthy()) as f32),
-            Text => if value.tag == 0x06 { value } else { Val::null() },
+            Text => if matches!(value.tag, 0x06 | 0x0d) { value } else { Val::null() },
+            ScreenLoc => if matches!(value.tag, 0x06 | 0x0d) && (is_mutable || !empty_text) {
+                value
+            } else {
+                Val::null()
+            },
         }
     }
 }
@@ -2103,13 +2137,114 @@ impl WorldState {
     /// Static field names and their engine-side effects are shared by every
     /// turf generation. Dynamic ids retain the generic observer path.
     pub(super) fn atom_field(&self, id: u32) -> Option<AtomField> {
-        self.atom_fields.get_or_init(|| self.strings.iter().map(|s| AtomField::new(s)).collect())
-            .get(id as usize).copied()
+        let fields = self.atom_fields.get_or_init(|| self.strings.iter().map(|s| AtomField::new(s)).collect());
+        if let Some(&field) = fields.get(id as usize) {
+            return Some(field);
+        }
+        let dyn_idx = id.checked_sub(self.strings.len() as u32)? as usize;
+        let pool = self.dyn_strings.borrow();
+        let name = pool.get(dyn_idx)?;
+        Some(AtomField::new(name.as_ref()))
     }
 
     fn color_fields(&self) -> &[u32] {
         self.color_fields.get_or_init(|| self.strings.iter().enumerate()
             .filter(|(_, name)| *name == "color").map(|(id, _)| id as u32).collect())
+    }
+
+    fn alpha_fields(&self) -> &[u32] {
+        self.alpha_fields.get_or_init(|| self.strings.iter().enumerate()
+            .filter(|(_, name)| *name == "alpha").map(|(id, _)| id as u32).collect())
+    }
+
+    /// The compiled value of a type var whose live default differs from it.
+    pub(crate) fn class_initial_value(&self, class: u32, field: u32) -> Option<Val> {
+        let row = self.class_initials.get(class as usize)?;
+        let at = row.binary_search_by_key(&field, |&(id, _)| id).ok()?;
+        Some(row[at].1)
+    }
+
+    /// Give atoms and images their type defaults in the form a run-time write would
+    /// store: dd.exe builds an instance's appearance from them, so `color = "#FF0000"`
+    /// in a type reads back as `#ff0000` and `plane = 40000` as -25536, while
+    /// `initial()` still gives the compiled value (overlayplanes_long T43). The alpha
+    /// of a `#rrggbbaa` colour becomes the instance's alpha unless that type or a
+    /// subtype sets `alpha` itself.
+    pub(crate) fn settle_class_defaults(&mut self) {
+        use AtomCoercion::{Alpha, Color, Offset, Plane, SignedByte};
+        let classes = self.class_defaults.len();
+        let visual: Vec<bool> = (0..classes).map(|c| {
+            matches!(self.class_tags.get(c), Some(0x08..=0x0b))
+                || (self.dir_set.is_image_class(c as u32) && !self.dir_set.is_mutable_class(c as u32))
+        }).collect();
+        let colors = self.color_fields().to_vec();
+        let alphas = self.alpha_fields().to_vec();
+        let parent_of = |world: &Self, class: usize| world.class_parents.get(class).copied()
+            .filter(|&p| p != 0xFFFF).map_or(usize::MAX, |p| p as usize);
+        let raw = |world: &Self, class: usize, fields: &[u32]| {
+            let row = world.class_defaults.get(class)?;
+            fields.iter().find_map(|f| row.binary_search_by_key(f, |&(id, _)| id).ok()).map(|at| row[at].1)
+        };
+        let text_alpha = |world: &Self, v: Option<Val>| v.filter(|v| v.tag == 0x06)
+            .and_then(|v| super::colors::parse(world.strings.get(v.data as usize)?)?.1);
+        // What each type itself says about alpha: `Some(None)` sets `alpha`,
+        // `Some(Some(a))` only names a colour that carries one.
+        let own_alpha: Vec<Option<Option<u8>>> = (0..classes).map(|class| {
+            if !visual[class] { return None; }
+            let parent = parent_of(self, class);
+            if raw(self, class, &alphas) != raw(self, parent, &alphas) {
+                return Some(None);
+            }
+            let own = raw(self, class, &colors);
+            if own == raw(self, parent, &colors) { return None; }
+            text_alpha(self, own).map(Some)
+        }).collect();
+        let mut initials = vec![Vec::new(); classes];
+        for class in (0..classes).filter(|&class| visual[class]) {
+            let mut changes: Vec<(u32, Val)> = Vec::new();
+            for &(id, value) in &self.class_defaults[class] {
+                let Some(field) = self.atom_field(id) else { continue };
+                let settled = match (field.coercion, value.tag) {
+                    (Alpha | Plane | Offset | SignedByte, 0x2a) => field.coerce(value),
+                    (Color, 0x06) => self.settled_color(value),
+                    _ => continue,
+                };
+                if settled != value { changes.push((id, settled)); }
+            }
+            let mut at = class;
+            let inherited = (0..64).find_map(|_| {
+                let found = own_alpha.get(at).copied().flatten();
+                at = parent_of(self, at);
+                found
+            }).flatten();
+            if let Some(byte) = inherited {
+                let value = Val::num(f32::from(byte));
+                if raw(self, class, &alphas) != Some(value) {
+                    changes.retain(|(id, _)| !alphas.contains(id));
+                    changes.extend(alphas.iter().map(|&id| (id, value)));
+                }
+            }
+            changes.sort_unstable_by_key(|&(id, _)| id);
+            let row = &mut self.class_defaults[class];
+            for (id, value) in changes {
+                let compiled = match row.binary_search_by_key(&id, |&(id, _)| id) {
+                    Ok(at) => std::mem::replace(&mut row[at].1, value),
+                    // Only an inherited alpha adds a row, and its compiled value is 255.
+                    Err(at) => { row.insert(at, (id, value)); Val::num(255.0) }
+                };
+                initials[class].push((id, compiled));
+            }
+        }
+        self.class_initials = initials;
+    }
+
+    /// A compiled colour string as an atom stores it: lowercase `#rrggbb`, or null for white.
+    fn settled_color(&self, value: Val) -> Val {
+        let Some(text) = self.strings.get(value.data as usize) else { return value };
+        let Some((rgb, _)) = super::colors::parse(text).filter(|&(rgb, _)| rgb != 0xffffff) else { return Val::null() };
+        let hex = format!("#{rgb:06x}");
+        if *text == hex { return value; }
+        Val { tag: 0x06, data: self.dyn_strings.borrow_mut().intern(&self.strings, hex, || usize::MAX, |_, _| true) }
     }
 
     /// Whether a var write on an object of `class` may be a `/particles` edit.
@@ -2209,8 +2344,24 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
         }
     }
     let is_atom = matches!(kind, 0x08..=0x0b);
-    let field = if is_atom { f.world.atom_field(id) } else { None };
-    let val = field.map_or(val, |f| f.coerce(val));
+    let is_image_family = !is_atom && f.world.dir_set.is_image_class(class);
+    let is_mutable = is_image_family && f.world.dir_set.is_mutable_class(class);
+    let field = if is_atom || is_image_family { f.world.atom_field(id) } else { None };
+    let mut color_alpha_update: Option<u8> = None;
+    let val = if let Some(field) = field {
+        if field.is_color() {
+            let (norm, alpha_opt) = normalize_color_write(f, object, is_mutable, val);
+            color_alpha_update = alpha_opt;
+            norm
+        } else {
+            let empty_text = matches!(field.coercion, AtomCoercion::ScreenLoc)
+                && matches!(val.tag, 0x06 | 0x0d)
+                && with_text(f, val.data, str::is_empty);
+            field.coerce_inner(val, is_mutable, empty_text)
+        }
+    } else {
+        val
+    };
     // Insertion already found the previous own value. Only an absent
     // entry needs the class row to recover the old effective value.
     let old = match site {
@@ -2218,6 +2369,36 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
         None => heap.set(object, id, val).or_else(||
             class_default_value(&f.world.class_defaults, &f.world.class_tags, class, id)),
     };
+    if let Some(new_alpha) = color_alpha_update {
+        let alpha_val = Val::num(f32::from(new_alpha));
+        let mut alpha_changed = false;
+        let alpha_ids = f.world.alpha_fields();
+        if alpha_ids.is_empty() {
+            let alpha_id = {
+                let mut pool = f.world.dyn_strings.borrow_mut();
+                let aid = pool.intern(&f.world.strings, "alpha".to_owned(), || f.proc_index, |_, _| true);
+                if pool.reclaiming() { pool.pin(&f.world.strings, aid); }
+                aid
+            };
+            let prev = heap.set(object, alpha_id, alpha_val).or_else(||
+                class_default_value(&f.world.class_defaults, &f.world.class_tags, class, alpha_id));
+            alpha_changed = prev != Some(alpha_val);
+        } else {
+            for &alpha_id in alpha_ids {
+                let prev = heap.set(object, alpha_id, alpha_val).or_else(||
+                    class_default_value(&f.world.class_defaults, &f.world.class_tags, class, alpha_id));
+                if prev != Some(alpha_val) {
+                    alpha_changed = true;
+                }
+            }
+        }
+        if is_atom && alpha_changed
+            && (f.world.journal_enabled.get()
+                || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
+        {
+            f.world.note_mutation(MapMutation::Visual(object));
+        }
+    }
     if is_dir {
         f.world.dir_set.note_write(object, class, kind, old, val);
     }
@@ -2231,7 +2412,7 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
     } else if !is_atom && f.world.is_particles_class(class) {
         f.world.note_particles_write();
     }
-    if old != Some(val) && field.is_some_and(|f| f.has(AtomField::VISUAL))
+    if is_atom && old != Some(val) && field.is_some_and(|f| f.has(AtomField::VISUAL))
         && (f.world.journal_enabled.get()
             || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
     {
@@ -2246,13 +2427,110 @@ pub(super) fn set_object_field(f: &mut Frame, object: u32, class: u32, id: u32, 
             f.world.note_client_write(object, id, is_dir);
         }
     }
-    let keeps_matrix = is_atom
-        || (f.world.dir_set.is_image_class(class) && !f.world.dir_set.is_mutable_class(class));
-    if keeps_matrix
-        && f.world.atom_field(id).is_some_and(AtomField::is_alpha)
-        && let Some((color, matrix)) = alpha_in_color_matrix(f, object, val)
-    {
-        set_object_field(f, object, class, color, matrix, None);
+    if (is_atom || is_image_family) && field.is_some_and(AtomField::is_alpha) {
+        if !is_mutable {
+            if let Some((color_id, matrix)) = alpha_in_color_matrix(f, object, val) {
+                let prev = heap.set(object, color_id, matrix).or_else(||
+                    class_default_value(&f.world.class_defaults, &f.world.class_tags, class, color_id));
+                if is_atom && prev != Some(matrix)
+                    && (f.world.journal_enabled.get()
+                        || (is_tile(object) && f.world.tiles.as_ref().is_some_and(|tiles| tiles.has_installed_looks())))
+                {
+                    f.world.note_mutation(MapMutation::Visual(object));
+                }
+            }
+        } else {
+            // dd.exe clears a /mutable_appearance's colour-matrix list when `alpha`
+            // is written afterward, while leaving a plain string colour intact.
+            for &color_id in f.world.color_fields() {
+                if heap.get(object, color_id).is_some_and(|v| v.tag == 0x28) {
+                    heap.set(object, color_id, Val::null());
+                }
+            }
+        }
+    }
+}
+
+/// Read a text value in place; an unknown id reads as empty text.
+pub(super) fn with_text<R>(f: &Frame, id: u32, read: impl FnOnce(&str) -> R) -> R {
+    if let Some(text) = f.world.strings.get(id as usize) { return read(text); }
+    let pool = f.world.dyn_strings.borrow();
+    let text = id.checked_sub(f.world.strings.len() as u32).and_then(|i| pool.get(i as usize));
+    read(text.as_deref().unwrap_or_default())
+}
+
+/// Whether a colour string is already in the form dd.exe stores: lowercase `#rrggbb`,
+/// with white stored as null instead.
+pub(super) fn is_stored_color(text: &str) -> bool {
+    text.len() == 7 && text.starts_with('#') && text != "#ffffff"
+        && text.as_bytes()[1..].iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn stored_color(f: &Frame, rgb: u32) -> Val {
+    if rgb == 0xffffff { return Val::null(); }
+    Val { tag: 0x06, data: intern_text(f, format!("#{rgb:06x}")) }
+}
+
+/// The entries of a colour list, for the wire module's matrix rules.
+pub(super) fn color_matrix_entries(f: &Frame, list: u32) -> Vec<crate::net::appearance::MatrixEntry> {
+    use crate::net::appearance::MatrixEntry;
+    f.list_items(list).iter().map(|item| match item.tag {
+        0x2a => MatrixEntry::Num(item.as_f32()),
+        0x06 | 0x0d => MatrixEntry::Color(with_text(f, item.data, super::colors::parse).map(|(rgb, alpha)| {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            ([r, g, b], alpha)
+        })),
+        0x28 => MatrixEntry::Row(f.list_items(item.data).iter()
+            .map(|v| if v.tag == 0x2a { v.as_f32() } else { 0.0 }).collect()),
+        _ => MatrixEntry::Other,
+    }).collect()
+}
+
+/// Parse a `color` write on an atom, `/image` or `/mutable_appearance` into the
+/// canonical value stored on the object, plus an `alpha` update when the colour
+/// carries one (dd.exe: lowercase `#rrggbb`, white/invalid -> `null`, `#rrggbbaa`
+/// splits alpha; atoms and `/image` also canonicalize/reduce colour-matrix lists
+/// eagerly, while `/mutable_appearance` keeps its raw list until interning).
+fn normalize_color_write(f: &Frame, object: u32, is_mutable: bool, val: Val) -> (Val, Option<u8>) {
+    use crate::net::appearance::{color_matrix, ColorValue};
+    match val.tag {
+        0x00 => (Val::null(), None),
+        0x06 | 0x0d => {
+            if with_text(f, val.data, is_stored_color) {
+                return (Val { tag: 0x06, data: val.data }, None);
+            }
+            match with_text(f, val.data, super::colors::parse) {
+                Some((rgb, alpha)) => (stored_color(f, rgb), alpha),
+                None => (Val::null(), None),
+            }
+        }
+        0x28 if is_mutable => (val, None),
+        0x28 => {
+            let heap = f.heap();
+            let current_alpha = f.world.alpha_fields().iter()
+                .find_map(|&aid| heap.get(object, aid).filter(|v| v.tag == 0x2a))
+                .map_or(255u8, |v| {
+                    let x = v.as_f32();
+                    if x.is_nan() { 0 } else { x.trunc().clamp(0.0, 255.0) as u8 }
+                });
+            let entries = color_matrix_entries(f, val.data);
+            match color_matrix(&entries, [255, 255, 255, current_alpha]) {
+                Some(ColorValue::Plain([r, g, b, a])) => {
+                    let rgb = (u32::from(r) << 16) | (u32::from(g) << 8) | u32::from(b);
+                    (stored_color(f, rgb), Some(a))
+                }
+                Some(ColorValue::Matrix(mut m)) => {
+                    for slot in &mut m {
+                        if *slot == 0.0 { *slot = 0.0; }
+                    }
+                    let a = (m[15] * 255.0 + 1e-4).clamp(0.0, 255.0) as u8;
+                    let items = m.iter().map(|&v| Val::num(v)).collect();
+                    (Val { tag: 0x28, data: f.lists().create(items, false) }, Some(a))
+                }
+                None => (Val::null(), None),
+            }
+        }
+        _ => (Val::null(), None),
     }
 }
 
@@ -3997,7 +4275,7 @@ pub(super) mod multi_vm_tests {
             let class_tags: Vec<u8> = self.class_paths.iter().map(|p| class_type_tag(p)).collect();
 
             let epoch = next_filter_epoch();
-            let world = WorldOwner::new(WorldState {
+            let mut world = WorldState {
                 control_freak: 0,
                 show_verb_panel: true,
                 preload_rsc: 1,
@@ -4009,6 +4287,7 @@ pub(super) mod multi_vm_tests {
                 globals: PhaseCell::new(vec![Val::null(); 4]),
                 global_vars: GlobalVars { entries: Vec::new(), list: Cell::new(None) },
                 class_defaults,
+                class_initials: Vec::new(),
                 mob_default_keys: Vec::new(),
                 multitile_classes: Vec::new(),
                 bound_x_id: id_of("bound_x"),
@@ -4064,6 +4343,7 @@ pub(super) mod multi_vm_tests {
                 has_planned_light_holders: Cell::new(false),
                 atom_fields: Default::default(),
                 color_fields: Default::default(),
+                alpha_fields: Default::default(),
                 particle_holders: Default::default(),
                 particles_epoch: Cell::new(0),
                 particle_classes: Default::default(),
@@ -4124,7 +4404,9 @@ pub(super) mod multi_vm_tests {
                 tag_defaults: Default::default(),
                 ref_counts: Rc::new(RefCell::new(Default::default())),
                 ticker: TickerWorld::default(),
-            });
+            };
+            world.settle_class_defaults();
+            let world = WorldOwner::new(world);
 
             Vm {
                 engine: crate::engine::Engine::new(0),
@@ -4562,6 +4844,53 @@ pub(super) mod multi_vm_tests {
         assert_eq!(frame.dbg_line, 83);
     }
 
+    #[test]
+    fn type_defaults_are_settled_and_initial_keeps_the_compiled_value() {
+        use TestClassDefault::{Num, Text};
+        let classes = [("/obj/tint", "/obj"), ("/obj/tint/clear", "/obj/tint"), ("/obj/tint/plain", "/obj/tint")];
+        let defaults = [
+            ("/obj", "alpha", Num(255.0)),
+            ("/obj/tint", "alpha", Num(255.0)),
+            ("/obj/tint", "color", Text("#FF000080")),
+            ("/obj/tint", "plane", Num(40000.0)),
+            ("/obj/tint/clear", "alpha", Num(64.0)),
+            ("/obj/tint/clear", "color", Text("#FF000080")),
+            ("/obj/tint/plain", "alpha", Num(255.0)),
+            ("/obj/tint/plain", "color", Text("white")),
+        ];
+        with_custom_classes_vm(&classes, &defaults, |vm| {
+            let class = |path: &str| vm.class_paths.iter().position(|p| p == path).unwrap() as u32;
+            let live = |path: &str, name: &str| class_default_value(
+                &vm.world.class_defaults, &vm.world.class_tags, class(path), vm.alloc_name(name)).unwrap();
+            let compiled = |path: &str, name: &str| vm.world.class_initial_value(class(path), vm.alloc_name(name));
+            let text = |v: Val| { assert_eq!(v.tag, 0x06); vm.string_of(v.data) };
+
+            assert_eq!(text(live("/obj/tint", "color")), "#ff0000");
+            assert_eq!(text(compiled("/obj/tint", "color").unwrap()), "#FF000080");
+            assert_eq!(live("/obj/tint", "plane"), Val::num(-25536.0));
+            assert_eq!(compiled("/obj/tint", "plane"), Some(Val::num(40000.0)));
+            // An instance takes the colour's alpha; initial() and the bare type do not.
+            assert_eq!(live("/obj/tint", "alpha"), Val::num(128.0));
+            assert_eq!(compiled("/obj/tint", "alpha"), Some(Val::num(255.0)));
+            // A subtype's own alpha wins; a subtype's own colour without one does not reset it.
+            assert_eq!(live("/obj/tint/clear", "alpha"), Val::num(64.0));
+            assert_eq!(compiled("/obj/tint/clear", "alpha"), None);
+            assert_eq!(live("/obj/tint/plain", "color"), Val::null());
+            assert_eq!(live("/obj/tint/plain", "alpha"), Val::num(128.0));
+            assert_eq!(live("/obj", "alpha"), Val::num(255.0));
+
+            let frame = vm.standalone_frame(WORLD, 0);
+            let object = Val::object(vm.heap().alloc(class("/obj/tint"), &[]));
+            let copy = vm.heap().alloc(class("/obj"), &[]);
+            let alpha = vm.alloc_name("alpha");
+            assert_eq!(vm.appearance_field(vm.read_appearance(&frame, object), alpha), Val::num(128.0));
+            // `x.appearance = /type` takes the bare type's look.
+            vm.write_appearance(&frame, copy, Val { tag: 0x09, data: class("/obj/tint") });
+            assert_eq!(vm.heap().get(copy, alpha), Some(Val::num(255.0)));
+            assert_eq!(text(vm.heap().get(copy, vm.alloc_name("color")).unwrap()), "#ff0000");
+        });
+    }
+
     /// The cases of `docs/NETWORK-PROTOCOL.md`, "Alpha of a colour matrix".
     #[test]
     fn alpha_written_under_a_colour_matrix_goes_into_its_alpha_term() {
@@ -4602,13 +4931,15 @@ pub(super) mod multi_vm_tests {
         write(object, alpha, Val::num(300.0));
         assert_eq!(held(object)[15], 1.0);
 
-        // Alpha, then a matrix: the matrix is taken as given.
+        // Alpha, then a matrix: the matrix is copied (not aliased) and its alpha term takes over.
         let object = vm.heap().alloc(obj, &[]);
         write(object, alpha, Val::num(128.0));
         let given = tint(1.0);
         write(object, color, given);
-        assert_eq!(vm.heap().get(object, color), Some(given));
-        // The same alpha written again still reaches the matrix.
+        assert_ne!(vm.heap().get(object, color), Some(given));
+        assert_eq!(held(object)[15], 1.0);
+        assert_eq!(vm.heap().get(object, alpha), Some(Val::num(255.0)));
+        // Writing alpha afterward updates the matrix's alpha term.
         write(object, alpha, Val::num(128.0));
         assert_eq!(held(object)[15], 128.0 / 255.0);
 
@@ -4637,7 +4968,7 @@ pub(super) mod multi_vm_tests {
         write(object, alpha, Val::num(128.0));
         assert_eq!(vm.heap().get(object, color), Some(red));
 
-        // An image follows the atom rule. A mutable appearance does not.
+        // An image follows the atom rule. A mutable appearance drops its matrix when alpha is written afterward.
         let object = vm.heap().alloc(image, &[]);
         write(object, color, tint(1.0));
         write(object, alpha, Val::num(128.0));
@@ -4646,7 +4977,7 @@ pub(super) mod multi_vm_tests {
         let given = tint(1.0);
         write(object, color, given);
         write(object, alpha, Val::num(128.0));
-        assert_eq!(vm.heap().get(object, color), Some(given));
+        assert_eq!(vm.heap().get(object, color), Some(Val::null()));
     }
 
     #[test]

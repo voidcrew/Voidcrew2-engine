@@ -4486,6 +4486,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         globals,
         global_vars,
         class_defaults: defaults,
+        class_initials: Vec::new(),
         mob_default_keys: Vec::new(),
         multitile_classes: Vec::new(),
         bound_x_id: id_of("bound_x"),
@@ -4539,6 +4540,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         has_planned_light_holders: Cell::new(false),
         atom_fields: Default::default(),
         color_fields: Default::default(),
+        alpha_fields: Default::default(),
         particle_holders: Default::default(),
         particles_epoch: Cell::new(0),
         particle_classes: Default::default(),
@@ -4673,6 +4675,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 || get(world.step_y_id, 0.0) != 0.0
         }).collect();
     }
+    world.settle_class_defaults();
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
         boot_storage.install(&mut world, type_field);
     }
