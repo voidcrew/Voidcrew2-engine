@@ -102,6 +102,7 @@ impl<'a> Vm<'a> {
     /// ended: the share of `period` spent running procs plus sending map data,
     /// and the map-sending share alone.
     pub(crate) fn record_tick_cpu(&self, busy: std::time::Duration, map: std::time::Duration, period: std::time::Duration) {
+        self.world.ticker.busy.set(busy);
         let period = period.as_secs_f64().max(1e-6);
         self.world.ticker.cpu.set((busy.as_secs_f64() / period * 100.0) as f32);
         self.world.ticker.map_cpu.set((map.as_secs_f64() / period * 100.0) as f32);

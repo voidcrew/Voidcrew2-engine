@@ -224,6 +224,10 @@ pub(crate) struct RefCounts {
     guard_walks: u64,
     tick_passes: u64,
     budget_stops: u64,
+    /// How long the last pass took, and the first tick since which passes have
+    /// left work behind.
+    last_slice: std::time::Duration,
+    behind_since: Option<u64>,
     sample_holder: Option<u32>,
     edges: edges::Edges,
     // Stable IDs. Explicit DM deletion never sets these bits.
@@ -267,6 +271,8 @@ struct UnloadCollection {
     allocator_diagnostic: bool,
     initial: usize,
     slices: usize,
+    /// Sum of the slices' time allowances.
+    allowed: std::time::Duration,
     popped: usize,
     objects: usize,
     lists: usize,
@@ -2194,6 +2200,24 @@ impl<'a> Vm<'a> {
         }
     }
 
+    /// Time one pass may take. `full` is the ordinary allowance. After a tick
+    /// that filled its interval the pass keeps to `SHORT`: the unreachable values
+    /// wait, and the lighter ticks that follow catch up. A world that stays full
+    /// for `BEHIND_TICKS` gets the whole allowance back, so the queue is bounded.
+    ///
+    /// `RUSTDREAM_DISABLE=gc_light_ticks` always allows `full`.
+    fn collector_slice(&self, full: std::time::Duration) -> std::time::Duration {
+        const SHORT: std::time::Duration = std::time::Duration::from_millis(2);
+        const BEHIND_TICKS: u64 = 2400;
+        let busy = self.world.ticker.busy.get();
+        if busy.is_zero() || crate::engine::rustdream_disabled("gc_light_ticks") { return full; }
+        let counts = self.world.ref_counts.borrow();
+        if counts.behind_since.is_some_and(|t| self.now.get() >= t + BEHIND_TICKS) { return full; }
+        let interval = std::time::Duration::from_secs_f64((f64::from(self.world.tick_lag.get()) / 10.0).max(0.001));
+        // What the last tick would have had left without its own pass.
+        (interval + counts.last_slice).saturating_sub(busy).clamp(SHORT.min(full), full)
+    }
+
     pub(crate) fn collect_tick(&self) {
         let now = self.now.get();
         let packing_deadline = self.world.ref_counts.borrow().packing.as_ref()
@@ -2250,6 +2274,10 @@ impl<'a> Vm<'a> {
         let unloading = diagnostic.is_some();
         let measure = diagnostic == Some(true);
         if self.world.ref_counts.borrow().large.as_ref().is_none_or(|p| p.len == 0) {
+            let mut counts = self.world.ref_counts.borrow_mut();
+            counts.last_slice = std::time::Duration::ZERO;
+            counts.behind_since = None;
+            drop(counts);
             if unloading && self.tick_roots().is_ok() { self.finish_unload_collection(); }
             return;
         }
@@ -2288,7 +2316,8 @@ impl<'a> Vm<'a> {
         let mut ordinary_lists = Vec::with_capacity(list_batch_cap);
         let mut dropped_items = Vec::new();
         let mut dropped_assoc = Vec::new();
-        let slice_budget = std::time::Duration::from_millis(if unloading { 5 } else { 7 });
+        let full_slice = std::time::Duration::from_millis(if unloading { 5 } else { 7 });
+        let slice_budget = self.collector_slice(full_slice);
         // Finish an entire object/list scheduling group before yielding, and
         // recheck immediately after any DM Del callback.
         const CLOCK_INTERVAL: usize = 16;
@@ -2443,11 +2472,14 @@ impl<'a> Vm<'a> {
             self.engine.jobs.defer_drop((dropped_items, dropped_assoc));
         }
         let mut counts = self.world.ref_counts.borrow_mut();
+        counts.last_slice = start.elapsed();
+        counts.behind_since = if exhausted { None } else { counts.behind_since.or(Some(now)) };
         let pending = counts.large.as_mut().unwrap();
         let rooted = retry.len();
         for v in retry { pending.insert(v.tag, v.data); }
         if unloading && let Some(unload) = counts.unload.as_mut() {
             unload.slices += 1;
+            unload.allowed += slice_budget;
             if measure {
                 unload.popped += popped;
                 unload.lists += retired_lists;
@@ -2458,7 +2490,7 @@ impl<'a> Vm<'a> {
                 unload.max_slice_us = unload.max_slice_us.max(elapsed_us);
             }
             // The old campaign allowed 32 slices of 20 ms each.
-            if exhausted || unload.slices >= 128 {
+            if exhausted || unload.allowed >= 128 * full_slice {
                 drop(counts);
                 self.finish_unload_collection();
             }
@@ -3886,6 +3918,62 @@ mod tests {
                 assert!(!counts.unload_pending());
             });
         }
+    }
+
+    #[test]
+    fn a_full_tick_shortens_the_next_pass() {
+        use std::time::Duration;
+        let ms = Duration::from_millis;
+        crate::runtime::with_test_vm(|vm| {
+            vm.world.tick_lag.set(0.5);
+            vm.now.set(10_000);
+            let slice = |busy, last, behind| {
+                vm.world.ticker.busy.set(ms(busy));
+                let mut counts = vm.world.ref_counts.borrow_mut();
+                counts.last_slice = ms(last);
+                counts.behind_since = behind;
+                drop(counts);
+                (vm.collector_slice(ms(7)), vm.collector_slice(ms(5)))
+            };
+            // No served tick yet, then a light, a nearly full and an overfull one.
+            assert_eq!(slice(0, 0, None), (ms(7), ms(5)));
+            assert_eq!(slice(25, 7, None), (ms(7), ms(5)));
+            assert_eq!(slice(50, 4, None), (ms(4), ms(4)));
+            assert_eq!(slice(80, 7, None), (ms(2), ms(2)));
+            // A world that never catches up gets the ordinary allowance back.
+            assert_eq!(slice(80, 2, Some(9_000)), (ms(2), ms(2)));
+            assert_eq!(slice(80, 2, Some(7_600)), (ms(7), ms(5)));
+            crate::engine::with_feature_disabled("gc_light_ticks", || assert_eq!(slice(80, 7, None), (ms(7), ms(5))));
+        });
+    }
+
+    #[test]
+    fn short_passes_release_the_same_values_over_more_ticks() {
+        crate::runtime::with_test_vm(|vm| {
+            vm.world.tick_lag.set(0.5);
+            {
+                let mut counts = vm.world.ref_counts.borrow_mut();
+                counts.enter_large_world();
+                while counts.large.as_mut().unwrap().pop(false).is_some() {}
+            }
+            let lists: Vec<u32> = (0..150_000).map(|_| vm.lists().create(Vec::new(), false)).collect();
+            for &id in &lists {
+                vm.world.ref_counts.borrow_mut().large.as_mut().unwrap().insert(0x28, id);
+            }
+            let left = || vm.world.ref_counts.borrow().large.as_ref().unwrap().len;
+            let (mut now, mut before) = (0, left());
+            while before > 0 {
+                now += 1;
+                assert!(now < 100_000, "{before} values are still waiting");
+                vm.now.set(now);
+                vm.world.ticker.busy.set(std::time::Duration::from_millis(90));
+                vm.collect_tick();
+                assert!(left() < before, "a short pass made no progress");
+                before = left();
+                assert_eq!(vm.world.ref_counts.borrow().behind_since.is_some(), before > 0);
+            }
+            assert!(lists.iter().all(|&id| !vm.lists().is_live(id)));
+        });
     }
 
     #[test]
