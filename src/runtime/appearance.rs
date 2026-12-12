@@ -2029,4 +2029,83 @@ mod view_tests {
             assert_eq!(vm.lists().items(new_list.data), vec![child_app]);
         });
     }
+
+    #[test]
+    fn filter_tag_empty_name_and_identity_transform_do_not_split_appearances() {
+        use super::super::{state::Val, with_test_vm};
+        with_test_vm(|vm| {
+            let ma_class = vm.class_paths.iter().position(|p| p == "/mutable_appearance")
+                .expect("/mutable_appearance class") as u32;
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let make_filter = |pairs: &[(&str, Val)]| {
+                let mut keys = Vec::new();
+                let mut assoc = Vec::new();
+                for &(k, v) in pairs {
+                    let kv = Val { tag: 0x06, data: vm.alloc_name(k) };
+                    keys.push(kv);
+                    assoc.push((kv, v));
+                }
+                let list = vm.lists().create(keys, false);
+                for (k, v) in assoc {
+                    vm.lists().set_assoc(list, k, v);
+                }
+                vm.make_filter(&frame, Val { tag: 0x28, data: list }).expect("filter")
+            };
+            let blur1 = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("blur") }),
+                ("size", Val::num(1.0)),
+            ]);
+            let blur2 = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("blur") }),
+                ("size", Val::num(2.0)),
+            ]);
+            let blur2_empty_name = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("blur") }),
+                ("size", Val::num(2.0)),
+                ("name", Val { tag: 0x06, data: vm.alloc_name("") }),
+            ]);
+            let filters_id = vm.alloc_name("filters");
+            let a = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_a = vm.filters_list_for(&frame, a.data, Val::null()).unwrap();
+            vm.heap().set(a.data, filters_id, list_a);
+            vm.add_filters(&frame, a.data, list_a, blur1);
+            vm.add_filters(&frame, a.data, list_a, blur2);
+            let first = vm.lists().items(list_a.data)[0];
+            vm.remove_filters(&frame, a.data, list_a, first);
+            // Remaining filter has tag 2.
+            assert_eq!(vm.filter_tag(vm.lists().items(list_a.data)[0]), 2);
+
+            let b = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_b = vm.filters_list_for(&frame, b.data, blur2).unwrap();
+            vm.heap().set(b.data, filters_id, list_b);
+            assert_eq!(vm.filter_tag(vm.lists().items(list_b.data)[0]), 1);
+
+            let c = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_c = vm.filters_list_for(&frame, c.data, blur2_empty_name).unwrap();
+            vm.heap().set(c.data, filters_id, list_c);
+
+            let app_a = vm.read_appearance(&frame, a);
+            let app_b = vm.read_appearance(&frame, b);
+            let app_c = vm.read_appearance(&frame, c);
+            assert_eq!(app_a, app_b, "filter tag drift must not split appearance identity");
+            assert_eq!(app_b, app_c, "empty filter name must equal omitted filter name");
+
+            // Identity transform on layer filter equals omitted transform.
+            let id_mat = vm.new_matrix(&frame, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+            let lay_id = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("layer") }),
+                ("transform", id_mat),
+            ]);
+            let lay_def = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("layer") }),
+            ]);
+            let d = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_d = vm.filters_list_for(&frame, d.data, lay_id).unwrap();
+            vm.heap().set(d.data, filters_id, list_d);
+            let e = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_e = vm.filters_list_for(&frame, e.data, lay_def).unwrap();
+            vm.heap().set(e.data, filters_id, list_e);
+            assert_eq!(vm.read_appearance(&frame, d), vm.read_appearance(&frame, e));
+        });
+    }
 }

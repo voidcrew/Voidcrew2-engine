@@ -1157,23 +1157,65 @@ impl Vm<'_> {
     }
 
     /// An interned appearance captures filter parameters at the time of the read.
+    /// Internal runtime bookkeeping fields (`__filter_tag`, `__filter_inline_ref`,
+    /// redundant `__filter_ref_name`), empty/null names, null optional params, and
+    /// identity transforms are omitted so equal filters intern to one key
+    /// (dd.exe FilterBase::Compare; probe overlayplanes_long T14, T31, T36).
     pub(super) fn append_filter_appearance_key(&self, f: &Frame, filter: Val, key: &mut Vec<(u32, u8, u32)>) {
         let mut params = Vec::new();
         f.heap().own_fields(filter.data, &mut params);
         params.sort_unstable_by_key(|p| p.0);
-        key.push((u32::MAX, filter.tag, params.len() as u32));
+        let tag_id = self.tag_id();
+        let ref_name_id = self.ref_name_id();
+        let inline_ref_id = self.inline_ref_id();
+        let name_id = self.filter_name_id();
+        let own_name = self.filter_name(filter);
+        let count_at = key.len();
+        key.push((u32::MAX, filter.tag, 0));
+        let mut emitted = 0u32;
         for (id, v) in params {
+            if id == tag_id || id == inline_ref_id || v.tag == 0x00 {
+                continue;
+            }
+            if id == name_id {
+                if matches!(v.tag, 0x06 | 0x0d) && self.string_of(v.data).is_empty() {
+                    continue;
+                }
+            } else if id == ref_name_id {
+                if !matches!(v.tag, 0x06 | 0x0d) {
+                    continue;
+                }
+                let ref_name = self.string_of(v.data);
+                if ref_name.is_empty() || ref_name == own_name {
+                    continue;
+                }
+            }
             if v.tag == 0x28 {
                 let values = f.list_items(v.data);
                 key.push((id, v.tag, values.len() as u32));
-                key.extend(values.iter().map(|x| (u32::MAX, x.tag, x.data)));
+                key.extend(values.iter().map(|x| {
+                    let data = if x.tag == 0x2a && x.as_f32() == 0.0 { 0.0f32.to_bits() } else { x.data };
+                    (u32::MAX, x.tag, data)
+                }));
+                emitted += 1;
             } else if v.tag == 0x29 && let Some(matrix) = self.matrix_components(f, v) {
+                if matrix == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+                    continue;
+                }
                 key.push((id, v.tag, 6));
                 key.extend(matrix.iter().map(|x| (u32::MAX, 0x2a, x.to_bits())));
+                emitted += 1;
+            } else if v.tag == 0x2a {
+                let data = if v.as_f32() == 0.0 { 0.0f32.to_bits() } else { v.data };
+                key.push((id, v.tag, data));
+                emitted += 1;
             } else {
-                key.push((id, v.tag, v.data));
+                let tag = if v.tag == 0x0d { 0x06 } else { v.tag };
+                key.push((id, tag, v.data));
+                emitted += 1;
             }
         }
+        key[count_at].2 = emitted;
     }
 
     pub(super) fn copy_filter_value(&self, f: &Frame, filter: Val) -> Val {
