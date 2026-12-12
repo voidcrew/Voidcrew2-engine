@@ -810,6 +810,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         members
     });
 
+    let image_locations = fast.then(|| vm.client_image_locations(cx.frame));
     let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     for tile_id in occupied {
         let (_, y, _) = tile_xyz(tile_id);
@@ -901,7 +902,7 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                 vm.remove_from_client_screens(cx.frame, id);
             }
             vm.retire_private_movable_views(id);
-            vm.delete_movable(cx.frame, id);
+            vm.delete_movable_with_image_locations(cx.frame, id, image_locations.as_ref());
         }
         deleted += row_delete.len();
     }

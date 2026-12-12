@@ -738,3 +738,38 @@ fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
 fn value_scan_rollback_preserves_the_serial_marks() {
     crate::engine::with_feature_disabled("value_gc_page_cache", parallel_value_scan_marks_tile_fields_bound_columns_and_objects);
 }
+
+#[test]
+fn bulk_image_locations_use_live_link_list_contents_and_preserve_delete_notifications() {
+    for snapshot in [false, true] {
+        with_tiles(|vm, _, _| {
+            let f = vm.standalone_frame(WORLD, 0);
+            let target = vm.heap().alloc(vm.class_by_path("/obj").unwrap() as u32, &[]);
+            let image = vm.new_image(&f, &[], Val::null()).unwrap();
+            let ordinary = datum(vm);
+            let loc = vm.alloc_name("loc");
+            for member in [image, ordinary] {
+                vm.heap().set(member.data, loc, Val::object(target));
+            }
+            let list = vm.lists().create_pinned(vec![], false);
+            vm.register_client_images(100, list);
+            vm.client_images_add(&f, list, image).unwrap();
+            // Ordinary aliased list writes can bypass the image-specific methods.
+            vm.lists().append(list, &[ordinary], &[]);
+            vm.take_plain_image_events();
+            let locations = snapshot.then(|| vm.client_image_locations(&f));
+            let empty = vm.heap().alloc(vm.class_by_path("/obj").unwrap() as u32, &[]);
+            vm.delete_movable_with_image_locations(&f, empty, locations.as_ref());
+            assert!(vm.take_plain_image_events().is_empty());
+            vm.delete_movable_with_image_locations(&f, target, locations.as_ref());
+            let changed: Vec<_> = vm.take_plain_image_events().into_iter().filter_map(|event| match event {
+                crate::runtime::client_images::ImageEvent::Update { image, .. } => Some(image),
+                _ => None,
+            }).collect();
+            assert_eq!(changed, [image.data, ordinary.data]);
+            for member in [image, ordinary] {
+                assert_eq!(vm.heap().get(member.data, loc), Some(Val::null()));
+            }
+        });
+    }
+}
