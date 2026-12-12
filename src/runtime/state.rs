@@ -283,8 +283,6 @@ pub(crate) struct WorldState {
     /// Wall-clock start of the current tick. `world.tick_usage` is elapsed time
     /// from here, as in dd.exe; it is not the backlog gate used by `sleep(-1)`.
     pub(crate) tick_started: Cell<Instant>,
-    /// Tick counter when `tick_started` was last stamped by the scheduler.
-    pub(crate) tick_started_tick: Cell<Option<u64>>,
     /// When the current server tick was due. dd.exe's `TimeLib::Backlogged` is a
     /// fresh timer-lateness probe: ordinary timers more than 500 ms overdue make
     /// `sleep(-1)` park. Rustyond has no global timer list, so the tick deadline
@@ -4076,7 +4074,6 @@ pub(super) mod multi_vm_tests {
                 animation_clock_gap: Cell::new(0.0),
                 tick_lag: Cell::new(1.0),
                 tick_started: Cell::new(Instant::now()),
-                tick_started_tick: Cell::new(None),
                 tick_deadline: Cell::new(Instant::now() + Duration::from_millis(100)),
                 log: Cell::new(CONSOLE_LOG),
                 initial_fields: HashMap::new(),

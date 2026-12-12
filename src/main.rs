@@ -4548,7 +4548,6 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         time: Cell::new(0.0),
         tick_lag: Cell::new(tick_lag),
         tick_started: Cell::new(std::time::Instant::now()),
-        tick_started_tick: Cell::new(None),
         animation_clock_gap: Cell::new(0.0),
         tick_deadline: Cell::new(std::time::Instant::now()
             + std::time::Duration::from_secs_f64((f64::from(tick_lag) / 10.0).max(0.001))),
