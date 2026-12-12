@@ -1335,20 +1335,6 @@ impl Vm<'_> {
         }
     }
 
-    /// Fast bulk deletion for an `/obj` already verified by `MovableSchema::instance_eligible`
-    /// to have empty contents, no vis/contents_view, no range_members, no walks, no filters,
-    /// and no attached images.
-    pub(crate) fn delete_simple_movable_bulk(&self, f: &Frame, id: u32) {
-        f.world.note_mutation(MapMutation::Deleted(id));
-        self.appearances.borrow_mut().forget_snapshot(id);
-        self.forget_animation_target(id);
-        self.world.dir_set.forget_object(id);
-        self.world.ref_counts.borrow_mut().forget_finalizer(id);
-        set_loc(f, id, Val::null());
-        f.heap().tombstone(id);
-        f.world.light_deleted(id);
-    }
-
     pub(crate) fn atom_flag(&self, f: &Frame, id: u32, field: u32) -> bool {
         f.heap().get(id, field).is_some_and(|v| v.truthy())
     }
