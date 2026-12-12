@@ -719,7 +719,7 @@ fn scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe() {
 }
 
 #[test]
-fn scrub_safe_signals_updates_external_listener_index_in_place() {
+fn scrub_safe_signals_preserves_other_registration_paths_to_the_same_tile() {
     with_tiles(|vm, _tiles, _proto| {
         let listen = vm.alloc_name("_listen_lookup");
         let sigproc = vm.alloc_name("_signal_procs");
@@ -743,6 +743,9 @@ fn scrub_safe_signals_updates_external_listener_index_in_place() {
         vm.lists().set(ll_out, sig_dir, ext_listener);
         vm.heap().set(t_out, listen, Val { tag: 0x28, data: ll_out });
 
+        // Another target's registration table also holds the first turf.
+        vm.lists().append(tp_out, &[Val::object(t_in)], &[]);
+
         // Drain cleanup index before scrubbing.
         while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
         let before_in = call(vm, "rd_region_obligations", &[1., 1., 1., 4., 4., 0.].map(Val::num)).unwrap();
@@ -751,12 +754,9 @@ fn scrub_safe_signals_updates_external_listener_index_in_place() {
         let res = call(vm, "rd_region_scrub_safe_signals", &[1., 1., 1., 4., 4., 5000.].map(Val::num)).unwrap();
         assert_eq!(field(vm, res, "scrubbed"), Val::num(1.));
 
-        // Index must already be clean (ext_listener was NOT dirtied in journal.pending),
-        // with t_in's registration removed and t_out's registration preserved.
-        assert_eq!(call(vm, "rd_cleanup_sync", &[]).unwrap(), Val::num(1.));
+        while call(vm, "rd_cleanup_sync", &[]).unwrap() == Val::num(0.) {}
         let after_in = call(vm, "rd_region_obligations", &[1., 1., 1., 4., 4., 0.].map(Val::num)).unwrap();
-        assert_eq!(field(vm, after_in, "registration_count"), Val::num(0.));
-        assert_eq!(vm.lists().len(field(vm, after_in, "rows").data), 0);
+        assert_eq!(field(vm, after_in, "registration_count"), Val::num(1.));
         let after_out = call(vm, "rd_region_obligations", &[1., 9., 9., 4., 4., 0.].map(Val::num)).unwrap();
         assert!(field(vm, after_out, "registration_count").as_f32() >= 1.0);
     });

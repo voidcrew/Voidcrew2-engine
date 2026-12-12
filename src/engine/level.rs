@@ -194,7 +194,8 @@ impl Rect {
                 && !image_has
                 && !default_has
                 && !vm.lists().native_adj_all_tainted.get()
-                && fields.iter().all(|f| tiles.adj_fields.contains(f))
+                && fields.len() == 1
+                && tiles.adj_fields.contains(&fields[0])
             {
                 let mut candidates = Vec::new();
                 tiles.custom_adj_tiles_in(neighbor, &mut candidates);

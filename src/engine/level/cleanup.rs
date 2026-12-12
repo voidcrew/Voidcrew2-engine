@@ -848,7 +848,7 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         fast_unbound: bool,
     }
     let mut accepted = Vec::new();
-    let mut remove_from_sigprocs: HashMap<(u32, u32, u32), Vec<Val>> = HashMap::new();
+    let mut remove_from_sigprocs: HashMap<u32, Vec<Val>> = HashMap::new();
     let mut remove_from_lookups: HashMap<(u32, u32, u32), Vec<(Val, Val)>> = HashMap::new();
     let mut skipped = 0usize;
     let mut done = true;
@@ -885,7 +885,7 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut eval = EvalCx::new(vm);
         let contents = vm.world.contents.borrow();
         let mut fields = Vec::new();
-        let mut ext_listeners: Vec<(u32, u32, u32)> = Vec::new();
+        let mut ext_listeners: Vec<u32> = Vec::new();
         let mut ext_targets: Vec<(u32, u32, u32, Vec<Val>)> = Vec::new();
         let mut sig_keys_buf: Vec<Val> = Vec::new();
         let mut listeners_buf: Vec<u32> = Vec::new();
@@ -1091,9 +1091,9 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 }
                                 let lsp_val = sigproc_fields.iter().find_map(|&f| {
                                     let v = vm.heap().get(listener_id, f)?;
-                                    (v.tag != 0).then_some((f, v))
+                                    (v.tag != 0).then_some(v)
                                 });
-                                if let Some((lsp_field, spv)) = lsp_val {
+                                if let Some(spv) = lsp_val {
                                     if spv.tag != 0x28 || !lists.is_live(spv.data) {
                                         safe = false;
                                         break 'sigs;
@@ -1124,9 +1124,8 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                             safe = false;
                                             break 'sigs;
                                         }
-                                        let entry = (listener_id, lsp_field, lsp_id);
-                                        if !ext_listeners.contains(&entry) {
-                                            ext_listeners.push(entry);
+                                        if !ext_listeners.contains(&lsp_id) {
+                                            ext_listeners.push(lsp_id);
                                         }
                                     }
                                 }
@@ -1200,9 +1199,9 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     skipped += 1;
                     continue;
                 }
-                for &entry in &ext_listeners {
+                for &lsp_id in &ext_listeners {
                     remove_from_sigprocs
-                        .entry(entry)
+                        .entry(lsp_id)
                         .or_default()
                         .push(Val::object(id));
                 }
@@ -1226,18 +1225,11 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     }
 
     let lists = vm.lists();
-    let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
-    let mut listener_updates: Vec<(u32, u32, u32, Vec<(u32, Val)>)> = Vec::new();
-    for ((listener_id, lsp_field, lsp_id), tile_vals) in remove_from_sigprocs {
+    for (lsp_id, tile_vals) in remove_from_sigprocs {
         if !lists.is_live(lsp_id) {
             continue;
         }
-        if inc_sync {
-            let (ok, removed) = lists.scrub_signal_procs_keys(lsp_id, &tile_vals);
-            if ok && !removed.is_empty() {
-                listener_updates.push((listener_id, lsp_field, lsp_id, removed));
-            }
-        } else if lists.is_alist(lsp_id) {
+        if lists.is_alist(lsp_id) {
             for tv in tile_vals {
                 lists.remove_key(lsp_id, tv);
             }
@@ -1310,13 +1302,7 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     if !fast_clears.is_empty() {
         map.scrub_unbound_fields(r.z, &fast_clears);
     }
-    {
-        let mut index = vm.engine.bands.cleanup.borrow_mut();
-        for (listener_id, lsp_field, lsp_id, removed) in &listener_updates {
-            index.apply_scrubbed_listener_removals(vm, *listener_id, *lsp_field, *lsp_id, removed);
-        }
-        index.apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
-    }
+    vm.engine.bands.cleanup.borrow_mut().apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
         &[
