@@ -733,3 +733,8 @@ fn parallel_value_scan_marks_tile_fields_bound_columns_and_objects() {
         assert!(!marked(changed));
     });
 }
+
+#[test]
+fn value_scan_rollback_preserves_the_serial_marks() {
+    crate::engine::with_feature_disabled("value_gc_page_cache", parallel_value_scan_marks_tile_fields_bound_columns_and_objects);
+}

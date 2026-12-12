@@ -31,9 +31,30 @@ use bridge::BridgeEntry;
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+#[cfg(test)]
+std::thread_local! {
+    static DISABLED_FOR_TEST: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+}
+
+/// Compare a synchronous fixture with the process default and its rollback
+/// path without changing process-wide environment variables during cargo test.
+#[cfg(test)]
+pub(crate) fn with_feature_disabled<R>(feature: &'static str, run: impl FnOnce() -> R) -> R {
+    struct Restore(Option<&'static str>);
+    impl Drop for Restore {
+        fn drop(&mut self) { DISABLED_FOR_TEST.set(self.0); }
+    }
+    let _restore = Restore(DISABLED_FOR_TEST.replace(Some(feature)));
+    run()
+}
+
 /// Shared comma-separated rollback switch matching DM's `RUSTDREAM_DISABLE`.
 /// Accepts `"all"` or individual lowercased feature names.
 pub(crate) fn rustdream_disabled(name: &str) -> bool {
+    #[cfg(test)]
+    if DISABLED_FOR_TEST.get() == Some(name) {
+        return true;
+    }
     static DISABLED: OnceLock<HashSet<String>> = OnceLock::new();
     let set = DISABLED.get_or_init(|| {
         std::env::var("RUSTDREAM_DISABLE")
@@ -43,7 +64,7 @@ pub(crate) fn rustdream_disabled(name: &str) -> bool {
             .filter(|s| !s.is_empty())
             .collect()
     });
-    set.contains("all") || set.contains(&name.to_ascii_lowercase())
+    set.contains("all") || set.contains(name)
 }
 
 pub(crate) struct Engine {

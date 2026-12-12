@@ -407,6 +407,22 @@ mod tests {
     use super::*;
     use index::PAGE;
     #[test]
+    fn parallel_matching_scans_the_same_live_ids_as_the_serial_walk() {
+        let mut table = ListRows::<u32> { direct_limit: 256, ..Default::default() };
+        table.grow_empty(20_000);
+        for id in 0..table.len() { table[id] = id as u32; }
+        for id in (0..table.len()).step_by(13) { table.take(id); }
+        let matches = || {
+            let mut hits = table.find_matching_ids(|id, row| id == *row && id % 17 == 0);
+            hits.sort_unstable();
+            hits
+        };
+        let fast = matches();
+        assert!(!fast.is_empty());
+        assert_eq!(fast, crate::engine::with_feature_disabled("hard_delete_fast", matches));
+    }
+
+    #[test]
     fn direct_prefix_and_movable_tail_keep_one_logical_namespace() {
         let mut table = ListRows::<u32> { direct_limit: 4, ..Default::default() };
         table.grow_empty(12);

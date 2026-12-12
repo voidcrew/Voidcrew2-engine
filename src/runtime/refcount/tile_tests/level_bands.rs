@@ -1392,3 +1392,14 @@ fn bulk_commit_with_bound_adj_matches_scalar_and_unlinks_cross_z() {
         );
     });
 }
+
+#[test]
+fn unload_rollback_paths_match_the_live_contracts() {
+    use crate::engine::with_feature_disabled;
+    // The corresponding ordinary tests check the same state with each optimization active.
+    with_feature_disabled("cleanup_fast_cert", release_certifies_incoming_tables_and_final_writes_before_reuse);
+    with_feature_disabled("vertical_adj_index", bulk_commit_with_bound_adj_matches_scalar_and_unlinks_cross_z);
+    with_feature_disabled("movable_bulk_fast", movable_unload_certification_and_bulk_delete_enforce_contract_and_fallbacks);
+    with_feature_disabled("movable_bulk_fast", scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe);
+    with_feature_disabled("cleanup_inc_sync", scrub_safe_signals_preserves_other_registration_paths_to_the_same_tile);
+}
