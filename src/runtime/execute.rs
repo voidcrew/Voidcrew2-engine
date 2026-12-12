@@ -1794,10 +1794,10 @@ impl<'a> Vm<'a> {
                     // Class defaults are resolved lazily on field reads. The
                     // new opcode used to copy ~174 entries into every object,
                     // which is what made a TG world grow to several GB.
-                    let type_tag = if tp.tag == 0x3F { 0x3F } else { tag };
+                    let type_tag = f.world.class_path_tag(class_id as usize);
                     let mut fields = smallvec::SmallVec::<[(u32, Val); 2]>::new();
                     fields.push((self.type_field, Val { tag: type_tag, data: class_id }));
-                    if tp.tag == 0x3F {
+                    if type_tag == IMAGE_PATH {
                         let mut defaults = HashMap::new();
                         self.image_defaults(class_id, &mut defaults);
                         fields.extend(defaults);
@@ -4409,7 +4409,7 @@ impl<'a> Vm<'a> {
                         // A type and everything that inherits from it (so typesof(/datum)
                         // has /obj and /mob), each with its own path tag. Anything that
                         // isn't a type path (null, numbers) adds nothing (dd.exe).
-                        if !matches!(a.tag, 0x08..=0x0B | 0x20) || a.data as usize >= self.class_paths.len() {
+                        if !matches!(a.tag, 0x08..=0x0B | 0x20 | IMAGE_PATH) || a.data as usize >= self.class_paths.len() {
                             continue;
                         }
                         // The class hierarchy is fixed for the loaded DMB. Cache
@@ -4462,7 +4462,7 @@ impl<'a> Vm<'a> {
                             ids
                         };
                         for &i in ids.iter() {
-                            items.push(Val { tag: self.world.class_tags[i], data: i as u32 });
+                            items.push(Val { tag: self.world.class_path_tag(i), data: i as u32 });
                         }
                     }
                     let id = f.push_list(items);
@@ -7522,7 +7522,7 @@ impl<'a> Vm<'a> {
             return Err(format!("Cannot write to callee.{}.", self.string_of(id)));
         }
         if let Var::Field(id) = var
-            && matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20)
+            && matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH)
             && let Some(path) = self.class_paths.get(cache.data as usize)
         {
             return Err(format!("Cannot modify {path}.{}.", self.string_of(id)));
@@ -7668,7 +7668,7 @@ impl<'a> Vm<'a> {
             let receiver = f.cache.get();
             let class = if receiver.tag == 0x29 {
                 f.heap().allocated_class(receiver.data).map(|c| c as usize)
-            } else if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+            } else if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH) {
                 Some(receiver.data as usize)
             } else if receiver.tag == CLIENT_BUILTIN_VARS_TAG {
                 f.world.client_class.map(|c| c as usize)
@@ -8349,7 +8349,7 @@ impl<'a> Vm<'a> {
         Some(Val { tag: 0x20, data: datum as u32 })
     }
 
-    /// `initial()` of built-in atom vars whose class value is not what an instance
+    /// `initial()` of built-in atom and image vars whose class value is not what an instance
     /// reads (dd.exe, probe `compiledbuiltins`): `initial(animate_movement)` and
     /// `initial(override)` are null, and a mob's `initial(sight)` is the whole
     /// sight word from the mob type table, `see_infrared` at bit 16 included.
@@ -8357,13 +8357,13 @@ impl<'a> Vm<'a> {
         let subject = f.cache.get();
         let class = if subject.tag == 0x29 {
             f.heap().class_of(subject.data)?
-        } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B) {
+        } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | IMAGE_PATH) {
             subject.data
         } else {
             return None;
         };
-        let tag = *f.world.class_tags.get(class as usize)?;
-        if !matches!(tag, 0x08..=0x0B) {
+        let tag = f.world.class_path_tag(class as usize);
+        if !matches!(tag, 0x08..=0x0B | IMAGE_PATH) {
             return None;
         }
         match self.strings.get(id as usize).map(String::as_str) {
@@ -8384,7 +8384,7 @@ impl<'a> Vm<'a> {
         let subject = f.cache.get();
         let class = if subject.tag == 0x29 {
             f.heap().allocated_class(subject.data).map(|class| class as usize)
-        } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+        } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH) {
             Some(subject.data as usize)
         } else if subject.tag == CLIENT_BUILTIN_VARS_TAG {
             f.world.client_class.map(|class| class as usize)
@@ -8399,7 +8399,7 @@ impl<'a> Vm<'a> {
                 _ => return Val::null(),
             }
         }
-        Val { tag: *f.world.class_tags.get(cid).unwrap_or(&0x20), data: cid as u32 }
+        Val { tag: f.world.class_path_tag(cid), data: cid as u32 }
     }
 
 }

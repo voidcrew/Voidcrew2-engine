@@ -303,7 +303,7 @@ impl Vm<'_> {
                 set_object_field(&mut frame, owner.data, class.unwrap(), id, normalized, None);
                 Ok(true)
             }
-            "gender" if matches!(tag, 0x08..=0x0B) => {
+            "gender" if matches!(tag, 0x08..=0x0B) || class.is_some_and(|c| self.is_image_family(c)) => {
                 let text = (value.tag == 0x06).then(|| self.string_of(value.data));
                 if !matches!(text.as_deref(), Some("neuter" | "male" | "female" | "plural")) {
                     return Err("bad gender".into());

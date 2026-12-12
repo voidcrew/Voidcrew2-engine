@@ -1,0 +1,3 @@
+#define PROBE "imagetypes"
+#include "imagetypes.dm"
+#include "../_shared/oracle.dm"

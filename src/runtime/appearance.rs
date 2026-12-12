@@ -36,6 +36,13 @@
 //!   and shrinking `len` work as on any list.
 //! - A mutable appearance that (directly or through others) holds itself drops that
 //!   entry when it becomes an appearance (dd.exe).
+//! - Equality is by stored form, not by how a var was written (dd.exe, probe
+//!   overlayplanes_long). A colour is lowercase `#rrggbb`, null for white, or twenty
+//!   numbers; alpha written in a colour goes to `alpha`; integer vars are truncated and
+//!   clamped, and `plane` wraps at 16 bits. Null and "" text differ. Filters compare by
+//!   their parameters, without rustyond's own bookkeeping fields. `glide_size` and
+//!   `animate_movement` count. Only a transform tells -0.0 from 0.0. An overlay removed
+//!   with a differently written copy of the same look would otherwise stay in the list.
 //!
 //! Appearance values use the `APPEARANCE` tag and index `Vm::appearances`.
 
@@ -96,12 +103,12 @@ impl AppearanceBits {
 
 /// Vars that assigning `appearance` copies, per the DM reference.
 const APPEARANCE_VARS: &[&str] = &[
-    "alpha", "appearance_flags", "blend_mode", "color", "desc", "gender", "icon",
-    "icon_state", "icon_w", "icon_z", "invisibility", "infra_luminosity", "filters", "layer",
-    "luminosity", "maptext", "maptext_width", "maptext_height", "maptext_x", "maptext_y",
-    "mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer", "mouse_drop_zone",
-    "mouse_opacity", "name", "opacity", "overlays", "override", "pixel_x", "pixel_y",
-    "pixel_w", "pixel_z", "plane", "render_source", "render_target", "suffix", "text",
+    "alpha", "animate_movement", "appearance_flags", "blend_mode", "color", "desc", "gender",
+    "glide_size", "icon", "icon_state", "icon_w", "icon_z", "invisibility", "infra_luminosity",
+    "filters", "layer", "luminosity", "maptext", "maptext_width", "maptext_height", "maptext_x",
+    "maptext_y", "mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer",
+    "mouse_drop_zone", "mouse_opacity", "name", "opacity", "overlays", "override", "pixel_x",
+    "pixel_y", "pixel_w", "pixel_z", "plane", "render_source", "render_target", "suffix", "text",
     "transform", "underlays", "vis_flags",
 ];
 
@@ -110,17 +117,30 @@ const APPEARANCE_VARS: &[&str] = &[
 const MUTABLE_EXTRA_VARS: &[&str] = &["density", "dir", "screen_loc", "verbs"];
 
 /// What an appearance var reads as when the appearance does not set it. Vars not
-/// listed here read as null.
+/// listed here read as null. The pointer vars are among those: dd.exe keeps an unset
+/// pointer and a pointer of 0 as two looks (tests/probes_diff/imagetypes T42).
 const NUM_DEFAULTS: &[(&str, f32)] = &[
-    ("alpha", 255.0), ("appearance_flags", 0.0), ("blend_mode", 0.0), ("density", 0.0),
-    ("dir", 2.0), ("icon_w", 0.0), ("icon_z", 0.0), ("infra_luminosity", 0.0),
-    ("invisibility", 0.0), ("luminosity", 0.0), ("maptext_height", 32.0),
-    ("maptext_width", 32.0), ("maptext_x", 0.0), ("maptext_y", 0.0),
-    ("mouse_drag_pointer", 0.0), ("mouse_drop_pointer", 0.0), ("mouse_drop_zone", 0.0),
-    ("mouse_opacity", 1.0), ("mouse_over_pointer", 0.0), ("opacity", 0.0),
-    ("override", 0.0), ("pixel_w", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0),
-    ("pixel_z", 0.0), ("plane", 0.0), ("vis_flags", 0.0),
+    ("alpha", 255.0), ("animate_movement", 1.0), ("appearance_flags", 0.0), ("blend_mode", 0.0),
+    ("density", 0.0), ("dir", 2.0), ("glide_size", 0.0), ("icon_w", 0.0), ("icon_z", 0.0),
+    ("infra_luminosity", 0.0), ("invisibility", 0.0), ("luminosity", 0.0),
+    ("maptext_height", 32.0), ("maptext_width", 32.0), ("maptext_x", 0.0), ("maptext_y", 0.0),
+    ("mouse_drop_zone", 0.0), ("mouse_opacity", 1.0), ("opacity", 0.0), ("override", 0.0),
+    ("pixel_w", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_z", 0.0), ("plane", 0.0),
+    ("vis_flags", 0.0),
 ];
+
+/// What appearance var `name` holds on a new `/mutable_appearance` without a source.
+/// `None` for a var that is not a plain appearance value; `gender` and `transform`
+/// are the caller's, because their values are ids.
+pub(super) fn blank_look(name: &str) -> Option<Val> {
+    if matches!(name, "gender" | "transform" | "overlays" | "underlays" | "filters" | "verbs")
+        || !APPEARANCE_VARS.iter().chain(MUTABLE_EXTRA_VARS).any(|var| *var == name)
+    {
+        return None;
+    }
+    if name == "layer" { return Some(Val::num(FLOAT_LAYER)); }
+    Some(NUM_DEFAULTS.iter().find(|(var, _)| *var == name).map_or_else(Val::null, |(_, value)| Val::num(*value)))
+}
 
 /// The objects carrying dd.exe's low appearance-word bits (see the module docs).
 /// It lives in `WorldState`, so it belongs to one VM and the frame-level var write
@@ -206,6 +226,9 @@ impl DirSet {
 
     /// Whether the class is `/client` or a subtype of it.
     pub(crate) fn client_class_flags(&self) -> &[bool] { &self.client_classes }
+
+    /// Whether the class is `/image`, `/mutable_appearance` or a subtype of one.
+    pub(crate) fn image_class_flags(&self) -> &[bool] { &self.image_classes }
 
     pub(crate) fn is_client_class(&self, class_id: u32) -> bool {
         self.client_classes.get(class_id as usize).copied().unwrap_or(false)
@@ -438,7 +461,12 @@ pub(crate) struct VarIds {
     pub(crate) plane: u32,
     pub(crate) icon: u32,
     pub(crate) icon_state: u32,
-    empty: u32,
+    color: u32,
+    alpha: u32,
+    glide_size: u32,
+    animate_movement: u32,
+    maptext_width: u32,
+    maptext_height: u32,
     pointers: [u32; 3],
     screen_loc: u32,
     all_vars: HashSet<u32>,
@@ -471,6 +499,8 @@ pub(crate) struct AppearanceStore {
     /// mutable appearances that hold each other.
     converting: Vec<u32>,
     field_scratch: Vec<(u32, Val)>,
+    /// What a new object of each image class starts with (`image_type_fields`).
+    image_fields: HashMap<u32, Rc<[(u32, Val)]>>,
     /// Creating proc or native site per entry (`RUSTYOND_STRING_PRODUCERS`).
     pub(crate) origin: Option<Vec<u32>>,
 }
@@ -652,10 +682,15 @@ impl<'a> Vm<'a> {
             plane: id("plane"),
             icon: id("icon"),
             icon_state: id("icon_state"),
+            color: id("color"),
+            alpha: id("alpha"),
+            glide_size: id("glide_size"),
+            animate_movement: id("animate_movement"),
+            maptext_width: id("maptext_width"),
+            maptext_height: id("maptext_height"),
             pointers: ["mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer"].map(id),
             screen_loc: id("screen_loc"),
             all_vars,
-            empty: id(""),
         });
         self.appearances.borrow_mut().ids = Some(ids.clone());
         ids
@@ -742,6 +777,10 @@ impl<'a> Vm<'a> {
         } else {
             None
         };
+        let target_kind = f.heap().kind_of(target);
+        // A turf or area has no glide_size or animate_movement var of its own, but its
+        // look keeps the source's (dd.exe, tests/probes_diff/imagetypes T39, T40).
+        let target_has_movable_vars = matches!(target_kind, 0x08 | 0x09) || target_is_image_family;
         let extra_screen_loc = target_is_image && !with_mutable_extras;
         let names = ids.base.iter()
             .chain(if with_mutable_extras { &ids.extra[..] } else { &[] })
@@ -756,6 +795,12 @@ impl<'a> Vm<'a> {
                 names.map(|&id| (id, entry.and_then(|e| e.get(&id).copied()))).collect()
             };
             for (id, raw) in stored {
+                if !target_has_movable_vars && raw.is_none()
+                    && (id == ids.glide_size || id == ids.animate_movement)
+                    && f.heap().own(target, id).is_none()
+                {
+                    continue;
+                }
                 if id == ids.overlays || id == ids.underlays {
                     let items = raw.filter(|v| v.tag == 0x28)
                         .map(|v| self.lists().items(v.data))
@@ -803,6 +848,11 @@ impl<'a> Vm<'a> {
                     }
                     continue;
                 }
+                if id == ids.color && let Some(v) = raw.filter(|v| v.tag == 0x28) {
+                    // Never alias the interned appearance's frozen colour-matrix list.
+                    owned.push((id, Val { tag: 0x28, data: self.lists().copy(v.data, None) }));
+                    continue;
+                }
                 let v = match raw {
                     Some(v) => v,
                     None if ids.pointers.contains(&id) => Val::null(),
@@ -840,7 +890,6 @@ impl<'a> Vm<'a> {
                 }
             }
         }
-        let target_kind = f.heap().kind_of(target);
         let lighting_kind = f.world.lighting.get().map(|_| target_kind)
             .filter(|kind| matches!(kind, 0x08..=0x0b));
         let mut visual_changed = false;
@@ -941,7 +990,7 @@ impl<'a> Vm<'a> {
     fn is_default_value(&self, ids: &VarIds, id: u32, v: Val) -> bool {
         match ids.defaults.get(&id) {
             Some(d) => v == *d || (v.tag == 0x00 && d.tag == 0x2A && d.as_f32() == 0.0),
-            None => v.tag == 0x00 || (v.tag == 0x06 && v.data == ids.empty),
+            None => v.tag == 0x00,
         }
     }
 
@@ -949,6 +998,8 @@ impl<'a> Vm<'a> {
     /// out, so the same look from different sources is one appearance; list vars
     /// are keyed and stored by their items, and a matrix by its components.
     pub(crate) fn intern_appearance(&self, f: &Frame, mut fields: Vec<(u32, Val)>, bits: AppearanceBits) -> Val {
+        use crate::net::appearance::{color_matrix, ColorValue};
+        use super::state::{color_matrix_entries, is_stored_color, with_text};
         let ids = self.appearance_var_ids();
         // DD materializes a run-time /icon as a cache resource when it becomes
         // an appearance icon (GetLocsAppearance 102005e0 ->
@@ -965,12 +1016,87 @@ impl<'a> Vm<'a> {
         }
         fields.sort_by_key(|(id, _)| *id);
         fields.dedup_by_key(|(id, _)| *id);
+
+        // Canonicalize `color` (case, short hex, named colors, #rrggbbaa, white/null,
+        // identity/reducible matrices, and 9/16/20/row-list colour matrices) together
+        // with its effective `alpha` (probe overlayplanes_long T15, T30, T36).
+        let current_alpha: u8 = fields.binary_search_by_key(&ids.alpha, |(id, _)| *id)
+            .ok()
+            .map_or(255u8, |idx| {
+                let v = fields[idx].1;
+                let x = v.as_f32();
+                if x.is_nan() { 0 } else { x.trunc().clamp(0.0, 255.0) as u8 }
+            });
+        let mut canonical_color_matrix: Option<[f32; 20]> = None;
+        let mut effective_alpha = current_alpha;
+        if let Ok(color_idx) = fields.binary_search_by_key(&ids.color, |(id, _)| *id) {
+            let raw = fields[color_idx].1;
+            let new_color = match raw.tag {
+                0x00 => Val::null(),
+                0x06 | 0x0d => {
+                    if with_text(f, raw.data, is_stored_color) {
+                        Val { tag: 0x06, data: raw.data }
+                    } else if let Some((rgb, alpha)) = with_text(f, raw.data, super::colors::parse) {
+                        if let Some(a) = alpha {
+                            effective_alpha = a;
+                        }
+                        if rgb == 0xffffff {
+                            Val::null()
+                        } else {
+                            let [_, r, g, b] = rgb.to_be_bytes();
+                            Val { tag: 0x06, data: self.alloc_string(format!("#{r:02x}{g:02x}{b:02x}")) }
+                        }
+                    } else {
+                        Val::null()
+                    }
+                }
+                0x28 => {
+                    let entries = color_matrix_entries(f, raw.data);
+                    match color_matrix(&entries, [255, 255, 255, current_alpha]) {
+                        Some(ColorValue::Plain([r, g, b, a])) => {
+                            effective_alpha = a;
+                            if [r, g, b] == [255, 255, 255] {
+                                Val::null()
+                            } else {
+                                Val { tag: 0x06, data: self.alloc_string(format!("#{r:02x}{g:02x}{b:02x}")) }
+                            }
+                        }
+                        Some(ColorValue::Matrix(mut m)) => {
+                            for slot in &mut m {
+                                if *slot == 0.0 { *slot = 0.0; }
+                            }
+                            effective_alpha = (m[15] * 255.0 + 1e-4).clamp(0.0, 255.0) as u8;
+                            canonical_color_matrix = Some(m);
+                            raw
+                        }
+                        None => Val::null(),
+                    }
+                }
+                _ => Val::null(),
+            };
+            fields[color_idx].1 = new_color;
+        }
+        if effective_alpha != current_alpha {
+            let alpha_val = Val::num(f32::from(effective_alpha));
+            match fields.binary_search_by_key(&ids.alpha, |(id, _)| *id) {
+                Ok(idx) => fields[idx].1 = alpha_val,
+                Err(idx) => fields.insert(idx, (ids.alpha, alpha_val)),
+            }
+        }
+
         let mut key: Vec<(u32, u8, u32)> = Vec::with_capacity(fields.len() + 1);
         let mut stored: Vec<(u32, Val)> = Vec::with_capacity(fields.len() + 1);
         let filters = self.filters_id();
         let mut frozen: Vec<(usize, Vec<Val>)> = Vec::new();
         let mut matrices: Vec<(usize, [f32; 6])> = Vec::new();
-        for (id, v) in fields.drain(..) {
+        for (id, mut v) in fields.drain(..) {
+            if id == ids.color && let Some(m) = canonical_color_matrix {
+                key.push((id, 0x28, 20));
+                key.extend(m.iter().map(|c| (u32::MAX, 0x2A, c.to_bits())));
+                frozen.push((stored.len(), m.iter().map(|&c| Val::num(c)).collect()));
+                stored.push((id, Val::null()));
+                continue;
+            }
             if v.tag == 0x28 {
                 let mut items = self.lists().items(v.data);
                 // A mutable appearance keeps raw overlay entries; they become
@@ -1002,6 +1128,8 @@ impl<'a> Vm<'a> {
                     self.appearances.borrow().transforms.get(v.data as usize).copied()
                 } else { self.matrix_components(f, v) }
             {
+                // dd.exe compares a non-identity transform bit for bit, so -0.0 and
+                // 0.0 stay apart here and nowhere else (overlayplanes_long T32, T37).
                 if m == [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
                     continue;
                 }
@@ -1012,10 +1140,19 @@ impl<'a> Vm<'a> {
                 stored.push((id, v));
                 continue;
             }
+            if id != ids.screen_loc && id != ids.color && !ids.lists.contains(&id)
+                && let Some(field) = self.world.atom_field(id)
+            {
+                v = field.coerce(v);
+            }
+            if v.tag == 0x2A && v.as_f32() == 0.0 {
+                v = Val::num(0.0);
+            }
             if self.is_default_value(&ids, id, v) {
                 continue;
             }
-            key.push((id, v.tag, v.data));
+            let key_tag = if v.tag == 0x0d { 0x06 } else { v.tag };
+            key.push((id, key_tag, v.data));
             stored.push((id, v));
         }
         bits.key(&mut key, &mut stored);
@@ -1110,15 +1247,31 @@ impl<'a> Vm<'a> {
     /// The appearance of type path `class`: its prototype's var values.
     fn prototype_appearance(&self, f: &Frame, class: u32) -> Val {
         let ids = self.appearance_var_ids();
+        let mutable = self.world.dir_set.is_mutable_class(class);
         let mut fields = std::mem::take(&mut self.appearances.borrow_mut().field_scratch);
         fields.extend(ids.base.iter().chain(&ids.extra)
             .filter_map(|&id| {
-                class_default_value(&self.world.class_defaults, self.world.class_tags.as_slice(), class, id)
-                    .map(|v| (id, v))
+                // Only an instance takes the alpha of a compiled `#rrggbbaa` colour
+                // (overlayplanes_long T43).
+                // A /mutable_appearance type keeps its values for this alone: an
+                // instance of it starts blank (imagetypes T27, T30).
+                let compiled = if id == ids.alpha {
+                    self.world.class_initial_value(class, id)
+                } else if mutable {
+                    self.world.class_initial_value(class, id).map(|v| self.world.settled_value(id, v))
+                } else {
+                    None
+                };
+                compiled.or_else(|| class_default_value(
+                    &self.world.class_defaults, self.world.class_tags.as_slice(), class, id,
+                )).map(|v| (id, v))
             }));
-        let bits = AppearanceBits::from_word(
+        let mut bits = AppearanceBits::from_word(
             self.class_flags_rc.get(class as usize).copied().unwrap_or(0),
         );
+        // The compiler clears the visible bit of a type with an `invisibility`, yet an
+        // /image type and an instance of it are one look (imagetypes T23).
+        bits.visible |= self.is_image_family(class) && !mutable;
         let value = self.intern_appearance(f, fields, bits);
         self.appearances.borrow_mut().prototype_snapshots.insert(value.data);
         value
@@ -1157,12 +1310,14 @@ impl<'a> Vm<'a> {
             let expected = fields.get(&id).copied();
             let actual = heap.get(owner, id)
                 .filter(|&value| !self.is_default_value(ids, id, value));
-            // Lists, matrices and dynamic icons can be canonicalized by
-            // snapshot creation. Uncertainty is not evidence of death.
+            // Lists, matrices, colours, coerced numeric fields and dynamic icons
+            // can be canonicalized by snapshot creation. Uncertainty is not evidence of death.
             let complex = |v: Option<Val>| v.is_some_and(|v| matches!(v.tag, 0x28 | 0x29));
             let dynamic_icon = id == ids.icon
                 && actual.is_some_and(|v| v.tag == super::icons::PIXELS);
-            dynamic_icon || complex(actual) || complex(expected) || actual == expected
+            let canonicalized = id == ids.color || id == ids.alpha || id == ids.plane
+                || id == ids.maptext_width || id == ids.maptext_height;
+            dynamic_icon || canonicalized || complex(actual) || complex(expected) || actual == expected
         };
         let matches_owner = |owner: u32, class: u32| {
             (matches!(tags.get(class as usize), Some(0x08..=0x0b)) || self.is_image_family(class))
@@ -1199,6 +1354,9 @@ impl<'a> Vm<'a> {
     pub(crate) fn write_appearance(&self, f: &Frame, owner: u32, value: Val) {
         let extras = self.is_mutable_appearance(f, value)
             || self.is_mutable_appearance(f, Val::object(owner));
+        // An atom's or image's type path stands for its prototype (overlayplanes_long
+        // T42, imagetypes T20, T31).
+        let value = if matches!(value.tag, 0x08..=0x0b | super::IMAGE_PATH) { self.prototype_appearance(f, value.data) } else { value };
         if matches!(value.tag, 0x29 | APPEARANCE) {
             self.copy_appearance_vars(f, owner, value, extras);
         }
@@ -1302,7 +1460,7 @@ impl<'a> Vm<'a> {
             0x0c | 0x27 | super::icons::PIXELS => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), icon_bits),
             0x29 if self.is_icon(v) => self.intern_appearance(f, floating(ids.icon, self.appearance_icon(v)), icon_bits),
             0x29 if self.has_appearance_var(f, v) => self.read_appearance(f, v),
-            0x08..=0x0B | 0x20 => self.prototype_appearance(f, v.data),
+            0x08..=0x0B | 0x20 | super::IMAGE_PATH => self.prototype_appearance(f, v.data),
             _ => return (Val::null(), Val::null()),
         };
         let bits = self.appearance_bits(raw);
@@ -1693,35 +1851,61 @@ impl<'a> Vm<'a> {
         out
     }
 
-    /// Built-in defaults for a new image-family object that its class table lacks
-    /// (dd.exe: an empty mutable appearance has dir 2, plane 0, alpha 255; an image
-    /// is on FLOAT_PLANE; both have override 0 and zero pixel offsets).
+    /// The vars a new image-family object starts with, on top of what `fields` already
+    /// names: the base values of an image or mutable appearance, with the type's own
+    /// values over them for an `/image` type (dd.exe: an empty mutable appearance has
+    /// dir 2, plane 0, alpha 255 whatever its type says; an image is on FLOAT_PLANE
+    /// unless its type names a plane; both have override 0 and zero pixel offsets).
     pub(crate) fn image_defaults(&self, class_id: u32, fields: &mut HashMap<u32, Val>) {
-        let mut c = Some(class_id as usize);
-        let mut mutable = false;
-        for _ in 0..64 {
-            let Some(id) = c else { break };
-            if self.class_paths.get(id).is_some_and(|p| p == "/mutable_appearance") {
-                mutable = true;
-                break;
+        use std::collections::hash_map::Entry;
+        for &(id, value) in self.image_type_fields(class_id).iter() {
+            if let Entry::Vacant(slot) = fields.entry(id) {
+                // Alpha writes edit a held colour matrix, so each image owns its list.
+                slot.insert(if value.tag == 0x28 {
+                    Val { tag: 0x28, data: self.lists().copy(value.data, None) }
+                } else {
+                    value
+                });
             }
-            c = self.world.class_parents.get(id).copied().filter(|&p| p != 0xFFFF).map(|p| p as usize);
         }
-        let plane = if mutable { 0.0 } else { FLOAT_PLANE };
+    }
+
+    /// `image_defaults` of one class, worked out once. The wire's appearance word and
+    /// colour matrix, and animate()'s snapshots, read an object's own vars only, so a
+    /// type value that they need is put on the object here. Every other type value is
+    /// read through the class defaults.
+    fn image_type_fields(&self, class_id: u32) -> Rc<[(u32, Val)]> {
+        if let Some(fields) = self.appearances.borrow().image_fields.get(&class_id) {
+            return fields.clone();
+        }
+        let mutable = self.world.dir_set.is_mutable_class(class_id);
+        let type_value = |id: u32| class_default_value(
+            &self.world.class_defaults, self.world.class_tags.as_slice(), class_id, id,
+        );
         // dd.exe: a /mutable_appearance has an `override` var too (imagevars t9).
-        let defaults = [
-            ("dir", 2.0), ("plane", plane), ("alpha", 255.0), ("override", 0.0),
-            ("opacity", 0.0), ("density", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0),
-            ("pixel_w", 0.0), ("pixel_z", 0.0),
+        let base = [
+            ("dir", 2.0), ("plane", if mutable { 0.0 } else { FLOAT_PLANE }), ("alpha", 255.0),
+            ("override", 0.0), ("opacity", 0.0), ("density", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0),
+            ("pixel_w", 0.0), ("pixel_z", 0.0), ("glide_size", 0.0), ("animate_movement", 1.0),
         ];
-        for (name, value) in defaults {
-            fields.entry(self.alloc_name(name)).or_insert(Val::num(value));
-        }
         // dd.exe: a fresh `/image` defaults to `MOUSE_ACTIVE_POINTER` (1), whereas
         // a `/mutable_appearance` leaves `mouse_drop_pointer` null (wire 0).
-        if !mutable {
-            fields.entry(self.alloc_name("mouse_drop_pointer")).or_insert(Val::num(1.0));
+        let pointer = (!mutable).then_some(("mouse_drop_pointer", 1.0));
+        let mut fields: Vec<(u32, Val)> = base.into_iter().chain(pointer)
+            .map(|(name, value)| {
+                let id = self.alloc_name(name);
+                (id, type_value(id).unwrap_or(Val::num(value)))
+            })
+            .collect();
+        for (name, value) in [("mouse_opacity", 1.0), ("mouse_drop_zone", 0.0), ("appearance_flags", 0.0)] {
+            let id = self.alloc_name(name);
+            fields.extend(type_value(id).filter(|&v| v != Val::num(value)).map(|v| (id, v)));
         }
+        let color = self.alloc_name("color");
+        fields.extend(type_value(color).filter(|v| v.tag == 0x28).map(|v| (color, v)));
+        let fields: Rc<[(u32, Val)]> = fields.into();
+        self.appearances.borrow_mut().image_fields.insert(class_id, fields.clone());
+        fields
     }
 
     /// Build one of BYOND's built-in datum types.
@@ -2027,6 +2211,393 @@ mod view_tests {
             assert_ne!(new_list.data, old_list);
             assert_eq!(vm.lists().items(old_list), vec![child]);
             assert_eq!(vm.lists().items(new_list.data), vec![child_app]);
+        });
+    }
+
+    #[test]
+    fn filter_tag_empty_name_and_identity_transform_do_not_split_appearances() {
+        use super::super::{state::Val, with_test_vm};
+        with_test_vm(|vm| {
+            let ma_class = vm.class_paths.iter().position(|p| p == "/mutable_appearance")
+                .expect("/mutable_appearance class") as u32;
+            let frame = vm.standalone_frame(Val::null(), 0);
+            let make_filter = |pairs: &[(&str, Val)]| {
+                let mut keys = Vec::new();
+                let mut assoc = Vec::new();
+                for &(k, v) in pairs {
+                    let kv = Val { tag: 0x06, data: vm.alloc_name(k) };
+                    keys.push(kv);
+                    assoc.push((kv, v));
+                }
+                let list = vm.lists().create(keys, false);
+                for (k, v) in assoc {
+                    vm.lists().set_assoc(list, k, v);
+                }
+                vm.make_filter(&frame, Val { tag: 0x28, data: list }).expect("filter")
+            };
+            let blur1 = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("blur") }),
+                ("size", Val::num(1.0)),
+            ]);
+            let blur2 = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("blur") }),
+                ("size", Val::num(2.0)),
+            ]);
+            let blur2_empty_name = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("blur") }),
+                ("size", Val::num(2.0)),
+                ("name", Val { tag: 0x06, data: vm.alloc_name("") }),
+            ]);
+            let filters_id = vm.alloc_name("filters");
+            let a = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_a = vm.filters_list_for(&frame, a.data, Val::null()).unwrap();
+            vm.heap().set(a.data, filters_id, list_a);
+            vm.add_filters(&frame, a.data, list_a, blur1);
+            vm.add_filters(&frame, a.data, list_a, blur2);
+            let first = vm.lists().items(list_a.data)[0];
+            vm.remove_filters(&frame, a.data, list_a, first);
+            // Remaining filter has tag 2.
+            assert_eq!(vm.filter_tag(vm.lists().items(list_a.data)[0]), 2);
+
+            let b = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_b = vm.filters_list_for(&frame, b.data, blur2).unwrap();
+            vm.heap().set(b.data, filters_id, list_b);
+            assert_eq!(vm.filter_tag(vm.lists().items(list_b.data)[0]), 1);
+
+            let c = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_c = vm.filters_list_for(&frame, c.data, blur2_empty_name).unwrap();
+            vm.heap().set(c.data, filters_id, list_c);
+
+            let app_a = vm.read_appearance(&frame, a);
+            let app_b = vm.read_appearance(&frame, b);
+            let app_c = vm.read_appearance(&frame, c);
+            assert_eq!(app_a, app_b, "filter tag drift must not split appearance identity");
+            assert_eq!(app_b, app_c, "empty filter name must equal omitted filter name");
+
+            // Identity transform on layer filter equals omitted transform.
+            let id_mat = vm.new_matrix(&frame, [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]).unwrap();
+            let lay_id = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("layer") }),
+                ("transform", id_mat),
+            ]);
+            let lay_def = make_filter(&[
+                ("type", Val { tag: 0x06, data: vm.alloc_name("layer") }),
+            ]);
+            let d = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_d = vm.filters_list_for(&frame, d.data, lay_id).unwrap();
+            vm.heap().set(d.data, filters_id, list_d);
+            let e = Val::object(vm.heap().alloc(ma_class, &[]));
+            let list_e = vm.filters_list_for(&frame, e.data, lay_def).unwrap();
+            vm.heap().set(e.data, filters_id, list_e);
+            assert_eq!(vm.read_appearance(&frame, d), vm.read_appearance(&frame, e));
+        });
+    }
+
+    #[test]
+    fn color_plane_and_glide_canonicalization_deduplicate_appearances() {
+        use std::collections::HashMap;
+        use super::super::{state::{Val, Vm, set_object_field}, with_test_vm};
+        with_test_vm(|vm| {
+            let ma_class = vm.class_paths.iter().position(|p| p == "/mutable_appearance")
+                .expect("/mutable_appearance class") as u32;
+            let obj_class = vm.class_paths.iter().position(|p| p == "/obj")
+                .expect("/obj class") as u32;
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let color_id = vm.alloc_name("color");
+            let alpha_id = vm.alloc_name("alpha");
+            let plane_id = vm.alloc_name("plane");
+            let glide_id = vm.alloc_name("glide_size");
+
+            let mk_ma = |vm: &Vm<'_>| {
+                let mut fields = HashMap::new();
+                vm.image_defaults(ma_class, &mut fields);
+                let vec_fields: Vec<_> = fields.into_iter().collect();
+                Val::object(vm.heap().alloc(ma_class, &vec_fields))
+            };
+
+            // Color formats (#FF0000, #f00, red, #ff0000ff, diagonal red matrix) all match #ff0000.
+            let a = mk_ma(vm);
+            let b = mk_ma(vm);
+            let c = mk_ma(vm);
+            set_object_field(&mut frame, a.data, ma_class, color_id, Val { tag: 0x06, data: vm.alloc_name("#FF0000") }, None);
+            set_object_field(&mut frame, b.data, ma_class, color_id, Val { tag: 0x06, data: vm.alloc_name("red") }, None);
+            let red_mat = [1.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,0., 0.,0.,0.,1., 0.,0.,0.,0.];
+            let red_list = vm.lists().create(red_mat.iter().map(|&x| Val::num(x)).collect(), false);
+            set_object_field(&mut frame, c.data, ma_class, color_id, Val { tag: 0x28, data: red_list }, None);
+            assert_eq!(vm.read_appearance(&frame, a), vm.read_appearance(&frame, b));
+            assert_eq!(vm.read_appearance(&frame, b), vm.read_appearance(&frame, c));
+
+            // #ff000080 equals #ff0000 + alpha 128.
+            let h8 = mk_ma(vm);
+            let ha = mk_ma(vm);
+            set_object_field(&mut frame, h8.data, ma_class, color_id, Val { tag: 0x06, data: vm.alloc_name("#ff000080") }, None);
+            set_object_field(&mut frame, ha.data, ma_class, color_id, Val { tag: 0x06, data: vm.alloc_name("#ff0000") }, None);
+            set_object_field(&mut frame, ha.data, ma_class, alpha_id, Val::num(128.5), None);
+            assert_eq!(vm.read_appearance(&frame, h8), vm.read_appearance(&frame, ha));
+
+            // Nested-row colour matrices freshly built each step intern to one appearance.
+            let mk_rows = |vm: &Vm<'_>| {
+                let r1 = Val { tag: 0x28, data: vm.lists().create(vec![Val::num(1.0), Val::num(0.0), Val::num(0.0), Val::num(0.0)], false) };
+                let r2 = Val { tag: 0x28, data: vm.lists().create(vec![Val::num(0.0), Val::num(0.5), Val::num(0.0), Val::num(0.0)], false) };
+                let r3 = Val { tag: 0x28, data: vm.lists().create(vec![Val::num(0.0), Val::num(0.0), Val::num(0.5), Val::num(0.0)], false) };
+                let r4 = Val { tag: 0x28, data: vm.lists().create(vec![Val::num(0.0), Val::num(0.0), Val::num(0.0), Val::num(1.0)], false) };
+                Val { tag: 0x28, data: vm.lists().create(vec![r1, r2, r3, r4], false) }
+            };
+            let m1 = mk_ma(vm);
+            let m2 = mk_ma(vm);
+            set_object_field(&mut frame, m1.data, ma_class, color_id, mk_rows(vm), None);
+            set_object_field(&mut frame, m2.data, ma_class, color_id, mk_rows(vm), None);
+            assert_eq!(vm.read_appearance(&frame, m1), vm.read_appearance(&frame, m2));
+
+            // Plane wraps as signed 16-bit integer on MA and atom.
+            let p1 = mk_ma(vm);
+            let p2 = mk_ma(vm);
+            set_object_field(&mut frame, p1.data, ma_class, plane_id, Val::num(40000.0), None);
+            set_object_field(&mut frame, p2.data, ma_class, plane_id, Val::num(-25536.0), None);
+            assert_eq!(vm.heap().get(p1.data, plane_id), Some(Val::num(-25536.0)));
+            assert_eq!(vm.read_appearance(&frame, p1), vm.read_appearance(&frame, p2));
+
+            // glide_size participates in appearance identity.
+            let g1 = Val::object(vm.heap().alloc(obj_class, &[]));
+            let g2 = Val::object(vm.heap().alloc(obj_class, &[]));
+            set_object_field(&mut frame, g1.data, obj_class, glide_id, Val::num(8.0), None);
+            set_object_field(&mut frame, g2.data, obj_class, glide_id, Val::num(16.0), None);
+            assert_ne!(vm.read_appearance(&frame, g1), vm.read_appearance(&frame, g2));
+        });
+    }
+}
+
+/// Type values of `/image` and `/mutable_appearance` subtypes. The answers are
+/// dd.exe's (tests/probes_diff/imagetypes).
+#[cfg(test)]
+mod image_type_tests {
+    use super::super::state::{Frame, Val, Var, Vm, class_default_value, get_var, make_vars_list};
+    use super::super::{IMAGE_PATH, TestClassDefault, WORLD, is_image_path, with_custom_classes_vm, with_test_vm};
+    use super::{APPEARANCE, FLOAT_PLANE};
+    use std::collections::HashMap;
+
+    const CUE: &str = "/image/cue";
+    const DEEP: &str = "/image/cue/deep";
+    const GHOST: &str = "/image/ghost";
+    const TYPED: &str = "/mutable_appearance/typed";
+
+    fn with_types(test: impl FnOnce(&mut Vm<'_>)) {
+        use TestClassDefault::{Num, Text};
+        let mut defaults = Vec::new();
+        for class in [CUE, DEEP, TYPED] {
+            defaults.extend([
+                (class, "plane", Num(if class == DEEP { 40000.0 } else { 28.0 })),
+                (class, "layer", Num(5100.0)),
+                (class, "alpha", Num(100.0)),
+                (class, "pixel_x", Num(9.0)),
+                (class, "appearance_flags", Num(10.0)),
+                (class, "mouse_opacity", Num(1.0)),
+                (class, "icon_state", Text("typed")),
+                (class, "color", Text("#FF0000")),
+                (class, "mouse_drop_pointer", Num(1.0)),
+            ]);
+        }
+        defaults.push(("/image", "plane", Num(FLOAT_PLANE)));
+        defaults.push(("/image", "layer", Num(-1.0)));
+        defaults.push(("/mutable_appearance", "layer", Num(-1.0)));
+        // The loader gives every type a full row; the fixture has no inheritance.
+        for (name, value) in [("plane", FLOAT_PLANE), ("layer", -1.0), ("mouse_drop_pointer", 1.0), ("invisibility", 3.0)] {
+            defaults.push((GHOST, name, Num(value)));
+        }
+        defaults.push((GHOST, "color", Text("#ff000080")));
+        defaults.push((GHOST, "alpha", Num(255.0)));
+        let classes = [(CUE, "/image"), (DEEP, CUE), (GHOST, "/image"), (TYPED, "/mutable_appearance")];
+        with_custom_classes_vm(&classes, &defaults, test);
+    }
+
+    fn class(vm: &Vm, path: &str) -> u32 {
+        vm.class_paths.iter().position(|p| p == path).unwrap() as u32
+    }
+
+    fn create(vm: &Vm, path: &str) -> u32 {
+        let class = class(vm, path);
+        let mut fields = HashMap::from([(vm.type_field, Val { tag: IMAGE_PATH, data: class })]);
+        vm.image_defaults(class, &mut fields);
+        let id = vm.heap().alloc(class, &fields.into_iter().collect::<Vec<_>>());
+        vm.world.dir_set.init_image_family(id, class);
+        id
+    }
+
+    fn number(vm: &Vm, object: u32, name: &str) -> Option<f32> {
+        vm.heap().get(object, vm.alloc_name(name)).filter(|v| v.tag == 0x2a).map(|v| v.as_f32())
+    }
+
+    #[test]
+    fn image_paths_are_whole_segments() {
+        for path in ["/image", CUE, "/mutable_appearance", TYPED] { assert!(is_image_path(path), "{path}"); }
+        for path in ["/images", "/mutable_appearances/x", "/datum/image", "/obj"] { assert!(!is_image_path(path), "{path}"); }
+    }
+
+    #[test]
+    fn a_new_image_holds_what_its_type_says() {
+        with_types(|vm| {
+            let cue = create(vm, CUE);
+            for (name, value) in [("plane", 28.0), ("alpha", 100.0), ("pixel_x", 9.0), ("layer", 5100.0),
+                ("appearance_flags", 10.0), ("dir", 2.0), ("override", 0.0), ("pixel_y", 0.0)] {
+                assert_eq!(number(vm, cue, name), Some(value), "{name}");
+            }
+            // Stored the way a run-time write stores it.
+            assert_eq!(number(vm, create(vm, DEEP), "plane"), Some(-25536.0));
+            // The wire's word is built from the image's own vars only.
+            assert!(vm.heap().own(cue, vm.alloc_name("appearance_flags")).is_some());
+            assert!(vm.heap().own(cue, vm.alloc_name("mouse_opacity")).is_none());
+            let plain = create(vm, "/image");
+            assert_eq!(number(vm, plain, "plane"), Some(FLOAT_PLANE));
+            assert_eq!(number(vm, plain, "alpha"), Some(255.0));
+            assert_eq!(number(vm, plain, "mouse_drop_pointer"), Some(1.0));
+        });
+    }
+
+    #[test]
+    fn a_typed_image_equals_the_same_look_written_at_run_time() {
+        with_types(|vm| {
+            let frame = vm.standalone_frame(WORLD, 0);
+            let cue = create(vm, CUE);
+            let plain = create(vm, "/image");
+            let set = |name: &str, value: Val| { vm.heap().set(plain, vm.alloc_name(name), value); };
+            for (name, value) in [("plane", 28.0), ("alpha", 100.0), ("pixel_x", 9.0), ("layer", 5100.0), ("appearance_flags", 10.0)] {
+                set(name, Val::num(value));
+            }
+            for (name, text) in [("icon_state", "typed"), ("color", "#ff0000")] {
+                set(name, Val { tag: 0x06, data: vm.alloc_name(text) });
+            }
+            let look = vm.read_appearance(&frame, Val::object(cue));
+            assert_eq!(look, vm.read_appearance(&frame, Val::object(plain)));
+            // `overlays += /image/cue` adds the look an instance has.
+            let path = Val { tag: IMAGE_PATH, data: class(vm, CUE) };
+            assert_eq!((look.tag, vm.overlay_appearance(&frame, path).0), (APPEARANCE, look));
+            let ghost = vm.read_appearance(&frame, Val::object(create(vm, GHOST)));
+            assert_eq!(vm.overlay_appearance(&frame, Val { tag: IMAGE_PATH, data: class(vm, GHOST) }).0, ghost);
+            // An image drops the alpha of a compiled `#rrggbbaa`; an atom takes it.
+            assert_eq!(vm.appearance_field(ghost, vm.alloc_name("alpha")), Val::num(255.0));
+            // `x.appearance = /image/cue` takes it as well.
+            let target = create(vm, "/image");
+            vm.write_appearance(&frame, target, path);
+            assert_eq!(number(vm, target, "plane"), Some(28.0));
+        });
+    }
+
+    #[test]
+    fn a_new_mutable_appearance_is_blank_whatever_its_type_says() {
+        with_types(|vm| {
+            let frame = vm.standalone_frame(WORLD, 0);
+            let typed = create(vm, TYPED);
+            for (name, value) in [("plane", Some(0.0)), ("alpha", Some(255.0)), ("pixel_x", Some(0.0)), ("layer", Some(-1.0)),
+                ("appearance_flags", Some(0.0)), ("mouse_drop_pointer", None)] {
+                assert_eq!(number(vm, typed, name), value, "{name}");
+            }
+            assert_eq!(vm.heap().get(typed, vm.alloc_name("icon_state")), Some(Val::null()));
+            let plain = create(vm, "/mutable_appearance");
+            assert_eq!(vm.read_appearance(&frame, Val::object(typed)), vm.read_appearance(&frame, Val::object(plain)));
+            // The bare type used as a look still has them.
+            let path = Val { tag: IMAGE_PATH, data: class(vm, TYPED) };
+            let look = vm.overlay_appearance(&frame, path).0;
+            for (name, value) in [("plane", 28.0), ("alpha", 100.0), ("layer", 5100.0), ("mouse_drop_pointer", 1.0)] {
+                assert_eq!(vm.appearance_field(look, vm.alloc_name(name)), Val::num(value), "{name}");
+            }
+            let color = vm.appearance_field(look, vm.alloc_name("color"));
+            assert_eq!(vm.string_of(color.data), "#ff0000");
+        });
+    }
+
+    #[test]
+    fn an_image_type_path_reads_its_compiled_values() {
+        with_types(|vm| {
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let field = |name: &str| Var::Field(vm.alloc_name(name));
+            for (path, plane) in [(CUE, 28.0), (DEEP, 40000.0), (TYPED, 28.0), ("/image", FLOAT_PLANE)] {
+                let value = Val { tag: IMAGE_PATH, data: class(vm, path) };
+                frame.set_cache(value);
+                assert_eq!(get_var(&frame, &field("plane")), Val::num(plane), "{path}");
+                assert_eq!(get_var(&frame, &Var::Initial(Box::new(field("plane")))), Val::num(plane), "{path}");
+                assert_eq!(get_var(&frame, &field("type")), value);
+                assert_eq!(make_vars_list(&frame), Val::null());
+            }
+            frame.set_cache(Val { tag: IMAGE_PATH, data: class(vm, DEEP) });
+            assert_eq!(get_var(&frame, &field("parent_type")), Val { tag: IMAGE_PATH, data: class(vm, CUE) });
+            // An instance: the stored value, and the compiled one through initial().
+            frame.set_cache(Val::object(create(vm, DEEP)));
+            assert_eq!(get_var(&frame, &field("plane")), Val::num(-25536.0));
+            assert_eq!(get_var(&frame, &Var::Initial(Box::new(field("plane")))), Val::num(40000.0));
+            frame.set_cache(Val::object(create(vm, TYPED)));
+            assert_eq!(get_var(&frame, &Var::Initial(Box::new(field("plane")))), Val::num(28.0));
+        });
+    }
+
+    #[test]
+    fn a_turf_look_keeps_glide_size_and_animate_movement() {
+        with_test_vm(|vm| {
+            let frame = vm.standalone_frame(WORLD, 0);
+            let [glide, movement, alpha] = ["glide_size", "animate_movement", "alpha"].map(|n| vm.alloc_name(n));
+            let source = create(vm, "/mutable_appearance");
+            let turf = vm.heap().alloc(class(vm, "/turf"), &[]);
+            vm.heap().set(source, alpha, Val::num(9.0));
+            vm.write_appearance(&frame, turf, Val::object(source));
+            assert_eq!((vm.heap().own(turf, glide), vm.heap().own(turf, movement)), (None, None), "defaults are not stored");
+            vm.heap().set(source, glide, Val::num(6.0));
+            vm.heap().set(source, movement, Val::num(3.0));
+            vm.write_appearance(&frame, turf, Val::object(source));
+            let look = vm.read_appearance(&frame, Val::object(turf));
+            assert_eq!(vm.appearance_field(look, glide), Val::num(6.0));
+            assert_eq!(vm.appearance_field(look, movement), Val::num(3.0));
+            // And gives them up again for a look without them.
+            let blank = create(vm, "/mutable_appearance");
+            vm.write_appearance(&frame, turf, Val::object(blank));
+            let look = vm.read_appearance(&frame, Val::object(turf));
+            assert_eq!((vm.appearance_field(look, glide), vm.appearance_field(look, movement)), (Val::num(0.0), Val::num(1.0)));
+        });
+    }
+
+    #[test]
+    fn an_unset_pointer_and_a_zero_pointer_are_two_looks() {
+        with_test_vm(|vm| {
+            let frame = vm.standalone_frame(WORLD, 0);
+            let pointer = vm.alloc_name("mouse_over_pointer");
+            let unset = vm.read_appearance(&frame, Val::object(create(vm, "/image")));
+            let image = create(vm, "/image");
+            vm.heap().set(image, pointer, Val::num(0.0));
+            let zero = vm.read_appearance(&frame, Val::object(image));
+            assert_ne!(unset, zero);
+            assert_eq!((vm.appearance_field(unset, pointer), vm.appearance_field(zero, pointer)), (Val::null(), Val::num(0.0)));
+            vm.heap().set(image, pointer, Val::null());
+            assert_eq!(vm.read_appearance(&frame, Val::object(image)), unset);
+        });
+    }
+
+    #[test]
+    fn image_coordinates_are_those_of_the_turf_it_is_on() {
+        with_test_vm(|vm| {
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let turf = vm.heap().alloc(class(vm, "/turf"), &[]);
+            vm.world.grid.borrow_mut().positions.insert(turf, (3, 4, 2));
+            let holder = vm.heap().alloc(class(vm, "/obj"), &[(vm.world.loc_id_spatial, Val::object(turf))]);
+            let image = create(vm, "/image");
+            let read = |vm: &Vm, frame: &mut Frame| {
+                frame.set_cache(Val::object(image));
+                [vm.world.x_id, vm.world.y_id, vm.world.z_id].map(|id| get_var(frame, &Var::Field(id)).as_f32())
+            };
+            assert_eq!(read(vm, &mut frame), [0.0; 3]);
+            vm.heap().set(image, vm.world.loc_id_spatial, Val::object(turf));
+            assert_eq!(read(vm, &mut frame), [3.0, 4.0, 2.0]);
+            vm.heap().set(image, vm.world.loc_id_spatial, Val::object(holder));
+            assert_eq!(read(vm, &mut frame), [0.0; 3]);
+        });
+    }
+
+    #[test]
+    fn settled_rows_stay_sorted_for_lookup() {
+        with_types(|vm| {
+            for path in [CUE, DEEP, TYPED] {
+                let class = class(vm, path) as usize;
+                assert!(vm.world.class_initials[class].is_sorted_by_key(|&(id, _)| id), "{path}");
+                let plane = vm.alloc_name("plane");
+                assert!(class_default_value(&vm.world.class_defaults, &vm.world.class_tags, class as u32, plane).is_some());
+            }
         });
     }
 }

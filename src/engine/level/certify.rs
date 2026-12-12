@@ -429,6 +429,8 @@ pub(super) fn parse_static_overlay(cx: &BridgeCx, value: Val) -> Result<Val, Str
         "mouse_opacity",
         "name",
         "invisibility",
+        "glide_size",
+        "animate_movement",
     ] {
         allowed.extend(vm.string_ids(name));
     }
