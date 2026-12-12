@@ -11,7 +11,9 @@ use std::sync::Arc;
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
 
+mod recolor;
 mod retired;
+use recolor::{Change, Recolored};
 use retired::PixelSlots;
 
 pub(crate) const PIXELS: u8 = 0xFE;
@@ -208,37 +210,40 @@ impl Icon {
         let columns = (1..=count).find(|c| c * c >= count).unwrap_or(1);
         let rows = count.div_ceil(columns);
         let (sheet_width, sheet_height) = (columns * self.width, rows * self.height);
-        let pixel_at = |x: usize, y: usize| -> Pixel {
-            let tile = (y / self.height) * columns + x / self.width;
-            tiles
-                .get(tile)
-                .and_then(|t| t.get((y % self.height) * self.width + x % self.width))
-                .copied()
-                .unwrap_or([0, 0, 0, 0])
-        };
+        let mut sheet: Vec<Pixel> = vec![[0; 4]; sheet_width * sheet_height];
+        for (index, tile) in tiles.iter().enumerate() {
+            let corner = index / columns * self.height * sheet_width + index % columns * self.width;
+            for (y, row) in tile.chunks(self.width).take(self.height).enumerate() {
+                let start = corner + y * sheet_width;
+                sheet[start..start + row.len()].copy_from_slice(row);
+            }
+        }
 
         let mut palette: Vec<Pixel> = Vec::new();
         let mut lookup: HashMap<Pixel, u8> = HashMap::new();
         let mut indices = Vec::with_capacity(sheet_width * sheet_height);
         let mut truecolor = false;
-        'scan: for y in 0..sheet_height {
-            for x in 0..sheet_width {
-                let px = pixel_at(x, y);
-                let i = match lookup.get(&px) {
+        // Most pixels repeat the one before them.
+        let mut last: Option<(Pixel, u8)> = None;
+        for &px in &sheet {
+            let i = match last {
+                Some((previous, i)) if previous == px => i,
+                _ => match lookup.get(&px) {
                     Some(&i) => i,
                     None => {
                         if palette.len() == 256 {
                             truecolor = true;
-                            break 'scan;
+                            break;
                         }
                         palette.push(px);
                         let i = (palette.len() - 1) as u8;
                         lookup.insert(px, i);
                         i
                     }
-                };
-                indices.push(i);
-            }
+                },
+            };
+            last = Some((px, i));
+            indices.push(i);
         }
 
         let mut ihdr = Vec::with_capacity(13);
@@ -249,11 +254,10 @@ impl Icon {
         if truecolor {
             // More than 256 distinct colours do not fit a palette: write RGBA.
             ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-            for y in 0..sheet_height {
+            raw.reserve_exact(sheet_height * (sheet_width * size_of::<Pixel>() + 1));
+            for row in sheet.chunks(sheet_width) {
                 raw.push(0);
-                for x in 0..sheet_width {
-                    raw.extend_from_slice(&pixel_at(x, y));
-                }
+                raw.extend_from_slice(row.as_flattened());
             }
         } else {
             let depth: u8 = match palette.len() {
@@ -349,6 +353,10 @@ struct CachedIcon {
 // the same bucket must still share their decoded buffers on the next lookup.
 const PIXEL_CACHE_SLOTS: usize = 2048;
 
+/// Icon allocations whose exported resource is remembered (`pixel_resource`).
+/// One body is drawn from a handful of recoloured icon files in turn.
+const LAST_PIXELS: usize = 16;
+
 #[derive(Clone, Copy, Hash, PartialEq, Eq)]
 struct ResourceSelection {
     resource: u32,
@@ -376,6 +384,7 @@ pub(crate) struct DecodedIcons {
     insertions: usize,
     selections: Vec<Vec<(ResourceSelection, Weak<Icon>)>>,
     selection_hits: u64,
+    recolored: Recolored,
 }
 
 impl Default for DecodedIcons {
@@ -390,7 +399,8 @@ impl Default for DecodedIcons {
 impl DecodedIcons {
     fn with_limit(limit: usize) -> Self {
         Self { entries: HashMap::new(), bytes: 0, limit, oldest: None, newest: None,
-            live_bases: HashMap::new(), insertions: 0, selections: Vec::new(), selection_hits: 0 }
+            live_bases: HashMap::new(), insertions: 0, selections: Vec::new(), selection_hits: 0,
+            recolored: Recolored::from_env() }
     }
 
     pub(crate) fn memory_stats(&self) -> (usize, usize, usize, usize) {
@@ -398,7 +408,7 @@ impl DecodedIcons {
     }
 
     fn values(&self) -> impl Iterator<Item = &Rc<Icon>> {
-        self.entries.values().map(|entry| &entry.icon)
+        self.entries.values().map(|entry| &entry.icon).chain(self.recolored.values())
     }
 
     fn selection(&mut self, key: ResourceSelection) -> Option<Rc<Icon>> {
@@ -572,7 +582,7 @@ impl ExportedResource {
 pub(crate) struct AppearanceIcons {
     /// Repeated appearance updates often use the same immutable pixel allocation.
     /// A weak reference releases its pixels and cannot alias a recycled address.
-    last_pixels: Option<(Weak<Icon>, Val)>,
+    last_pixels: std::collections::VecDeque<(Weak<Icon>, Val)>,
     private_slots_retired: u64,
     pixel_encodes: u64,
     reused_file_encodes: u64,
@@ -646,6 +656,7 @@ impl IconStore<'_> {
         serde_json::json!({
             "private_slots_retired": appearances.private_slots_retired,
             "resource_selection_hits": self.decoded.borrow().selection_hits,
+            "recolor_hits": self.decoded.borrow().recolored.hits,
             "pixel_encodes": appearances.pixel_encodes,
             "reused_file_encodes": appearances.reused_file_encodes,
             "shared_exports": appearances.shared_exports,
@@ -722,11 +733,12 @@ impl IconStore<'_> {
     }
 
     fn pixel_resource(&self, pixels: &mut Rc<Icon>) -> Val {
-        if let Some((previous, value)) = &self.appearance.borrow().last_pixels
-            && previous.as_ptr() == Rc::as_ptr(pixels)
+        if let Some((_, value)) = self.appearance.borrow().last_pixels.iter()
+            .find(|(previous, _)| previous.as_ptr() == Rc::as_ptr(pixels))
         {
             return *value;
         }
+        let given = Rc::downgrade(pixels);
         let old_len = self.dynamic.borrow().len();
         let value = self.intern_appearance_resource(pixels.file_bytes(), pixels.ref_bytes(), Some(pixels));
         let mut appearances = self.appearance.borrow_mut();
@@ -734,7 +746,14 @@ impl IconStore<'_> {
         if self.dynamic.borrow().len() == old_len {
             appearances.reused_file_encodes += 1;
         }
-        appearances.last_pixels = Some((Rc::downgrade(pixels), value));
+        // An equal icon exported before may have taken the place of this one.
+        // Either allocation is the same resource from here on.
+        for pixels in [given, Rc::downgrade(pixels)] {
+            if appearances.last_pixels.len() == LAST_PIXELS {
+                appearances.last_pixels.pop_front();
+            }
+            appearances.last_pixels.push_back((pixels, value));
+        }
         value
     }
 
@@ -1134,7 +1153,7 @@ fn alpha_mul(a: u8, b: u8) -> u8 {
 
 /// The per-pixel operation of an icon-with-icon `Blend`. DM's `ICON_AND` is the
 /// same operation as `ICON_ADD` (byondcore: one function serves both).
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum IconOp {
     Add,
     Subtract,
@@ -1762,40 +1781,30 @@ impl Vm<'_> {
         if self.zero_sized_icon(base) {
             return Ok(base);
         }
-        let mut result = self.icon_pixels(base)?;
-        let base = Icon::edit(&mut result);
-        let color = if source.tag == 0x06 {
+        let base = self.icon_pixels(base)?;
+        let op = IconOp::from_function(mode as u8);
+        let change = if source.tag == 0x06 {
             // Blend accepts the same colour strings as the rest of DM: #rgb,
             // #rgba, #rrggbb, #rrggbbaa and HTML colour names.
             let text = self.string_of(source.data);
             let (rgb, alpha) =
                 super::colors::parse(text.as_ref()).ok_or("invalid icon blend color")?;
             let [_, r, g, b] = rgb.to_be_bytes();
-            Some([r, g, b, alpha.unwrap_or(255)])
+            Change::Color(op, [r, g, b, alpha.unwrap_or(255)])
         } else {
-            None
+            // The opcode hands x and y over as 16-bit numbers; a missing one reads
+            // as 0 (`icon.Blend(I, f)` compiles to 0x0e0, which passes 1,1).
+            let (x, y) = (
+                i64::from(x.as_f32() as i32 as i16) - 1,
+                i64::from(y.as_f32() as i32 as i16) - 1,
+            );
+            Change::Icon(op, self.read_icon(source)?, x, y)
         };
-        if let Some(color) = color {
-            if let Some(op) = IconOp::from_function(mode as u8) {
-                for state in &mut base.states {
-                    for pixels in &mut state.tiles {
-                        for pixel in pixels {
-                            op.apply_color(pixel, color);
-                        }
-                    }
-                }
-            }
-            return Ok(self.store_icon(result));
-        }
-        let source = self.read_icon(source)?;
-        // The opcode hands x and y over as 16-bit numbers; a missing one reads
-        // as 0 (`icon.Blend(I, f)` compiles to 0x0e0, which passes 1,1).
-        let (x, y) = (
-            i64::from(x.as_f32() as i32 as i16) - 1,
-            i64::from(y.as_f32() as i32 as i16) - 1,
-        );
-        blend_icons(base, &source, IconOp::from_function(mode as u8), x, y);
-        Ok(self.store_icon(result))
+        Ok(self.store_icon(self.recolor(base, change)))
+    }
+
+    fn recolor(&self, icon: Rc<Icon>, change: Change) -> Rc<Icon> {
+        self.icon_store.decoded.borrow_mut().recolored.change(icon, change)
     }
 
     pub(crate) fn shift_icon(
@@ -2012,24 +2021,7 @@ impl Vm<'_> {
             }
             _ => return Err("bad icon operation".into()),
         }
-        let mut result = self.icon_pixels(base)?;
-        for state in &mut Icon::edit(&mut result).states {
-            // Transparent pixels are mapped too, keeping their stored RGB: an alpha
-            // offset makes them visible (dd.exe, tests/probes_diff/iconops T29).
-            for pixel in state.tiles.iter_mut().flatten() {
-                let [r, g, b, a] = pixel.map(f32::from);
-                let input = [r, g, b, a, 255.0];
-                for (channel, component) in pixel.iter_mut().enumerate() {
-                    let value: f32 = matrix
-                        .iter()
-                        .zip(input)
-                        .map(|(row, value)| row[channel] * value)
-                        .sum();
-                    *component = value.round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        Ok(self.store_icon(result))
+        Ok(self.store_icon(self.recolor(self.icon_pixels(base)?, Change::Matrix(matrix))))
     }
 
     /// icon.DrawBox(rgb, x1, y1, x2 = x1, y2 = y1): fill the rectangle (corners in
@@ -2095,15 +2087,7 @@ impl Vm<'_> {
         }
         let factor = |v: Val| if v.tag == 0 || v.as_f32() < 0.0 { r } else { v.as_f32() };
         let factors = [r, factor(g), factor(b)];
-        let mut result = self.icon_pixels(value)?;
-        for state in &mut Icon::edit(&mut result).states {
-            for pixel in state.tiles.iter_mut().flatten() {
-                for (component, k) in pixel.iter_mut().zip(factors) {
-                    *component = (f32::from(*component) * k).round().clamp(0.0, 255.0) as u8;
-                }
-            }
-        }
-        Ok(self.store_icon(result))
+        Ok(self.store_icon(self.recolor(self.icon_pixels(value)?, Change::Intensity(factors))))
     }
 
     pub(crate) fn crop_icon(&self, value: Val, [x1, y1, x2, y2]: [i32; 4]) -> Result<Val, String> {
@@ -2567,6 +2551,33 @@ mod client_ordinal_tests {
         store.set_resource_meta(id, 0, Vec::new());
         assert_eq!(store.digest_resource(id, Vm::sha1_text).as_deref(), Some("da39a3ee5e6b4b0d3255bfef95601890afd80709"));
         assert!(store.digest_resource(id + 1, Vm::md5_text).is_none());
+    }
+
+    #[test]
+    fn a_few_exported_icons_are_remembered_in_turn() {
+        let store = store();
+        let mut images: Vec<_> = (0..4).map(|i| pixels([i, 2, 3, 255])).collect();
+        let exported: Vec<_> = images.iter_mut().map(|image| store.pixel_resource(image)).collect();
+        assert_eq!(store.appearance.borrow().pixel_encodes, 4);
+        for _ in 0..3 {
+            for (image, resource) in images.iter_mut().zip(&exported) {
+                assert_eq!(store.pixel_resource(image).data, resource.data);
+            }
+        }
+        assert_eq!(store.appearance.borrow().pixel_encodes, 4);
+        // An equal icon takes the place of the copy; the copy is known as well.
+        let copy = Rc::new((*images[0]).clone());
+        for _ in 0..2 {
+            let mut given = Rc::clone(&copy);
+            assert_eq!(store.pixel_resource(&mut given).data, exported[0].data);
+        }
+        assert_eq!(store.appearance.borrow().pixel_encodes, 5);
+        for i in 0..40 {
+            store.pixel_resource(&mut pixels([9, i, 3, 255]));
+        }
+        assert!(store.appearance.borrow().last_pixels.len() <= LAST_PIXELS);
+        assert_eq!(store.pixel_resource(&mut images[0]).data, exported[0].data);
+        assert_eq!(store.appearance.borrow().pixel_encodes, 46);
     }
 
     #[test]

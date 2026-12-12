@@ -88,6 +88,32 @@ const PERIODIC_TICKS_DEFAULT: u64 = 200;
 const ALLOC_TRIGGER_STRINGS: u64 = 8192;
 const ALLOC_TRIGGER_MIN_TICKS: u64 = 20;
 
+/// How long a scan no unload asked for may wait, in ticks and in strings made
+/// since the last one.
+#[derive(Clone, Copy)]
+struct Age { ticks: u64, strings: u64 }
+
+/// A served world scans in the spare time after a tick once this old. The scan
+/// stops the game thread for tens of milliseconds, so inside a tick it made
+/// that tick long; the strings it frees are a few megabytes a minute.
+const SPARE_AGE: Age = Age { ticks: 1200, strings: 64 * 1024 };
+/// A served world that never has that much spare time scans at the ordinary
+/// tick boundary once this old.
+const BUSY_AGE: Age = Age { ticks: 6000, strings: 1024 * 1024 };
+/// Assumed stop of a scan before the first one of the round is timed.
+const FIRST_PAUSE: std::time::Duration = std::time::Duration::from_millis(30);
+/// Spare time left over after a scan, for the next tick to start on time.
+const SPARE_MARGIN: std::time::Duration = std::time::Duration::from_millis(3);
+
+/// `RUSTDREAM_DISABLE=value_gc_spare_time`: scan on the fixed period inside the tick.
+fn spare_time_scans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var_os("RUSTYOND_VALUE_GC_TICKS").is_none()
+            && crate::tick_gate::feature_enabled("value_gc_spare_time")
+    })
+}
+
 fn serial() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("RUSTYOND_VALUE_GC_SERIAL").is_some())
@@ -342,6 +368,10 @@ pub(crate) struct ScanState {
     previous_appearances: Bits,
     pub(crate) last: Option<Value>,
     last_tick: Option<u64>,
+    /// The serve loop offers spare time, so the tick boundary may wait for it.
+    spare_offered: bool,
+    /// How long the last scan stopped the game thread.
+    last_pause: Option<std::time::Duration>,
     deferred: u64,
     guard_totals: [u64; 2],
     /// Distinct string, appearance and pixloc values in class defaults.
@@ -361,6 +391,17 @@ pub(crate) struct ScanState {
     /// `object_stats`: field fingerprints per object slot and per tile slot.
     fingerprints: [Vec<AtomicU64>; 2],
     test_object_stats: bool,
+}
+
+impl ScanState {
+    fn aged(&self, age: Age, now: u64, allocations: u64) -> bool {
+        let elapsed = now.saturating_sub(self.last_tick.unwrap_or(0));
+        age.ticks > 0 && now > 0 && (
+            elapsed >= age.ticks
+            || (elapsed >= ALLOC_TRIGGER_MIN_TICKS
+                && allocations.saturating_sub(self.last_allocs) >= age.strings)
+        )
+    }
 }
 
 #[derive(Default)]
@@ -543,17 +584,35 @@ impl Vm<'_> {
             } else if unloads.saturating_sub(state.last_unloads) >= interval() {
                 (true, true)
             } else {
-                let ticks = periodic_ticks();
-                let elapsed = now.saturating_sub(state.last_tick.unwrap_or(0));
-                let periodic = ticks > 0 && now > 0 && (
-                    elapsed >= ticks
-                    || (elapsed >= ALLOC_TRIGGER_MIN_TICKS
-                        && allocs.saturating_sub(state.last_allocs) >= ALLOC_TRIGGER_STRINGS)
-                );
-                (periodic, false)
+                let age = if state.spare_offered { BUSY_AGE } else {
+                    Age { ticks: periodic_ticks(), strings: ALLOC_TRIGGER_STRINGS }
+                };
+                (state.aged(age, now, allocs), false)
             }
         };
         if !due || !self.value_scan_quiet() { return; }
+        self.value_scan_now(unloads, by_unload);
+    }
+
+    /// Serve loop, after a tick and the commands that came with it: run an aged
+    /// scan if it fits in `spare`, the time left before the next tick is due.
+    pub(crate) fn value_scan_in_spare_time(&self, spare: std::time::Duration) {
+        if (mode() == Mode::Off && !string_reclaim()) || every_tick() || !spare_time_scans() { return; }
+        let now = self.now.get();
+        {
+            let mut state = self.value_scan.borrow_mut();
+            state.spare_offered = true;
+            if spare < state.last_pause.unwrap_or(FIRST_PAUSE) + SPARE_MARGIN
+                || !state.aged(SPARE_AGE, now, self.world.dyn_strings.borrow().allocations) { return; }
+        }
+        if !self.value_scan_quiet() { return; }
+        let unloads = self.world.ref_counts.borrow().completed_unloads;
+        self.value_scan_now(unloads, false);
+    }
+
+    fn value_scan_now(&self, unloads: u64, by_unload: bool) {
+        let now = self.now.get();
+        let started = std::time::Instant::now();
         match self.scan_values() {
             Ok(report) => {
                 if mode() != Mode::Off || by_unload {
@@ -562,6 +621,7 @@ impl Vm<'_> {
                 let mut state = self.value_scan.borrow_mut();
                 state.last_unloads = unloads;
                 state.last_tick = Some(now);
+                state.last_pause = Some(started.elapsed());
                 state.last_allocs = self.world.dyn_strings.borrow().allocations;
                 state.last = Some(report);
             }
@@ -1895,6 +1955,48 @@ mod tests {
             assert_eq!(freed_from_batch1, ALLOC_TRIGGER_STRINGS as usize,
                 "allocation-pressure trigger must reclaim burst without unloads");
             assert_eq!(vm.world.ref_counts.borrow().completed_unloads, 0);
+        });
+    }
+
+    #[test]
+    fn a_served_world_scans_in_spare_time_and_inside_a_tick_only_when_far_overdue() {
+        with_test_vm(|vm| {
+            let pool = std::mem::take(&mut *vm.world.dyn_strings.borrow_mut());
+            *vm.world.dyn_strings.borrow_mut() = pool.with_reclaim(true);
+            let cycles = |vm: &Vm<'_>| vm.value_scan.borrow().cycles;
+            let ample = std::time::Duration::from_secs(60);
+            let pause = |vm: &Vm<'_>, ms| vm.value_scan.borrow_mut().last_pause = Some(std::time::Duration::from_millis(ms));
+
+            // The loop's first offer moves the tick boundary off its short period.
+            vm.now.set(PERIODIC_TICKS_DEFAULT);
+            vm.value_scan_in_spare_time(ample);
+            vm.value_scan_if_due();
+            assert_eq!(cycles(vm), 0);
+
+            // Old enough, but the last scan took longer than the time left.
+            vm.now.set(SPARE_AGE.ticks);
+            pause(vm, 30);
+            vm.value_scan_in_spare_time(std::time::Duration::from_millis(32));
+            vm.value_scan_if_due();
+            assert_eq!(cycles(vm), 0);
+            vm.value_scan_in_spare_time(std::time::Duration::from_millis(33));
+            assert_eq!(cycles(vm), 1);
+
+            // No spare time for long enough: the tick boundary does it.
+            pause(vm, 30);
+            vm.now.set(SPARE_AGE.ticks + BUSY_AGE.ticks - 1);
+            vm.value_scan_in_spare_time(std::time::Duration::ZERO);
+            vm.value_scan_if_due();
+            assert_eq!(cycles(vm), 1);
+            vm.now.set(SPARE_AGE.ticks + BUSY_AGE.ticks);
+            vm.value_scan_if_due();
+            assert_eq!(cycles(vm), 2);
+
+            // A finished unload is still collected at its own boundary.
+            vm.now.set(vm.now.get() + 1);
+            vm.world.ref_counts.borrow_mut().completed_unloads += interval();
+            vm.value_scan_if_due();
+            assert_eq!(cycles(vm), 3);
         });
     }
 

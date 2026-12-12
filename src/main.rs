@@ -16,6 +16,7 @@ mod bytecode;
 mod commands;
 mod serve_samples;
 mod slow_tick;
+mod tick_gate;
 mod latency;
 mod load_client;
 mod tgui_trace;
@@ -5141,6 +5142,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 let mut hover_state: HashMap<u64, HoverState> = HashMap::new();
                 let mut world_arg_cache = WorldArgCache::default();
                 let mut last_tick = std::time::Instant::now();
+                let mut tick_gate = tick_gate::TickGate::from_env();
                 let mut door_waiting = door_verified;
                 let has_station_master = door_verified
                     && vm.proc_index.contains_key("/datum/controller/master/Initialize")
@@ -5257,7 +5259,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         / f64::from(vm.world.tick_lag.get()).max(0.01)) as u64);
                     lifecycle::answer_world_topics(&vm, &mut server, &mut pending_logins);
                     let work_started = std::time::Instant::now();
-                    if last_tick.elapsed() >= tick_interval {
+                    if tick_gate.start(last_tick.elapsed() >= tick_interval) {
                         let interval = last_tick.elapsed();
                         if serve_timing_enabled() && interval > std::time::Duration::from_millis(100) {
                             eprintln!("[serve-interval] tick={} world_time={} interval_us={}", vm.now.get(), vm.world.time.get(), interval.as_micros());
@@ -5573,6 +5575,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         dispatch_stat_tabs(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                     }
+                    vm.value_scan_in_spare_time(tick_interval.saturating_sub(last_tick.elapsed()));
                     busy += work_started.elapsed();
                 };
                 if let Some(capture) = capture {

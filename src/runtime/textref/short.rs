@@ -65,12 +65,61 @@ impl SlotOwners {
     fn bytes(&self) -> usize { self.low.capacity() * size_of::<u32>() + self.high.bytes() }
 }
 
+const SHARDS: usize = 256;
+
+/// Slot of each remapped handle that outlived its recent page. A table that grows, or
+/// clears out its removed entries, hashes every entry again, and this one has to read
+/// each entry's handle from `by_slot` to do it. As one table that stopped the game for
+/// 60 ms at 1.8 million live handles and 110 ms at 3.7 million, inside whichever list or
+/// datum came next. Split by page of handles, one small part does it at a time.
+/// `RUSTDREAM_DISABLE=split_handle_index` keeps it in one table.
+struct HandleIndex(Box<[HashTable<u32>]>); // stores only slots; by_slot owns the handle used for equality
+
+impl Default for HandleIndex {
+    fn default() -> Self {
+        Self::new(if crate::tick_gate::feature_enabled("split_handle_index") { SHARDS } else { 1 })
+    }
+}
+
+impl HandleIndex {
+    fn new(shards: usize) -> Self {
+        debug_assert!(shards.is_power_of_two());
+        Self((0..shards).map(|_| HashTable::new()).collect())
+    }
+
+    #[inline]
+    fn shard(&self, handle: u32) -> usize { (handle as usize / RECENT) & (self.0.len() - 1) }
+
+    fn find(&self, handle: u32, by_slot: &SlotOwners) -> Option<u32> {
+        self.0[self.shard(handle)]
+            .find(hash(handle), |&slot| by_slot.get(slot as usize) == Some(handle)).copied()
+    }
+
+    /// `by_slot` must already name `handle` as the owner of `slot`.
+    fn insert(&mut self, handle: u32, slot: u32, by_slot: &SlotOwners) {
+        let shard = self.shard(handle);
+        self.0[shard].insert_unique(hash(handle), slot, |&s| hash(by_slot.get(s as usize).unwrap()));
+    }
+
+    fn remove(&mut self, handle: u32, by_slot: &SlotOwners) -> Option<u32> {
+        let shard = self.shard(handle);
+        self.0[shard].find_entry(hash(handle), |&s| by_slot.get(s as usize) == Some(handle))
+            .ok().map(|entry| entry.remove().0)
+    }
+
+    fn len(&self) -> usize { self.0.iter().map(HashTable::len).sum() }
+
+    fn bytes(&self) -> usize {
+        self.0.len() * size_of::<HashTable<u32>>() + self.0.iter().map(HashTable::allocation_size).sum::<usize>()
+    }
+}
+
 #[derive(Default)]
 pub(super) struct ShortSlots {
     direct: IdBits,
     exposed: IdBits,
     recent: RecentPage,
-    by_handle: HashTable<u32>, // stores only slots; by_slot owns the handle used for equality
+    by_handle: HandleIndex,
     by_slot: SlotOwners,
     free: Vec<u32>,
     // The first possible never-issued slot when the natural handle exceeds 24 bits.
@@ -87,7 +136,7 @@ impl ShortSlots {
             let slot = self.recent.slots[offset];
             (slot != UNBOUND).then_some(slot)
         } else {
-            self.by_handle.find(hash(handle), |&slot| self.by_slot.get(slot as usize) == Some(handle)).copied()
+            self.by_handle.find(handle, &self.by_slot)
         };
         remapped.or_else(|| (handle <= MAX_TEXT_SLOT && self.direct.contains(handle)).then_some(handle))
     }
@@ -134,7 +183,7 @@ impl ShortSlots {
                 for (offset, old) in self.recent.slots.iter_mut().enumerate() {
                     if *old == UNBOUND { continue; }
                     let key = self.recent.base + offset as u32;
-                    self.by_handle.insert_unique(hash(key), *old, |&s| hash(self.by_slot.get(s as usize).unwrap()));
+                    self.by_handle.insert(key, *old, &self.by_slot);
                     *old = UNBOUND;
                 }
                 self.recent.used = 0;
@@ -148,7 +197,7 @@ impl ShortSlots {
             self.recent.used += 1;
         } else {
             // An older handle can acquire its first slot after exhaustion.
-            self.by_handle.insert_unique(hash(handle), slot, |&s| hash(self.by_slot.get(s as usize).unwrap()));
+            self.by_handle.insert(handle, slot, &self.by_slot);
         }
     }
 
@@ -167,8 +216,7 @@ impl ShortSlots {
             if slot != UNBOUND { self.recent.used -= 1; }
             (slot != UNBOUND).then_some(slot)
         } else {
-            self.by_handle.find_entry(hash(handle), |&s| self.by_slot.get(s as usize) == Some(handle))
-                .ok().map(|entry| entry.remove().0)
+            self.by_handle.remove(handle, &self.by_slot)
         };
         let slot = if let Some(slot) = remapped {
             self.by_slot.clear(slot as usize);
@@ -182,7 +230,7 @@ impl ShortSlots {
 
     pub(super) fn stats(&self) -> (usize, usize, usize, usize) {
         let remapped = self.by_handle.len() + self.recent.used;
-        let bytes = self.by_handle.allocation_size() + self.by_slot.bytes() + size_of::<RecentPage>()
+        let bytes = self.by_handle.bytes() + self.by_slot.bytes() + size_of::<RecentPage>()
             + self.free.capacity() * size_of::<u32>() + self.direct.bytes() + self.exposed.bytes();
         (self.direct.len() + remapped, remapped, self.free.len(), bytes)
     }
@@ -255,5 +303,51 @@ mod tests {
         assert_eq!((live, remapped, free), (COUNT as usize, COUNT as usize, 0));
         assert!(bytes < 20 << 20);
         assert_eq!(slots.spelling(MAX_TEXT_SLOT + COUNT), Some(COUNT - 1));
+    }
+
+    fn churned(shards: usize, count: u32) -> (ShortSlots, std::time::Duration) {
+        let mut slots = ShortSlots { by_handle: HandleIndex::new(shards), ..Default::default() };
+        for id in 0..count { slots.bind(id); }
+        for id in (0..count).rev() { slots.release(id); }
+        let mut longest = std::time::Duration::ZERO;
+        for id in 0..count {
+            let start = std::time::Instant::now();
+            slots.bind(MAX_TEXT_SLOT + 1 + id);
+            longest = longest.max(start.elapsed());
+        }
+        (slots, longest)
+    }
+
+    #[test]
+    fn a_split_index_answers_like_one_table_and_no_part_holds_much_of_it() {
+        const COUNT: u32 = 200_000;
+        let (mut one, _) = churned(1, COUNT);
+        let (mut split, _) = churned(SHARDS, COUNT);
+        let biggest = split.by_handle.0.iter().map(HashTable::capacity).max().unwrap();
+        assert!(biggest * 64 <= one.by_handle.0[0].capacity(), "{biggest}");
+        for round in 0..2u32 {
+            for id in 0..COUNT {
+                let handle = MAX_TEXT_SLOT + 1 + id;
+                assert_eq!(split.spelling(handle), one.spelling(handle));
+                assert_eq!(split.handle(id), one.handle(id));
+            }
+            assert_eq!(split.stats().0, one.stats().0);
+            assert_eq!(split.stats().1, one.stats().1);
+            for slots in [&mut one, &mut split] {
+                for id in (0..COUNT).filter(|id| id % 3 == round) { slots.release(MAX_TEXT_SLOT + 1 + id); }
+                for id in 0..COUNT / 4 { slots.bind(MAX_TEXT_SLOT + 1 + COUNT * (round + 1) + id); }
+            }
+        }
+    }
+
+    /// Prints the longest single call while one table would double at 0.9, 1.8 and 3.7 million.
+    #[test]
+    #[ignore = "a measurement"]
+    fn longest_bind_with_one_table_and_with_a_split_one() {
+        for count in [1_000_000, 2_000_000, 4_000_000] {
+            for shards in [1, SHARDS] {
+                println!("{count} handles, {shards} tables: {:?}", churned(shards, count).1);
+            }
+        }
     }
 }
