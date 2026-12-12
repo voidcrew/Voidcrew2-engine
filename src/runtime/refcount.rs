@@ -2468,7 +2468,7 @@ impl<'a> Vm<'a> {
     /// that has not shadowed the field, so a fresh object can still reach them
     /// long after the object that first used them went away.
     pub(super) fn for_each_class_default_value(&self, mut visit: impl FnMut(Val)) {
-        for row in self.world.class_defaults.iter() {
+        for row in self.world.class_defaults.iter().chain(&self.world.class_initials) {
             for &(_, value) in row {
                 visit(value);
             }

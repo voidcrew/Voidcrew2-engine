@@ -1829,8 +1829,11 @@ pub(super) fn is_potentially_wide(vm: &Vm<'_>, id: u32) -> bool {
     false
 }
 
+/// Where a live record's pixel offsets come from. An `/image` also sends its other
+/// vars exactly as DM reads them: a null or a zero written over a type's value is
+/// sent, never the type's value again.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum PixelOffsets { Hud, Direct, Zero }
+enum PixelOffsets { Hud, Direct, Zero, Image }
 
 impl PixelOffsets {
     fn for_atom(role: AtomRole, kind: u8) -> Self {
@@ -1855,12 +1858,15 @@ fn pixel_offsets_follow_record_role_and_atom_kind() {
 /// live atom. A var that is not set anywhere (own field or class default)
 /// keeps the record's template value, which is that var's built-in default.
 fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[ResourceFile], id: u32, record: &mut AppearanceRecord, offsets: PixelOffsets) {
-    record.suffix = text_any(source, id, "suffix");
-    let text = text_any(source, id, "text");
+    let image = offsets == PixelOffsets::Image;
+    let text_var = |name: &str| if image { text_any_live(source, id, name) } else { text_any(source, id, name) };
+    let hud_var = |name: &str| if image { number_any(source, id, name) } else { hud_number(source, id, name) };
+    record.suffix = text_var("suffix");
+    let text = text_var("text");
     if !text.is_empty() {
         record.text = text;
     }
-    record.maptext = text_any(source, id, "maptext");
+    record.maptext = text_var("maptext");
     for (slot, name) in record.maptext_size.iter_mut().zip(["maptext_width", "maptext_height"]) {
         if let Some(v) = number_any(source, id, name) {
             *slot = v.clamp(0.0, 65535.0) as u16;
@@ -1889,11 +1895,11 @@ fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[Resourc
         PixelOffsets::Zero => [0; 4],
         mode => ["pixel_x", "pixel_y", "pixel_w", "pixel_z"].map(|name| {
             let number = if mode == PixelOffsets::Direct { number_any(source, id, name) }
-                else { hud_number(source, id, name) };
+                else { hud_var(name) };
             number.map_or(0, clamp_i16)
         }),
     };
-    if let Some(glide) = hud_number(source, id, "glide_size") {
+    if let Some(glide) = hud_var("glide_size") {
         v.glide_size = glide.abs();
     }
     v.transform = transform_any(source, id);
@@ -1909,11 +1915,11 @@ fn fill_live_record<'a>(source: &impl AppearanceSource<'a>, resources: &[Resourc
     if let Some(n) = number_any(source, id, "blend_mode") {
         v.blend_mode = n.clamp(0.0, 255.0) as u8;
     }
-    if let Some(n) = hud_number(source, id, "plane") {
+    if let Some(n) = hud_var("plane") {
         v.plane = clamp_i16(n);
     }
-    v.render_source = text_any(source, id, "render_source");
-    v.render_target = text_any(source, id, "render_target");
+    v.render_source = text_var("render_source");
+    v.render_target = text_var("render_target");
     if let Some(n) = number_any(source, id, "vis_flags") {
         v.vis_flags = n.clamp(0.0, 65535.0) as u16;
     }
@@ -3456,9 +3462,9 @@ pub(super) fn image_appearance_body<'a>(
     let vm = source.vm();
     let mut record = AppearanceRecord::template(world::APP_OBSTACLE)?;
     record.id = appid;
-    record.name = text_bytes_of(vm, field_any(source, object_id, "name"));
+    record.name = text_bytes_of(vm, field_any_live(source, object_id, "name"));
     record.icon = icon_ordinal(vm, resources, field_any_live(source, object_id, "icon"));
-    record.icon_state = text_any(source, object_id, "icon_state");
+    record.icon_state = text_any_live(source, object_id, "icon_state");
     record.dir = number_any(source, object_id, "dir").unwrap_or(2.0) as u8;
     record.layer = number_any(source, object_id, "layer").unwrap_or(-1.0);
     // No derived label: `text` is only what the image sets (filled below).
@@ -3470,7 +3476,7 @@ pub(super) fn image_appearance_body<'a>(
             *slot = cursor_pointer(source, resources, value, sink);
         }
     }
-    fill_live_record(source, resources, object_id, &mut record, PixelOffsets::Hud);
+    fill_live_record(source, resources, object_id, &mut record, PixelOffsets::Image);
     let layered = layered_ids(source, resources, Val::object(object_id), sink);
     record.overlays = sort_layered(&layered.over, false);
     record.underlays = sort_layered(&layered.under, true);
@@ -7153,6 +7159,41 @@ mod tests {
                 assert!(!bound.contains(&area_index));
             },
         );
+    }
+
+    /// What a typed image sends: its type's plane, offsets, text and flags, and the
+    /// written value, zero or null included, once one of them is changed.
+    #[test]
+    fn image_body_sends_type_values_and_written_zeroes() {
+        use crate::runtime::{IMAGE_PATH, TestClassDefault::{Num, Text}, Val};
+        let cue = "/image/cue";
+        let defaults = [
+            (cue, "plane", Num(28.0)), (cue, "appearance_flags", Num(10.0)), (cue, "pixel_x", Num(9.0)),
+            (cue, "name", Text("cue")), (cue, "icon_state", Text("attack")), (cue, "maptext", Text("typed")),
+        ];
+        crate::runtime::with_custom_classes_vm(&[(cue, "/image")], &defaults, |vm| {
+            let mut world = capture_world();
+            let class = vm.class_paths.iter().position(|p| p == cue).unwrap() as u32;
+            let mut fields = std::collections::HashMap::from([(vm.type_field, Val { tag: IMAGE_PATH, data: class })]);
+            vm.image_defaults(class, &mut fields);
+            let image = vm.heap().alloc(class, &fields.into_iter().collect::<Vec<_>>());
+            let send = |world: &mut WireWorld| {
+                let fields = vm.fields_of(image);
+                let recorded = RecordedAppearance { vm, object: image, fields: &fields, filters: &[] };
+                let mut sink = LiveOverlays::new(world);
+                let live = image_appearance_body(vm, &[], image, 0, &mut sink).expect("live");
+                assert_eq!(image_appearance_body(&recorded, &[], image, 0, &mut sink).as_ref(), Some(&live));
+                AppearanceRecord::decode(&live, false).unwrap()
+            };
+            let sent = send(&mut world);
+            assert_eq!((sent.vars.plane, sent.vars.pixel, sent.word >> 21), (28, [9, 0, 0, 0], 10));
+            assert_eq!((sent.name.as_slice(), sent.icon_state.as_str(), sent.maptext.as_str()), (&b"cue"[..], "attack", "typed"));
+            for name in ["plane", "pixel_x", "appearance_flags"] { vm.heap().set(image, vm.alloc_name(name), Val::num(0.0)); }
+            for name in ["name", "icon_state", "maptext"] { vm.heap().set(image, vm.alloc_name(name), Val::null()); }
+            let sent = send(&mut world);
+            assert_eq!((sent.vars.plane, sent.vars.pixel, sent.word >> 21), (0, [0; 4], 0));
+            assert_eq!((sent.name.as_slice(), sent.icon_state.as_str(), sent.maptext.as_str()), (&b""[..], "", ""));
+        });
     }
 
     #[test]

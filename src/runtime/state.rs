@@ -1212,7 +1212,7 @@ pub(crate) fn make_vars_list(f: &Frame) -> Val {
 pub(crate) fn make_vars_list_with(f: &Frame, prefix: &[u32], class_vars: bool) -> Val {
     let cache = f.cache.get();
     // A typepath has no vars list (dd.exe: `P.vars.len` is "Cannot read null.len").
-    if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+    if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH) {
         return Val::null();
     }
     let (proxy, cid) = if cache == WORLD || (cache.tag != 0x29 && f.src == WORLD) {
@@ -1676,7 +1676,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 let subject = f.cache.get();
                 let class_id = if subject.tag == 0x29 {
                     f.heap().class_of(subject.data).map(|class| class as usize)
-                } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                } else if matches!(subject.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH) {
                     Some(subject.data as usize)
                 } else if subject.tag == CLIENT_BUILTIN_VARS_TAG {
                     f.world.client_class.map(|class| class as usize)
@@ -1835,7 +1835,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 let cache = f.cache.get();
                 let cid = if cache.tag == 0x29 {
                     f.heap().class_of(cache.data).map(|class| class as usize)
-                } else if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20) {
+                } else if matches!(cache.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH) {
                     Some(cache.data as usize)
                 } else {
                     None
@@ -1843,9 +1843,8 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                 if let Some(cid) = cid {
                     let par = *f.world.class_parents.get(cid).unwrap_or(&0xFFFF);
                     if par != 0xFFFF && (par as usize) < f.world.class_tags.len() {
-                        let tag = *f.world.class_tags.get(par as usize).unwrap_or(&0x20);
                         return Val {
-                            tag,
+                            tag: f.world.class_path_tag(par as usize),
                             data: par,
                         };
                     }
@@ -1891,7 +1890,7 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
             // this, field_target() falls back to `src`, so TG's `mask.icon_state`
             // loop silently reads the hairstyle datum's state instead of the
             // /datum/hair_mask path's state.
-            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | CLIENT_BUILTIN_VARS_TAG) {
+            if matches!(receiver.tag, 0x08 | 0x09 | 0x0A | 0x0B | 0x20 | IMAGE_PATH | CLIENT_BUILTIN_VARS_TAG) {
                 let cid = if receiver.tag == CLIENT_BUILTIN_VARS_TAG {
                     let Some(c) = f.world.client_class else { return Val::null() };
                     c
@@ -2168,9 +2167,15 @@ impl WorldState {
     /// store: dd.exe builds an instance's appearance from them, so `color = "#FF0000"`
     /// in a type reads back as `#ff0000` and `plane = 40000` as -25536, while
     /// `initial()` still gives the compiled value (overlayplanes_long T43). The alpha
-    /// of a `#rrggbbaa` colour becomes the instance's alpha unless that type or a
-    /// subtype sets `alpha` itself.
-    pub(crate) fn settle_class_defaults(&mut self) {
+    /// of a `#rrggbbaa` colour becomes an atom's alpha unless that type or a subtype
+    /// sets `alpha` itself; an image drops it. An image type with a compiled colour
+    /// matrix takes its alpha from the matrix (`matrix_alphas`, by class), whatever
+    /// `alpha` says.
+    ///
+    /// A new `/mutable_appearance` starts blank whatever its type sets, so for those
+    /// types the live defaults are the blank look and only `initial()`, the bare type
+    /// and the type used as a look keep the compiled values (tests/probes_diff/imagetypes).
+    pub(crate) fn settle_class_defaults(&mut self, matrix_alphas: &HashMap<u32, u8>) {
         use AtomCoercion::{Alpha, Color, Offset, Plane, SignedByte};
         let classes = self.class_defaults.len();
         let visual: Vec<bool> = (0..classes).map(|c| {
@@ -2190,7 +2195,7 @@ impl WorldState {
         // What each type itself says about alpha: `Some(None)` sets `alpha`,
         // `Some(Some(a))` only names a colour that carries one.
         let own_alpha: Vec<Option<Option<u8>>> = (0..classes).map(|class| {
-            if !visual[class] { return None; }
+            if !matches!(self.class_tags.get(class), Some(0x08..=0x0b)) { return None; }
             let parent = parent_of(self, class);
             if raw(self, class, &alphas) != raw(self, parent, &alphas) {
                 return Some(None);
@@ -2212,11 +2217,11 @@ impl WorldState {
                 if settled != value { changes.push((id, settled)); }
             }
             let mut at = class;
-            let inherited = (0..64).find_map(|_| {
+            let inherited = matrix_alphas.get(&(class as u32)).copied().or_else(|| (0..64).find_map(|_| {
                 let found = own_alpha.get(at).copied().flatten();
                 at = parent_of(self, at);
                 found
-            }).flatten();
+            }).flatten());
             if let Some(byte) = inherited {
                 let value = Val::num(f32::from(byte));
                 if raw(self, class, &alphas) != Some(value) {
@@ -2235,7 +2240,48 @@ impl WorldState {
                 initials[class].push((id, compiled));
             }
         }
+        let neuter = self.strings.iter().position(|s| s == "neuter")
+            .map_or_else(Val::null, |id| Val { tag: 0x06, data: id as u32 });
+        let mutable = |world: &Self, class: usize| world.dir_set.is_mutable_class(class as u32);
+        // The root type holds the shared identity matrix.
+        let identity = (0..classes).find(|&class| mutable(self, class) && !mutable(self, parent_of(self, class)))
+            .and_then(|class| self.class_defaults[class].iter()
+                .find(|(id, _)| self.strings.get(*id as usize).is_some_and(|s| s == "transform")))
+            .map_or_else(Val::null, |&(_, value)| value);
+        for class in (0..classes).filter(|&class| self.dir_set.is_mutable_class(class as u32)) {
+            for at in 0..self.class_defaults[class].len() {
+                let (id, compiled) = self.class_defaults[class][at];
+                let blank = match self.strings.get(id as usize).map(String::as_str) {
+                    Some("gender") => neuter,
+                    Some("transform") => identity,
+                    Some(name) => match super::appearance::blank_look(name) {
+                        Some(value) => value,
+                        None => continue,
+                    },
+                    None => continue,
+                };
+                if compiled != blank {
+                    self.class_defaults[class][at].1 = blank;
+                    initials[class].push((id, compiled));
+                }
+            }
+        }
         self.class_initials = initials;
+    }
+
+    /// `class` as a type-path value's tag: an image type is 0x3F, not a datum.
+    pub(crate) fn class_path_tag(&self, class: usize) -> u8 {
+        if self.dir_set.is_image_class(class as u32) { return IMAGE_PATH; }
+        self.class_tags.get(class).copied().unwrap_or(0x20)
+    }
+
+    /// A compiled type value of an appearance var in the form an instance would hold it.
+    pub(super) fn settled_value(&self, id: u32, value: Val) -> Val {
+        match (self.atom_field(id), value.tag) {
+            (Some(field), 0x2a) => field.coerce(value),
+            (Some(field), 0x06) if field.is_color() => self.settled_color(value),
+            _ => value,
+        }
     }
 
     /// A compiled colour string as an atom stores it: lowercase `#rrggbb`, or null for white.
@@ -3321,6 +3367,18 @@ pub(crate) fn builtin_type_path(id: u32) -> Option<&'static str> {
         _ => None,
     }
 }
+/// `/image`, `/mutable_appearance` or a subtype of one. Their type paths carry the
+/// value tag 0x3F (`IMAGE_PATH`), while `class_tags` lists them as datums.
+pub(crate) fn is_image_path(path: &str) -> bool {
+    ["/image", "/mutable_appearance"].iter().any(|root| {
+        path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    })
+}
+
+/// The value tag of an `/image` or `/mutable_appearance` type path, and the
+/// `builtin_var_ids` key of their vars.
+pub(crate) const IMAGE_PATH: u8 = 0x3F;
+
 pub(crate) fn class_type_tag(path: &str) -> u8 {
     // A whole path segment: `/mobile` is a datum, not a mob (dd.exe, builtinwrites T15).
     let under = |root: &str| {
@@ -4405,7 +4463,7 @@ pub(super) mod multi_vm_tests {
                 ref_counts: Rc::new(RefCell::new(Default::default())),
                 ticker: TickerWorld::default(),
             };
-            world.settle_class_defaults();
+            world.settle_class_defaults(&HashMap::new());
             let world = WorldOwner::new(world);
 
             Vm {

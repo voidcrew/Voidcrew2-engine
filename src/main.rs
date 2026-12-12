@@ -3514,6 +3514,10 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         ("bound_height", 32.0),
         ("animate_movement", 1.0),
     ];
+    // The two of them an image has as well.
+    let image_num_defaults: &[(&str, f32)] = &[("glide_size", 0.0), ("animate_movement", 1.0)];
+    // An image type with a compiled colour matrix takes its alpha from the matrix.
+    let mut image_matrix_alphas: HashMap<u32, u8> = HashMap::new();
     if let Some(l) = &layout {
         for i in 0..l.class_list.len() {
             let mut chain: Vec<usize> = Vec::new();
@@ -3610,10 +3614,16 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             }
             // class_paths comes from the primary layout; when only the fallback layout
             // parsed (small map-less worlds), it is empty, so look it up checked.
-            if class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
+            // An /image or /mutable_appearance type has the same class entry as an atom
+            // type (dd.exe, tests/probes_diff/imagetypes).
+            let is_image = class_paths.get(i).is_some_and(|p| runtime::is_image_path(p));
+            if is_image || class_paths.get(i).is_some_and(|p| matches!(class_type_tag(p), 0x08..=0x0B))
             {
+                // A text an image type does not set reads null, also in a file with so
+                // many strings that the marker for "unset" is itself a string id.
+                let is_set = |sid: u32| (sid as usize) < strings.len() && !(is_image && sid == 0xFFFF);
                 let name = l.class_list[i].obj_name;
-                if (name as usize) < strings.len() {
+                if is_set(name) {
                     map.insert(name_id, Val { tag: 0x06, data: name });
                 }
                 let flags = l.class_list[i].atom_flags;
@@ -3626,7 +3636,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 // entry holds its full inherited value). `docs/dmb-format.md`.
                 let c = &l.class_list[i];
                 for (id, sid) in entry_text_ids.into_iter().zip([c.text, c.desc, c.suffix, c.maptext]) {
-                    if id != 0xFFFF && (sid as usize) < strings.len() {
+                    if id != 0xFFFF && is_set(sid) {
                         map.insert(id, Val { tag: 0x06, data: sid });
                     }
                 }
@@ -3643,6 +3653,9 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 if let (Some(m), true) = (c.color_matrix, color_id != 0xFFFF) {
                     let list_id = boot_storage.list(m.iter().map(|&v| Val::num(v)).collect());
                     map.insert(color_id, Val { tag: 0x28, data: list_id });
+                    if is_image {
+                        image_matrix_alphas.insert(i as u32, (m[15] * 255.0).clamp(0.0, 255.0) as u8);
+                    }
                 }
                 let f = c.flags64();
                 let is_movable_class = class_paths
@@ -3653,7 +3666,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     (flag_var_ids[0], ((f >> 12) + 1) & 3),
                     (flag_var_ids[1], (f >> 8) & 1),
                     (flag_var_ids[2], (f >> 21) & 0xFFF),
-                    (if is_movable_class { flag_var_ids[3] } else { 0xFFFF }, ((f >> 14) + 1) & 3),
+                    (if is_movable_class || is_image { flag_var_ids[3] } else { 0xFFFF }, ((f >> 14) + 1) & 3),
                 ];
                 for (id, value) in flag_vars {
                     if id != 0xFFFF {
@@ -3675,8 +3688,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     }
                 }
                 // Built-in defaults the class entry doesn't carry (dd.exe: alpha 255,
-                // plane 0). Overrides already in the map win.
-                for (id, value) in [(alpha_id, 255.0), (plane_id, 0.0)] {
+                // plane 0, FLOAT_PLANE for an image). Overrides already in the map win.
+                for (id, value) in [(alpha_id, 255.0), (plane_id, if is_image { -32767.0 } else { 0.0 })] {
                     if id != 0xFFFF {
                         map.entry(id).or_insert(Val::num(value));
                     }
@@ -3690,7 +3703,8 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 let is_movable = class_paths
                     .get(i)
                     .is_some_and(|p| matches!(class_type_tag(p), 0x08 | 0x09));
-                let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults } else { &[] };
+                let movable_defaults: &[(&str, f32)] = if is_movable { movable_num_defaults }
+                    else if is_image { image_num_defaults } else { &[] };
                 let is_mob = class_paths.get(i).is_some_and(|p| class_type_tag(p) == 0x08);
                 let mob_defaults: &[(&str, f32)] = if is_mob { mob_num_defaults } else { &[] };
                 // A compiled sight/see_in_dark/see_invisible lives in the DMB mob type
@@ -3713,11 +3727,12 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                     }
                 }
                 // vis_flags exists on movables and turfs, not areas (builtinwrites T17).
-                let vis_flags: &[(&str, f32)] = if is_area { &[] } else { &[("vis_flags", 0.0)] };
-                let maptext_size = [("maptext_width", f32::from(l.tile_w)), ("maptext_height", f32::from(l.tile_h))];
+                let vis_flags: &[(&str, f32)] = if is_area || is_image { &[] } else { &[("vis_flags", 0.0)] };
+                let (text_w, text_h) = if is_image { (32.0, 32.0) } else { (f32::from(l.tile_w), f32::from(l.tile_h)) };
+                let maptext_size = [("maptext_width", text_w), ("maptext_height", text_h)];
                 // DD seeds step_size from world.icon_size: a mover in a 16-pixel world steps 16.
                 let tile_step = [("step_size", f32::from(l.tile_w))];
-                let tile_step = if movable_defaults.is_empty() { &tile_step[..0] } else { &tile_step[..] };
+                let tile_step = if is_movable { &tile_step[..] } else { &tile_step[..0] };
                 for (name, value) in tile_step.iter().chain(engine_num_defaults).chain(movable_defaults).chain(mob_defaults)
                     .chain(vis_flags).chain(&maptext_size)
                 {
@@ -4144,9 +4159,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
     if transform_id != 0xFFFF {
         for (i, row) in defaults.iter_mut().enumerate() {
             let appearance_default = class_paths.get(i).is_some_and(|p| {
-                matches!(class_type_tag(p), 0x08..=0x0B)
-                    || p == "/image" || p.starts_with("/image/")
-                    || p == "/mutable_appearance" || p.starts_with("/mutable_appearance/")
+                matches!(class_type_tag(p), 0x08..=0x0B) || runtime::is_image_path(p)
             });
             if !appearance_default {
                 continue;
@@ -4675,7 +4688,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                 || get(world.step_y_id, 0.0) != 0.0
         }).collect();
     }
-    world.settle_class_defaults();
+    world.settle_class_defaults(&image_matrix_alphas);
     if exec_idx != usize::MAX || boot || !exec_seq.is_empty() {
         boot_storage.install(&mut world, type_field);
     }
