@@ -117,14 +117,14 @@ const APPEARANCE_VARS: &[&str] = &[
 const MUTABLE_EXTRA_VARS: &[&str] = &["density", "dir", "screen_loc", "verbs"];
 
 /// What an appearance var reads as when the appearance does not set it. Vars not
-/// listed here read as null.
+/// listed here read as null. The pointer vars are among those: dd.exe keeps an unset
+/// pointer and a pointer of 0 as two looks (tests/probes_diff/imagetypes T42).
 const NUM_DEFAULTS: &[(&str, f32)] = &[
     ("alpha", 255.0), ("animate_movement", 1.0), ("appearance_flags", 0.0), ("blend_mode", 0.0),
     ("density", 0.0), ("dir", 2.0), ("glide_size", 0.0), ("icon_w", 0.0), ("icon_z", 0.0),
     ("infra_luminosity", 0.0), ("invisibility", 0.0), ("luminosity", 0.0),
     ("maptext_height", 32.0), ("maptext_width", 32.0), ("maptext_x", 0.0), ("maptext_y", 0.0),
-    ("mouse_drag_pointer", 0.0), ("mouse_drop_pointer", 0.0), ("mouse_drop_zone", 0.0),
-    ("mouse_opacity", 1.0), ("mouse_over_pointer", 0.0), ("opacity", 0.0), ("override", 0.0),
+    ("mouse_drop_zone", 0.0), ("mouse_opacity", 1.0), ("opacity", 0.0), ("override", 0.0),
     ("pixel_w", 0.0), ("pixel_x", 0.0), ("pixel_y", 0.0), ("pixel_z", 0.0), ("plane", 0.0),
     ("vis_flags", 0.0),
 ];
