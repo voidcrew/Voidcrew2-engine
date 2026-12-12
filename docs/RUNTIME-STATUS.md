@@ -427,6 +427,21 @@ VM:
 - A colour matrix assigned at run time (`A.color = list(...)`) is kept as given; dd.exe
   reads it back as a 20-number list it refuses writes into ("cannot write to indexed value
   in this type of list"). rustyond returns a copy on every read.
+- dd.exe keeps the last plain colour behind a colour matrix: `A.color = "#ff0000"` then
+  `A.color = M` is not the look `A.color = M` alone gives, though both read and draw the
+  same, so `overlays -= B` misses. White or null clears it, `appearance =` copies it, an
+  earlier matrix leaves none. rustyond has one `color` and treats the two as equal.
+- `new /image/sub(icon, loc, ...)`: dd.exe has the arguments on the image before the type's
+  own `New()` runs, whether or not that calls `..()`, and ignores what `..()` is given.
+  rustyond applies them in `..()`. The same holds for a `/mutable_appearance` subtype whose
+  `New()` never calls `..()`.
+- A `screen_loc` in an image's type definition makes a look that dd.exe holds unequal to
+  one with the same `screen_loc` written at run time. Here they are equal.
+- An image whose colour matrix comes from its type loses the matrix on the first `alpha`
+  write in dd.exe; rustyond puts the alpha in the matrix, as both do for a matrix assigned
+  at run time.
+- An atom type with a compiled colour matrix that is a plain colour reads that colour in
+  dd.exe (`#ffff80` with the type's `alpha`); rustyond reads the matrix.
 - `bound_width`/`bound_height` read 32 whatever `world.icon_size` is (bounds() uses the
   icon size).
 - A turf's `contents` and `for (x in turf)` list atoms in arrival order; dd.exe lists

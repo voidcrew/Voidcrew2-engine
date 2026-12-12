@@ -130,7 +130,8 @@ its matrix when `alpha` is written after `color` on a fresh one (the overlay goe
 colour word alpha N and no matrix) but keeps it, alpha term N/255, on one copied from an
 atom. `animate(color = M, alpha = N)` in one call also drops the matrix on dd.exe, while
 `animate(alpha = N, color = M)` sends colour word alpha N with the matrix as given. A
-matrix in a type's compiled `color` is sent by dd.exe and not by rustyond.
+matrix in a type's compiled `color` is sent by dd.exe; rustyond sends an `/image` type's
+but not an atom type's.
 
 ## 0x006d sound
 
