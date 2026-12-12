@@ -10718,52 +10718,52 @@ impl Server {
     /// frames. A connection still in its login sequence gets them too once its
     /// burst's list went out, so its first map can name a resource made while
     /// `Login()` ran.
+    fn catch_up_client_resources(
+        lifecycle: &lifecycle::LinkGate,
+        c: &mut Client,
+        statics: &[ResourceFile],
+        dynamics: &[ResourceFile],
+        total: usize,
+    ) {
+        let listed = lifecycle.admitted(c)
+            || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
+        if !listed || c.res_sent >= total {
+            return;
+        }
+        let missing: Vec<(u32, u8)> = statics
+            .iter()
+            .chain(dynamics)
+            .skip(c.res_sent)
+            .map(|r| (r.id, r.kind))
+            .collect();
+        const RESLIST_CHUNK: usize = 6400;
+        for chunk in missing.chunks(RESLIST_CHUNK) {
+            c.send(S2C_RESLIST, &res_list(chunk));
+        }
+        let chunks = missing.len().div_ceil(RESLIST_CHUNK) as u32;
+        c.res_sent = total;
+        c.res_decl_credits = c.res_decl_credits.saturating_add(chunks);
+        if c.plan.is_some() {
+            c.publish(move |link| {
+                link.res_sent = total;
+                link.res_decl_credits = link.res_decl_credits.saturating_add(chunks);
+            });
+        }
+    }
+
     fn catch_up_resource_lists(&mut self, targets: &[u32]) {
         let statics = &self.config.resources;
         let dynamics = &self.dynamic_resources;
         let total = statics.len() + dynamics.len();
         if let [single] = targets {
             if let Some(idx) = self.client_index_by_vm(*single) {
-                let c = &mut self.clients[idx];
-                let listed = self.lifecycle.admitted(c) || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
-                if listed && c.res_sent < total {
-                    let missing: Vec<(u32, u8)> = statics.iter().chain(dynamics)
-                        .skip(c.res_sent)
-                        .map(|r| (r.id, r.kind))
-                        .collect();
-                    const RESLIST_CHUNK: usize = 6400;
-                    for chunk in missing.chunks(RESLIST_CHUNK) {
-                        c.send(S2C_RESLIST, &res_list(chunk));
-                    }
-                    c.res_sent = total;
-                    c.res_decl_credits = c.res_decl_credits.saturating_add(1);
-                }
+                Self::catch_up_client_resources(&self.lifecycle, &mut self.clients[idx], statics, dynamics, total);
             }
             return;
         }
         for c in &mut self.clients {
-            let listed = self.lifecycle.admitted(c) || (matches!(c.phase, Phase::AwaitingLogin | Phase::StartingClient) && c.res_listed);
-            if !listed || c.res_sent >= total {
-                continue;
-            }
             if targets.is_empty() || c.vm_client.is_some_and(|client| targets.contains(&client)) {
-                let missing: Vec<(u32, u8)> = statics.iter().chain(dynamics)
-                    .skip(c.res_sent)
-                    .map(|r| (r.id, r.kind))
-                    .collect();
-                const RESLIST_CHUNK: usize = 6400;
-                for chunk in missing.chunks(RESLIST_CHUNK) {
-                    c.send(S2C_RESLIST, &res_list(chunk));
-                }
-                c.res_sent = total;
-                c.res_decl_credits = c.res_decl_credits.saturating_add(missing.len().div_ceil(RESLIST_CHUNK) as u32);
-                let next_credits = c.res_decl_credits;
-                if c.plan.is_some() {
-                    c.publish(move |link| {
-                        link.res_sent = total;
-                        link.res_decl_credits = next_credits;
-                    });
-                }
+                Self::catch_up_client_resources(&self.lifecycle, c, statics, dynamics, total);
             }
         }
     }
@@ -20181,6 +20181,191 @@ mod tests {
                 !post_burst.iter().any(|(t, b)| (*t == S2C_INVIEW || *t == S2C_WORLDSTATE) && b == &EMPTY_TABLE_BODY),
                 "post-burst flush must not emit spurious empty 0x0008/0x0007 after login images: {post_burst:?}"
             );
+        });
+    }
+
+    #[test]
+    fn single_target_browse_rsc_across_staged_ticks_preserves_res_sent_and_credits() {
+        fn run(serial: bool) -> Vec<(u16, Vec<u8>)> {
+            let mut recorded = Vec::new();
+            crate::runtime::with_test_vm(|vm| {
+                let static_res = ResourceFile::new("icons/base.dmi", vec![1, 2, 3, 4]);
+                let mut server = Server::bind(ServerConfig {
+                    listen: "127.0.0.1:0".parse().unwrap(),
+                    resources: vec![static_res.clone()],
+                    ..ServerConfig::default()
+                }).unwrap();
+                server.capture_serial = serial;
+                server.set_world(crate::net::wire::capture_world_for_tests());
+                let addr = server.local_addr().unwrap();
+                let mut peer = MockClient::login(&mut server, addr);
+                let _ = peer.read_until(S2C_CLIENT_READY);
+                // Complete initial warm-cache preload (empty load_rsc pull + skin installed).
+                peer.send(&mut server, C2S_PRODUCED, &[]);
+                peer.send(&mut server, C2S_SYNC_MARKER, b"hdr");
+                let _ = peer.read_until(S2C_SYNC_MARKER);
+                peer.send(&mut server, C2S_RESOURCE, &make_pull(u32::MAX, 1));
+                let _ = peer.read_until(S2C_RESOURCE);
+
+                let conn = server.clients[0].conn_id;
+                let client_id = 42u32;
+                assert!(server.bind_vm_client(conn, client_id));
+                server.clients[0].phase = Phase::Active;
+                server.clients[0].skin_sent = true;
+                // Client already saw the initial static resource during login.
+                let mut client_table: Vec<(u32, u8)> = vec![(static_res.id, static_res.kind)];
+                // Drain initial login declaration credit so only new waves grant credits.
+                server.clients[0].res_decl_credits = 0;
+
+                let drain_and_verify = |server: &mut Server,
+                                        peer: &mut MockClient,
+                                        table: &mut Vec<(u32, u8)>,
+                                        out: &mut Vec<(u16, Vec<u8>)>|
+                 -> Vec<(u32, String)> {
+                    let mut named = Vec::new();
+                    peer.send(server, C2S_SYNC_MARKER, b"tick");
+                    let frames = peer.read_until(S2C_SYNC_MARKER);
+                    for (typ, body) in frames {
+                        if typ == S2C_SYNC_MARKER {
+                            continue;
+                        }
+                        if typ == S2C_RESLIST {
+                            assert_eq!(body.len() % 5, 0, "0x000e body must be 5-byte entries");
+                            for entry in body.chunks_exact(5) {
+                                let id = le32(&entry[..4]).unwrap();
+                                let kind = entry[4];
+                                assert!(
+                                    !table.contains(&(id, kind)),
+                                    "duplicate 0x000e resource entry ({id:#x}, {kind}) shifts client ordinals"
+                                );
+                                table.push((id, kind));
+                            }
+                        } else if typ == S2C_BROWSE_RSC {
+                            let ord = le32(&body[..4]).unwrap();
+                            let name_end = body[4..].iter().position(|&b| b == 0).unwrap();
+                            let name = String::from_utf8(body[4..4 + name_end].to_vec()).unwrap();
+                            named.push((ord, name));
+                        }
+                        out.push((typ, body));
+                    }
+                    named
+                };
+
+                // Tick 1: single-client browse_rsc for tgui.bundle.{js,css} inside a staged map tick.
+                let tgui_js = ResourceFile::new("tgui.bundle.js", b"console.log('tgui')".to_vec());
+                let tgui_css = ResourceFile::new("tgui.bundle.css", b"body{color:red}".to_vec());
+                server.begin_map_tick(vm);
+                let ord_tgui_js = server.add_dynamic_resource(&tgui_js);
+                server.send_browse_rsc(&[client_id], ord_tgui_js, &tgui_js.name);
+                let ord_tgui_css = server.add_dynamic_resource(&tgui_css);
+                server.send_browse_rsc(&[client_id], ord_tgui_css, &tgui_css.name);
+                server.finish_map_tick(vm);
+
+                assert_eq!(server.clients[0].res_sent, 3, "res_sent must survive finish_map_tick");
+                assert_eq!(server.clients[0].res_decl_credits, 2, "res_decl_credits must survive finish_map_tick");
+                let named1 = drain_and_verify(&mut server, &mut peer, &mut client_table, &mut recorded);
+                assert_eq!(named1, vec![(1, "tgui.bundle.js".into()), (2, "tgui.bundle.css".into())]);
+                assert_eq!(client_table[1], (tgui_js.id, tgui_js.kind));
+                assert_eq!(client_table[2], (tgui_css.id, tgui_css.kind));
+
+                // Cold-cache client declares the newly announced ordinals; must not be refused.
+                let mut decl1 = Vec::new();
+                decl1.extend_from_slice(&ord_tgui_js.to_le_bytes());
+                decl1.extend_from_slice(&ord_tgui_css.to_le_bytes());
+                peer.send(&mut server, C2S_RESDECLARE, &decl1);
+                assert_eq!(server.clients[0].drops.res_declare_refused, 0);
+                let offer1 = peer.read_until(S2C_RESOURCE);
+                let (_, offer1_body) = offer1.iter().find(|(t, _)| *t == S2C_RESOURCE).unwrap();
+                assert_eq!(le32(&offer1_body[..4]), Some(tgui_js.id));
+
+                // Tick 2: broadcast dynamic icon followed by single-client browse_rsc for tgui-panel.{js,css}.
+                let dyn_icon = ResourceFile::new("", vec![0x89, 0x50, 0x4e, 0x47, 1, 2]);
+                let panel_js = ResourceFile::new("tgui-panel.bundle.js", b"console.log('panel')".to_vec());
+                let panel_css = ResourceFile::new("tgui-panel.bundle.css", b"body{color:blue}".to_vec());
+                server.begin_map_tick(vm);
+                let ord_icon = server.add_dynamic_resource(&dyn_icon);
+                assert_eq!(ord_icon, 3);
+                server.catch_up_resource_lists(&[]);
+                let ord_panel_js = server.add_dynamic_resource(&panel_js);
+                server.send_browse_rsc(&[client_id], ord_panel_js, &panel_js.name);
+                let ord_panel_css = server.add_dynamic_resource(&panel_css);
+                server.send_browse_rsc(&[client_id], ord_panel_css, &panel_css.name);
+                server.finish_map_tick(vm);
+
+                assert_eq!(server.clients[0].res_sent, 6);
+                let named2 = drain_and_verify(&mut server, &mut peer, &mut client_table, &mut recorded);
+                assert_eq!(named2, vec![(4, "tgui-panel.bundle.js".into()), (5, "tgui-panel.bundle.css".into())]);
+                assert_eq!(client_table.len(), 6);
+                assert_eq!(client_table[3], (dyn_icon.id, dyn_icon.kind));
+                assert_eq!(client_table[4], (panel_js.id, panel_js.kind));
+                assert_eq!(client_table[5], (panel_css.id, panel_css.kind));
+
+                let mut decl2 = Vec::new();
+                decl2.extend_from_slice(&ord_panel_js.to_le_bytes());
+                decl2.extend_from_slice(&ord_panel_css.to_le_bytes());
+                peer.send(&mut server, C2S_RESDECLARE, &decl2);
+                assert_eq!(server.clients[0].drops.res_declare_refused, 0);
+                let offer2 = peer.read_until(S2C_RESOURCE);
+                let (_, offer2_body) = offer2.iter().find(|(t, _)| *t == S2C_RESOURCE).unwrap();
+                assert_eq!(le32(&offer2_body[..4]), Some(panel_js.id));
+
+                // Tick 3 & 4: single-client dynamic sound, then another single-client browse_rsc.
+                let snd = ResourceFile::new("beep.ogg", b"OggS-test-beep".to_vec());
+                let sprite = ResourceFile::new("chat_16x16.png", b"PNG-chat-sheet".to_vec());
+                server.begin_map_tick(vm);
+                let ord_snd = server.add_dynamic_resource(&snd);
+                server.send_sound(&[client_id], &SoundFields::plain(ord_snd));
+                server.finish_map_tick(vm);
+                assert_eq!(server.clients[0].res_sent, 7);
+                drain_and_verify(&mut server, &mut peer, &mut client_table, &mut recorded);
+
+                server.begin_map_tick(vm);
+                let ord_sprite = server.add_dynamic_resource(&sprite);
+                server.send_browse_rsc(&[client_id], ord_sprite, &sprite.name);
+                server.finish_map_tick(vm);
+                assert_eq!(server.clients[0].res_sent, 8);
+                let named4 = drain_and_verify(&mut server, &mut peer, &mut client_table, &mut recorded);
+                assert_eq!(named4, vec![(7, "chat_16x16.png".into())]);
+                assert_eq!(client_table.len(), 8);
+                assert_eq!(client_table[6], (snd.id, snd.kind));
+                assert_eq!(client_table[7], (sprite.id, sprite.kind));
+            });
+            recorded
+        }
+        assert_eq!(run(false), run(true), "staged single-target resource catch-up must match serial wire stream");
+    }
+
+    #[test]
+    fn single_target_catch_up_grants_chunk_credits_above_6400() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut server = Server::bind(ServerConfig {
+                listen: "127.0.0.1:0".parse().unwrap(),
+                ..ServerConfig::default()
+            }).unwrap();
+            server.set_world(crate::net::wire::capture_world_for_tests());
+            let (mut c, _peer) = loopback_client();
+            c.phase = Phase::Active;
+            c.key = Some(99);
+            c.res_listed = true;
+            c.res_sent = 0;
+            c.res_decl_credits = 0;
+            c.vm_client = Some(77);
+            server.push_client(c);
+            for i in 0..6401u32 {
+                let mut f = ResourceFile::new("", i.to_le_bytes().to_vec());
+                f.id = i + 1;
+                server.dynamic_resources.push(f);
+            }
+            server.begin_map_tick(vm);
+            server.catch_up_resource_lists(&[77]);
+            server.finish_map_tick(vm);
+            assert_eq!(server.clients[0].res_sent, 6401);
+            assert_eq!(server.clients[0].res_decl_credits, 2);
+            let frames = plain_frames(&server.clients[0]);
+            let reslists: Vec<_> = frames.iter().filter(|(t, _)| *t == S2C_RESLIST).collect();
+            assert_eq!(reslists.len(), 2);
+            assert_eq!(reslists[0].1.len(), 6400 * 5);
+            assert_eq!(reslists[1].1.len(), 5);
         });
     }
 }
