@@ -190,6 +190,26 @@ impl Rect {
             {
                 continue;
             }
+            if !crate::engine::rustdream_disabled("vertical_adj_index")
+                && !image_has
+                && !default_has
+                && !vm.lists().native_adj_all_tainted.get()
+                && fields.len() == 1
+                && tiles.adj_fields.contains(&fields[0])
+            {
+                let mut candidates = Vec::new();
+                tiles.custom_adj_tiles_in(neighbor, &mut candidates);
+                vm.lists().native_adj_tainted_tiles_in(neighbor, &mut candidates);
+                candidates.sort_unstable();
+                candidates.dedup();
+                for outside in candidates {
+                    let (x, y, _) = tile_xyz(outside);
+                    if check(tile_id(x, y, self.z), x, y, z, &mut visit) {
+                        return true;
+                    }
+                }
+                continue;
+            }
             if image_has || default_has {
                 for id in self.ids() {
                     let (x, y, _) = tile_xyz(id);

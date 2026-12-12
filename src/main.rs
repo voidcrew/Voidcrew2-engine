@@ -3952,6 +3952,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         }).collect();
         let mut tiles = TileMap::new(type_field, density_id, opacity_id, flags, ref_counts.clone(), next_object_creation.clone());
         tiles.listener_fields = strings.iter().enumerate().filter_map(|(i,s)| (s == "_listen_lookup").then_some(i as u32)).collect();
+        tiles.adj_fields = strings.iter().enumerate().filter_map(|(i,s)| (s == "atmos_adjacent_turfs").then_some(i as u32)).collect();
         Rc::new(tiles)
     });
     let mut mapped_areas = Vec::new();
@@ -4592,6 +4593,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
         assoc_only: Default::default(),
         native_adj: Default::default(),
         native_adj_tainted_z: Default::default(),
+        native_adj_tainted_tiles: Default::default(),
         native_adj_all_tainted: Cell::new(false),
         pos_index: Default::default(),
         args_lists: Default::default(),

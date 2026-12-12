@@ -120,7 +120,13 @@ impl TileCensus {
             }
         }
         for z in old_d + 1..=d {
-            self.pending.push_back(Rect { z, x: 1, y: 1, w, h });
+            let band = if crate::engine::rustdream_disabled("cleanup_inc_sync") { h } else { 64 };
+            let mut y: u16 = 1;
+            while y <= h {
+                let bh = band.min(h - y + 1);
+                self.pending.push_back(Rect { z, x: 1, y, w, h: bh });
+                y += bh;
+            }
         }
     }
 
@@ -156,7 +162,15 @@ impl TileCensus {
                     });
                     if !has_default {
                         self.pending.pop_front();
-                        tiles.unbound_fields_in(rect, &mut self.sparse);
+                        if !crate::engine::rustdream_disabled("cleanup_inc_sync") {
+                            tiles.unbound_fields_matching(
+                                rect,
+                                |f, v| roots.contains_key(&f) && v.truthy(),
+                                &mut self.sparse,
+                            );
+                        } else {
+                            tiles.unbound_fields_in(rect, &mut self.sparse);
+                        }
                         if let Some(id) = self.sparse.pop() {
                             return Some(id);
                         }
@@ -300,6 +314,7 @@ impl Index {
             self.journal.changes.borrow_mut().pending.insert(None);
         }
         let start = Instant::now();
+        let fast_skip_arena = !crate::engine::rustdream_disabled("cleanup_inc_sync");
         for unit in 0..4096 {
             if unit % 32 == 0 && unit != 0 && start.elapsed() >= Duration::from_millis(2) {
                 return Ok(false);
@@ -316,7 +331,37 @@ impl Index {
                 }
                 continue;
             }
-            let owner = if self.objects < vm.heap().arena_len() {
+            let arena_len = vm.heap().arena_len();
+            if fast_skip_arena && self.objects < arena_len {
+                let mut skipped = 0u32;
+                let mut found: Option<u32> = None;
+                while self.objects < arena_len {
+                    let id = self.objects;
+                    self.objects += 1;
+                    if let Some(class) = vm.heap().class_of(id) {
+                        let special = self.special_class_flag(vm, class);
+                        let has_root = special != 0
+                            || self.roots.keys().any(|&f| {
+                                vm.heap()
+                                    .get(id, f)
+                                    .is_some_and(|v| v.tag == 0x28 || (v.tag == 0x29 && is_tile(v.data)))
+                            });
+                        if has_root {
+                            found = Some(id);
+                            break;
+                        }
+                    }
+                    skipped += 1;
+                    if skipped & 255 == 0 && start.elapsed() >= Duration::from_millis(2) {
+                        return Ok(false);
+                    }
+                }
+                if let Some(id) = found {
+                    self.scan = Some(self.start_owner(vm, Some(id)));
+                    continue;
+                }
+            }
+            let owner = if self.objects < arena_len {
                 self.objects += 1;
                 Some(self.objects - 1)
             } else if let Some(id) = self.cells.next_in_sync(vm, tiles, &self.roots) {
@@ -329,6 +374,25 @@ impl Index {
             self.scan = Some(self.start_owner(vm, owner));
         }
         Ok(false)
+    }
+
+    fn special_class_flag(&mut self, vm: &Vm, class: u32) -> u32 {
+        *self.special_classes.entry(class).or_insert_with(|| {
+            let mut c = class as usize;
+            while let Some(path) = vm.class_paths.get(c) {
+                match path.as_str() {
+                    "/datum/component" | "/datum/element" => return COMPONENT,
+                    "/datum/excited_group" => return ATMOS,
+                    _ => (),
+                }
+                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
+                if parent == c {
+                    break;
+                }
+                c = parent;
+            }
+            0
+        })
     }
 
     fn start_owner(&mut self, vm: &Vm, owner: Owner) -> Scan {
@@ -348,22 +412,7 @@ impl Index {
             return scan;
         };
         scan.refs.birth = vm.heap().created_seq(id);
-        let special = *self.special_classes.entry(class).or_insert_with(|| {
-            let mut c = class as usize;
-            while let Some(path) = vm.class_paths.get(c) {
-                match path.as_str() {
-                    "/datum/component" | "/datum/element" => return COMPONENT,
-                    "/datum/excited_group" => return ATMOS,
-                    _ => (),
-                }
-                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
-                if parent == c {
-                    break;
-                }
-                c = parent;
-            }
-            0
-        });
+        let special = self.special_class_flag(vm, class);
         if special != 0 {
             self.journal.changes.borrow_mut().special.insert(id);
             let mut roots = Vec::new();
@@ -407,10 +456,11 @@ impl Index {
         let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
         for edge in 0..256 {
             if let Some(list) = scan.old.lists.pop_first() {
-                let owners = journal.lists.get_mut(&list).unwrap();
-                owners.remove(&owner);
-                if owners.is_empty() {
-                    journal.lists.remove(&list);
+                if let Some(owners) = journal.lists.get_mut(&list) {
+                    owners.remove(&owner);
+                    if owners.is_empty() {
+                        journal.lists.remove(&list);
+                    }
                 }
             } else if let Some((tile, f, flag)) = scan.old.targets.pop_first() {
                 if watch.checked() {
@@ -545,6 +595,58 @@ mod tests {
             assert!(index.cells.pending.is_empty());
             assert!(!index.by_tile.contains_key(&old.data));
             assert!(index.by_tile[&new.data].contains(&(Some(owner), field, LISTENER)));
+        });
+    }
+
+    #[test]
+    fn tile_census_sync_skips_tiles_without_root_fields() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let f_other = vm.alloc_name("baseturfs");
+            let f_ll = vm.alloc_name("_listen_lookup");
+            let tile_noise = tile_id(2, 2, 1);
+            let tile_root = tile_id(3, 3, 1);
+            let tile_zero = tile_id(4, 4, 1);
+
+            vm.heap().set(tile_noise, f_other, Val::num(7.));
+            vm.heap().set(tile_zero, f_ll, Val::null());
+            let ll = vm.lists().create(vec![], false);
+            let listener = vm.heap().alloc(0, &[]);
+            vm.lists().set(ll, Val::num(1.), Val::object(listener));
+            vm.heap().set(tile_root, f_ll, Val { tag: 0x28, data: ll });
+
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(
+                index.by_owner.contains_key(&Some(tile_root)),
+                "tile with truthy root field must be indexed"
+            );
+            assert!(
+                !index.by_owner.contains_key(&Some(tile_noise)),
+                "tile with only non-root fields must be skipped"
+            );
+            assert!(
+                !index.by_owner.contains_key(&Some(tile_zero)),
+                "tile with null root field must be skipped"
+            );
+        });
+    }
+
+    #[test]
+    fn scalar_mutations_of_a_turfs_empty_registration_list_update_its_self_edge() {
+        crate::engine::lighting::with_lighting_fixture(1, |vm, _| {
+            let tile = tile_id(2, 2, 1);
+            let field = vm.alloc_name("_listen_lookup");
+            let table = vm.lists().create(vec![], false);
+            vm.heap().set(tile, field, Val { tag: 0x28, data: table });
+            let mut index = Index::default();
+            while !index.sync(vm).unwrap() {}
+            assert!(!index.by_tile.contains_key(&tile));
+            vm.lists().append(table, &[Val::num(1.)], &[]);
+            while !index.sync(vm).unwrap() {}
+            assert!(index.by_tile[&tile].contains(&(Some(tile), field, LISTENER)));
+            vm.lists().subtract_items(table, &[Val::num(1.)]);
+            while !index.sync(vm).unwrap() {}
+            assert!(!index.by_tile.contains_key(&tile));
         });
     }
 }

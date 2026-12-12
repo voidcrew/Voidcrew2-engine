@@ -749,29 +749,37 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let start = Instant::now();
     let vm = cx.vm;
     let map = tiles(cx)?;
-    let done_empty = |cx: &BridgeCx, next_y: u16| {
+    let empty = |cx: &BridgeCx, next_y: u16, complete: bool| {
         Ok(BridgeOut::Value(api::make_assoc(
             cx,
             &[
                 ("deleted", Val::num(0.)),
                 ("skipped", Val::num(0.)),
-                ("done", Val::num(1.)),
+                ("done", Val::num(complete as u8 as f32)),
                 ("next_y", Val::num(next_y as f32)),
             ],
         )))
     };
     if lua_state_started(vm) {
-        return done_empty(cx, r.y + r.h);
+        return empty(cx, r.y + r.h, true);
     }
     if vm.engine.bands.movables.borrow().certified.is_empty() {
-        return done_empty(cx, r.y + r.h);
+        return empty(cx, r.y + r.h, true);
     }
-    let occupied = map.occupied_tiles_in(r);
+    let fast = !crate::engine::rustdream_disabled("movable_bulk_fast");
+    let band = if fast && budget.is_some() {
+        Rect { h: r.h.min(16), ..r }
+    } else {
+        r
+    };
+    let band_end = band.y + band.h;
+    let complete = band.h == r.h;
+    let occupied = map.occupied_tiles_in(band);
     if occupied.is_empty() {
-        return done_empty(cx, r.y + r.h);
+        return empty(cx, band_end, complete);
     }
     let Ok(roots) = vm.active_and_transient_roots(cx.frame) else {
-        return done_empty(cx, r.y + r.h);
+        return empty(cx, r.y + r.h, true);
     };
     let range_members: HashSet<u32> = vm.world.range_members.borrow().iter().copied().collect();
     let walk_refs: HashSet<u32> = {
@@ -787,6 +795,22 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     };
     let filter_owners = vm.world.filters.active_owners();
 
+    // This bridge call cannot yield or run DM. Deletion can only remove a
+    // member from a client screen until the next call builds a fresh snapshot.
+    let screens = fast.then(|| {
+        let mut members = HashSet::new();
+        for &client in vm.vm_clients.borrow().iter() {
+            if let Some(screen) = vm.field_by_name(Val::object(client), "screen")
+                && screen.tag == 0x28
+            {
+                members.extend(cx.frame.lists().items(screen.data).into_iter()
+                    .filter(|v| v.tag == 0x29).map(|v| v.data));
+            }
+        }
+        members
+    });
+
+    let image_locations = fast.then(|| vm.client_image_locations(cx.frame));
     let mut by_row: BTreeMap<u16, Vec<u32>> = BTreeMap::new();
     for tile_id in occupied {
         let (_, y, _) = tile_xyz(tile_id);
@@ -795,8 +819,8 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let mut area_clean_cache: HashMap<u32, bool> = HashMap::new();
     let mut deleted = 0usize;
     let mut skipped = 0usize;
-    let mut done = true;
-    let mut next_y = r.y + r.h;
+    let mut done = complete;
+    let mut next_y = band_end;
     let mut rows_done = 0usize;
     let mut row_delete = Vec::new();
     let mut own = Vec::new();
@@ -874,9 +898,11 @@ pub(super) fn bulk_delete(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
             }
         }
         for &id in &row_delete {
-            vm.remove_from_client_screens(cx.frame, id);
+            if screens.as_ref().is_none_or(|members| members.contains(&id)) {
+                vm.remove_from_client_screens(cx.frame, id);
+            }
             vm.retire_private_movable_views(id);
-            vm.delete_movable(cx.frame, id);
+            vm.delete_movable_with_image_locations(cx.frame, id, image_locations.as_ref());
         }
         deleted += row_delete.len();
     }

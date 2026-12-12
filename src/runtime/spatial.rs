@@ -1323,12 +1323,20 @@ impl Vm<'_> {
     }
 
     pub(crate) fn delete_movable(&self, f: &Frame, id: u32) {
+        self.delete_movable_with_image_locations(f, id, None);
+    }
+
+    pub(crate) fn delete_movable_with_image_locations(
+        &self, f: &Frame, id: u32, locations: Option<&std::collections::HashSet<u32>>,
+    ) {
         f.world.note_mutation(MapMutation::Deleted(id));
         let mut pending = vec![id];
         while let Some(id) = pending.pop() {
             pending.extend_from_slice(f.world.contents.borrow().get(id));
             self.forget_object(id);
-            self.image_loc_deleted(f, id);
+            if locations.is_none_or(|targets| targets.contains(&id)) {
+                self.image_loc_deleted(f, id);
+            }
             set_loc(f, id, Val::null());
             f.heap().tombstone(id);
             f.world.light_deleted(id);

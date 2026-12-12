@@ -445,24 +445,44 @@ impl<'a> Vm<'a> {
         }
     }
 
+    fn client_image_loc_field(&self) -> u32 {
+        let cached = self.client_images.borrow().loc_var;
+        cached.unwrap_or_else(|| {
+            let id = self.alloc_name("loc");
+            self.client_images.borrow_mut().loc_var = Some(id);
+            id
+        })
+    }
+
+    /// Snapshot the same live membership and loc slots used by image_loc_deleted.
+    /// Only use this in synchronous bulk deletion, before returning to DM.
+    pub(crate) fn client_image_locations(&self, f: &Frame) -> HashSet<u32> {
+        let mut locations = HashSet::new();
+        if self.client_images.borrow().by_list.is_empty() { return locations; }
+        let loc = self.client_image_loc_field();
+        for &list in self.client_images.borrow().by_list.keys() {
+            for item in f.lists().items(list) {
+                if item.tag == 0x29
+                    && let Some(target) = f.heap().own(item.data, loc)
+                    && target.tag == 0x29
+                {
+                    locations.insert(target.data);
+                }
+            }
+        }
+        locations
+    }
+
     /// An obj or mob is being deleted: dd.exe clears the loc of every image on
     /// it and sends `0x0035` for each (`DeallocateObj`, `DeallocateMob`).
     /// rustyond reads a deleted loc as null already; this records the update
     /// for the images a client holds.
     pub(crate) fn image_loc_deleted(&self, f: &Frame, atom: u32) {
-        let lists: Vec<u32> = {
-            let images = self.client_images.borrow();
-            if images.by_list.is_empty() {
-                return;
-            }
-            images.by_list.keys().copied().collect()
-        };
-        let cached_loc = self.client_images.borrow().loc_var;
-        let loc_id = cached_loc.unwrap_or_else(|| {
-            let id = self.alloc_name("loc");
-            self.client_images.borrow_mut().loc_var = Some(id);
-            id
-        });
+        if self.client_images.borrow().by_list.is_empty() {
+            return;
+        }
+        let loc_id = self.client_image_loc_field();
+        let lists: Vec<u32> = self.client_images.borrow().by_list.keys().copied().collect();
         let mut seen = HashSet::new();
         for list in lists {
             for item in f.lists().items(list) {

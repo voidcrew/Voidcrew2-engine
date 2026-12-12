@@ -101,6 +101,7 @@ struct EvalCx<'a> {
     items: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Positions>>,
     assoc: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Assoc>>,
     alists: std::cell::Ref<'a, HashSet<u32>>,
+    native_adj: std::cell::Ref<'a, crate::IdBits>,
     counts: std::cell::Ref<'a, crate::runtime::refcount::RefCounts>,
     scratch: Vec<(u32, Val)>,
     suppressed_holders: Vec<u32>,
@@ -112,6 +113,7 @@ impl<'a> EvalCx<'a> {
             items: vm.world.dmlists.borrow(),
             assoc: vm.world.assoc.borrow(),
             alists: vm.world.alist_ids.borrow(),
+            native_adj: vm.world.native_adj.borrow(),
             counts: vm.world.ref_counts.borrow(),
             scratch: Vec::new(),
             suppressed_holders: Vec::new(),
@@ -487,6 +489,13 @@ impl Schema {
                             && self.is_plain_matrix(vm, cx, v.data)))
             }
             Some("vis_contents" | "vis_locs") => v.tag == 0x28 && cx.list_len(v.data) == 0,
+            Some("atmos_adjacent_turfs")
+                if v.tag == 0x28
+                    && !crate::engine::rustdream_disabled("cleanup_fast_cert")
+                    && cx.native_adj.contains(v.data) =>
+            {
+                true
+            }
             Some("air") if v.tag == 0x29 => {
                 let Some(air_class) = vm.heap().class_of(v.data) else {
                     return UNKNOWN;
@@ -507,10 +516,11 @@ impl Schema {
                 let safe_value = |v: Val| match v.tag {
                     0x28 => false,
                     0x29 if name == "atmos_adjacent_turfs" => is_tile(v.data),
-                    0x29 if matches!(name, "overlays" | "underlays") => class_path(vm, v)
-                        .is_some_and(|p| {
+                    0x29 if matches!(name, "overlays" | "underlays") => {
+                        class_path(vm, v).is_some_and(|p| {
                             matches!(p, "/image" | "/mutable_appearance" | "/appearance")
-                        }),
+                        })
+                    }
                     0x29 => false,
                     _ => true,
                 };
@@ -809,37 +819,6 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let is_sig_field = |f: u32| listen_fields.contains(&f) || sigproc_fields.contains(&f);
     let sig_in_bound = map.bindings.any_tile_column_has_field(is_sig_field);
     let mut seen = HashSet::new();
-    if sig_in_bound {
-        map.bindings.visit_tile_rect_obligations(
-            r,
-            is_sig_field,
-            |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
-            |id| map.class_of(id),
-            |id, f, v| {
-                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-                    let (_, y, _) = tile_xyz(id);
-                    by_row.entry(y).or_default().push(id);
-                }
-            },
-        );
-    }
-    map.visit_unbound_fields(r, |id, _, f, v| {
-        if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-            let (_, y, _) = tile_xyz(id);
-            by_row.entry(y).or_default().push(id);
-        }
-    });
-    if by_row.is_empty() {
-        return Ok(BridgeOut::Value(api::make_assoc(
-            cx,
-            &[
-                ("scrubbed", Val::num(0.)),
-                ("skipped", Val::num(0.)),
-                ("done", Val::num(1.)),
-                ("next_y", Val::num((r.y + r.h) as f32)),
-            ],
-        )));
-    }
     struct TileClear {
         tile: u32,
         listen_field: Option<u32>,
@@ -890,14 +869,58 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut listeners_buf: Vec<u32> = Vec::new();
         let mut targets_buf: Vec<Val> = Vec::new();
         let mut rows_done = 0usize;
-        for (row_y, row_ids) in by_row {
-            if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+        let mut chunks_done = 0usize;
+        let chunk_rows: u16 = if crate::engine::rustdream_disabled("movable_bulk_fast") {
+            r.h.max(1)
+        } else {
+            16
+        };
+        let mut chunk_y = r.y;
+        let end_y = r.y + r.h;
+        'chunks: while chunk_y < end_y {
+            if (rows_done > 0 || chunks_done > 0) && budget.is_some_and(|lim| start.elapsed() >= lim) {
                 done = false;
-                next_y = row_y;
+                next_y = chunk_y;
                 break;
             }
-            rows_done += 1;
-            for id in row_ids {
+            let chunk_h = chunk_rows.min(end_y - chunk_y);
+            let chunk = Rect {
+                y: chunk_y,
+                h: chunk_h,
+                ..r
+            };
+            seen.clear();
+            by_row.clear();
+            if sig_in_bound {
+                map.bindings.visit_tile_rect_obligations(
+                    chunk,
+                    is_sig_field,
+                    |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
+                    |id| map.class_of(id),
+                    |id, f, v| {
+                        if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                            let (_, y, _) = tile_xyz(id);
+                            by_row.entry(y).or_default().push(id);
+                        }
+                    },
+                );
+            }
+            map.visit_unbound_fields(chunk, |id, _, f, v| {
+                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                    let (_, y, _) = tile_xyz(id);
+                    by_row.entry(y).or_default().push(id);
+                }
+            });
+            for (row_y, row_ids) in std::mem::take(&mut by_row) {
+                if rows_done > 0
+                    && budget.is_some_and(|lim| start.elapsed() >= lim || accepted.len() >= 4096)
+                {
+                    done = false;
+                    next_y = row_y;
+                    break 'chunks;
+                }
+                rows_done += 1;
+                for id in row_ids {
                 let Some(tile_class) = map.class_of(id) else {
                     skipped += 1;
                     continue;
@@ -1172,7 +1195,10 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     sigproc_field: sigproc_pair.map(|(f, _)| f),
                     fast_unbound: can_fast_unset,
                 });
+                }
             }
+            chunks_done += 1;
+            chunk_y += chunk_h;
         }
     }
 
@@ -1254,11 +1280,7 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     if !fast_clears.is_empty() {
         map.scrub_unbound_fields(r.z, &fast_clears);
     }
-    vm.engine
-        .bands
-        .cleanup
-        .borrow_mut()
-        .apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
+    vm.engine.bands.cleanup.borrow_mut().apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
         &[
@@ -1348,7 +1370,37 @@ pub(super) fn certificate(
     let index = vm.engine.bands.cleanup.borrow();
     let height = max_rows.min(op.rect.h - census.next_row);
     let strip = Rect { y: op.rect.y + census.next_row, h: height, ..op.rect };
-    let mut flags = obligations(vm, strip, &index, false, false, false)?;
+    let proto_init_default = index.schema().init.iter().any(|&f| {
+        class_default_value(
+            &vm.world.class_defaults,
+            &vm.world.class_tags,
+            op.proto.class,
+            f,
+        )
+        .is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+    });
+    let pristine_strip = !proto_init_default
+        && tiles.matches_pristine(strip, op.proto)
+        && tiles.births_match(strip, &op.births, op.rect);
+    let fast_pristine = pristine_strip
+        && !crate::engine::rustdream_disabled("cleanup_fast_cert")
+        && tiles.occupied_tiles_in(strip).is_empty()
+        && {
+            let mut eval = EvalCx::new(vm);
+            let mut cache = HashMap::new();
+            let (shaft, defaults) =
+                class_default_info(index.schema(), &mut eval, &mut cache, vm, tiles, op.proto.class);
+            !*shaft && defaults.is_empty()
+        };
+    let mut flags = if fast_pristine {
+        let mut flags = Flags::new();
+        index.visit(vm, strip, |id, _, _, flag| {
+            *flags.entry(id).or_default() |= flag;
+        });
+        flags
+    } else {
+        obligations(vm, strip, &index, false, false, false)?
+    };
     vm.world
         .light_cleanup_cells(strip, true, |id, source, receiver| {
             *flags.entry(id).or_default() |= if source {
@@ -1359,19 +1411,7 @@ pub(super) fn certificate(
                 SHAFT
             };
         });
-    let proto_init_default = index.schema().init.iter().any(|&f| {
-        class_default_value(
-            &vm.world.class_defaults,
-            &vm.world.class_tags,
-            op.proto.class,
-            f,
-        )
-        .is_some_and(|v| v.as_f32() as u32 & 32 != 0)
-    });
-    if proto_init_default
-        || !tiles.matches_pristine(strip, op.proto)
-        || !tiles.births_match(strip, &op.births, op.rect)
-    {
+    if !pristine_strip {
         let first = usize::from(census.next_row) * usize::from(op.rect.w);
         for (offset, id) in strip.ids().enumerate() {
             let i = first + offset;
