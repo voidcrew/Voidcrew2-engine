@@ -253,28 +253,37 @@ impl<T: Default> ListRows<T> {
                     continue;
                 }
                 handles.push(scope.spawn(move || {
-                    let mut out = Vec::new();
+                    let mut direct_hits = Vec::new();
+                    let mut block_hits = Vec::new();
                     for (offset, slot) in direct[d_start..d_end].iter().enumerate() {
                         if let Some(row) = slot {
                             let id = (d_start + offset) as u32;
                             if pred(id, row) {
-                                out.push(id);
+                                direct_hits.push(id);
                             }
                         }
                     }
                     for b in &blocks[b_start..b_end] {
                         for (&id, row) in b.owners.iter().zip(b.values.iter()) {
                             if pred(id, row) {
-                                out.push(id);
+                                block_hits.push(id);
                             }
                         }
                     }
-                    out
+                    (direct_hits, block_hits)
                 }));
             }
             let mut hits = Vec::new();
-            for h in handles {
-                hits.extend(h.join().expect("list scan worker panicked"));
+            // Match entries(): process every direct row before the first packed block.
+            // Removing an associative key can queue its value for ordinary release.
+            let mut block_parts = Vec::with_capacity(handles.len());
+            for handle in handles {
+                let (mut direct_hits, block_hits) = handle.join().expect("list scan worker panicked");
+                hits.append(&mut direct_hits);
+                block_parts.push(block_hits);
+            }
+            for mut part in block_parts {
+                hits.append(&mut part);
             }
             hits
         })
@@ -412,11 +421,7 @@ mod tests {
         table.grow_empty(20_000);
         for id in 0..table.len() { table[id] = id as u32; }
         for id in (0..table.len()).step_by(13) { table.take(id); }
-        let matches = || {
-            let mut hits = table.find_matching_ids(|id, row| id == *row && id % 17 == 0);
-            hits.sort_unstable();
-            hits
-        };
+        let matches = || table.find_matching_ids(|id, row| id == *row && id % 17 == 0);
         let fast = matches();
         assert!(!fast.is_empty());
         assert_eq!(fast, crate::engine::with_feature_disabled("hard_delete_fast", matches));
