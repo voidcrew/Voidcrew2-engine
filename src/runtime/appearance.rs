@@ -227,6 +227,9 @@ impl DirSet {
     /// Whether the class is `/client` or a subtype of it.
     pub(crate) fn client_class_flags(&self) -> &[bool] { &self.client_classes }
 
+    /// Whether the class is `/image`, `/mutable_appearance` or a subtype of one.
+    pub(crate) fn image_class_flags(&self) -> &[bool] { &self.image_classes }
+
     pub(crate) fn is_client_class(&self, class_id: u32) -> bool {
         self.client_classes.get(class_id as usize).copied().unwrap_or(false)
     }
@@ -2368,7 +2371,7 @@ mod view_tests {
 /// dd.exe's (tests/probes_diff/imagetypes).
 #[cfg(test)]
 mod image_type_tests {
-    use super::super::state::{Val, Var, Vm, class_default_value, get_var, make_vars_list};
+    use super::super::state::{Frame, Val, Var, Vm, class_default_value, get_var, make_vars_list};
     use super::super::{IMAGE_PATH, TestClassDefault, WORLD, is_image_path, with_custom_classes_vm, with_test_vm};
     use super::{APPEARANCE, FLOAT_PLANE};
     use std::collections::HashMap;
@@ -2563,6 +2566,26 @@ mod image_type_tests {
             assert_eq!((vm.appearance_field(unset, pointer), vm.appearance_field(zero, pointer)), (Val::null(), Val::num(0.0)));
             vm.heap().set(image, pointer, Val::null());
             assert_eq!(vm.read_appearance(&frame, Val::object(image)), unset);
+        });
+    }
+
+    #[test]
+    fn image_coordinates_are_those_of_the_turf_it_is_on() {
+        with_test_vm(|vm| {
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let turf = vm.heap().alloc(class(vm, "/turf"), &[]);
+            vm.world.grid.borrow_mut().positions.insert(turf, (3, 4, 2));
+            let holder = vm.heap().alloc(class(vm, "/obj"), &[(vm.world.loc_id_spatial, Val::object(turf))]);
+            let image = create(vm, "/image");
+            let read = |vm: &Vm, frame: &mut Frame| {
+                frame.set_cache(Val::object(image));
+                [vm.world.x_id, vm.world.y_id, vm.world.z_id].map(|id| get_var(frame, &Var::Field(id)).as_f32())
+            };
+            assert_eq!(read(vm, &mut frame), [0.0; 3]);
+            vm.heap().set(image, vm.world.loc_id_spatial, Val::object(turf));
+            assert_eq!(read(vm, &mut frame), [3.0, 4.0, 2.0]);
+            vm.heap().set(image, vm.world.loc_id_spatial, Val::object(holder));
+            assert_eq!(read(vm, &mut frame), [0.0; 3]);
         });
     }
 

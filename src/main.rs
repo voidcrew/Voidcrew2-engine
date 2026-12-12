@@ -4302,8 +4302,23 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
             "appearance_flags", "pixel_w", "filters", "render_source", "render_target",
             "icon_w", "icon_z", "pixloc",
         ];
+        // dd.exe's order, the same for both (tests/probes_diff/imagetypes T32, T33).
+        const IMAGE: &[&str] = &[
+            "animate_movement", "loc", "x", "y", "z", "screen_loc", "pixel_step_size",
+            "glide_size", "vis_contents", "type", "parent_type", "tag", "name", "desc",
+            "suffix", "text", "icon", "icon_state", "overlays", "underlays", "dir",
+            "visibility", "luminosity", "opacity", "density", "layer", "gender",
+            "mouse_over_pointer", "mouse_drag_pointer", "mouse_drop_pointer",
+            "mouse_drop_zone", "verbs", "vars", "contents", "invisibility",
+            "infra_luminosity", "pixel_x", "pixel_y", "mouse_opacity", "pixel_z",
+            "override", "maptext", "maptext_width", "maptext_height", "transform",
+            "alpha", "color", "blend_mode", "appearance", "maptext_x", "maptext_y",
+            "plane", "appearance_flags", "pixel_w", "filters", "render_source",
+            "render_target", "icon_w", "icon_z",
+        ];
         for (tag, names) in [
             (0x20u8, DATUM),
+            (0x3F, IMAGE),
             (CLIENT_BUILTIN_VARS_TAG, CLIENT),
             (0x09, OBJ),
             (0x08, MOB),

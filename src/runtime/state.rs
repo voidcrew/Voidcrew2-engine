@@ -1182,7 +1182,7 @@ fn builtin_var_tag(f: &Frame, cid: usize) -> u8 {
     if frame_class_is_client(f, cid) {
         CLIENT_BUILTIN_VARS_TAG
     } else {
-        f.world.class_tags.get(cid).copied().unwrap_or(0x20)
+        f.world.class_path_tag(cid)
     }
 }
 
@@ -1636,6 +1636,32 @@ pub(super) fn atom_contents(f: &Frame, object: u32, kind: u8) -> Val {
     Val { tag: 0x28, data: id }
 }
 
+/// The built-in vars of an image or mutable appearance that are computed rather than
+/// stored (dd.exe, tests/probes_diff/imagetypes T35, T41, T45): x, y and z of the turf
+/// it is on (zero anywhere else), `pixel_step_size`, which is `glide_size`,
+/// `visibility` and an empty `contents`.
+fn image_only_field(f: &Frame, object: u32, id: u32) -> Option<Val> {
+    let w = &f.world;
+    // Every field read of an object comes here: the flag rules nearly all of them out.
+    if !w.atom_field(id)?.has(AtomField::IMAGE_COMPUTED) { return None; }
+    let heap = f.heap();
+    if !heap.class_of(object).is_some_and(|class| w.dir_set.is_image_class(class)) { return None; }
+    if let Some(axis) = [w.x_id, w.y_id, w.z_id].iter().position(|&axis| axis == id) {
+        let turf = heap.get(object, w.loc_id_spatial)
+            .filter(|loc| loc.tag == 0x29 && object_tag(f, loc.data) == 0x0A);
+        let coords = turf.and_then(|turf| atom_coords(f, turf.data)).unwrap_or((0, 0, 0));
+        return Some(Val::num([coords.0, coords.1, coords.2][axis] as f32));
+    }
+    Some(match w.strings.get(id as usize)?.as_str() {
+        "pixel_step_size" => {
+            let glide = w.strings.iter().position(|s| s == "glide_size")?;
+            heap.get(object, glide as u32).unwrap_or_else(|| Val::num(0.0))
+        }
+        "visibility" => Val::num(0.0),
+        _ => Val { tag: 0x28, data: f.lists().create(Vec::new(), false) },
+    })
+}
+
 fn get_var_inner(f: &Frame, v: &Var) -> Val {
     match v {
         Var::Arg(n) => f.argument(*n),
@@ -1867,6 +1893,11 @@ fn get_var_inner(f: &Frame, v: &Var) -> Val {
                     return Val::num(0.0);
                 }
             }
+            if receiver.tag == 0x29
+                && let Some(value) = image_only_field(f, receiver.data, *id)
+            {
+                return value;
+            }
             if *id == f.world.len_id {
                 let subject = if f.cache.get().tag == 0x28 {
                     Some(f.cache.get())
@@ -2052,6 +2083,8 @@ impl AtomField {
     const LIGHT_INPUT: u8 = 2;
     pub(super) const HOLDER: u8 = 4;
     const PARTICLES: u8 = 8;
+    /// Computed on an image (`image_only_field`).
+    const IMAGE_COMPUTED: u8 = 16;
 
     pub(super) fn new(name: &str) -> Self {
         use AtomCoercion::*;
@@ -2087,7 +2120,8 @@ impl AtomField {
         let effects = (u8::from(visual) * Self::VISUAL)
             | (u8::from(input) * Self::LIGHT_INPUT)
             | (u8::from(holder) * Self::HOLDER)
-            | (u8::from(name == "particles") * Self::PARTICLES);
+            | (u8::from(name == "particles") * Self::PARTICLES)
+            | (u8::from(matches!(name, "x" | "y" | "z" | "pixel_step_size" | "visibility" | "contents")) * Self::IMAGE_COMPUTED);
         Self { coercion, effects }
     }
 

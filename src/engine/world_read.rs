@@ -18,6 +18,7 @@ pub(crate) struct ClassTables<'a> {
     pub(crate) declared_vars: &'a [Vec<u32>],
     pub(crate) builtin_vars: &'a HashMap<u8, Vec<u32>>,
     client_classes: &'a [bool],
+    image_classes: &'a [bool],
 }
 
 impl ClassTables<'_> {
@@ -27,6 +28,8 @@ impl ClassTables<'_> {
         let idx = class as usize;
         let tag = if class == BUILTIN_CLIENT_CLASS || self.client_classes.get(idx) == Some(&true) {
             CLIENT_BUILTIN_VARS_TAG
+        } else if self.image_classes.get(idx) == Some(&true) {
+            crate::runtime::IMAGE_PATH
         } else {
             self.tags.get(idx).copied().unwrap_or(0x20)
         };
@@ -113,6 +116,7 @@ impl World {
                                     declared_vars: &world.class_var_order,
                                     builtin_vars: &world.builtin_var_ids,
                                     client_classes: world.dir_set.client_class_flags(),
+                                    image_classes: world.dir_set.image_class_flags(),
                                 },
                                 tag_index: &world.tag_index.borrow(),
                                 static_text: &world.strings,
