@@ -283,6 +283,8 @@ pub(crate) struct WorldState {
     /// Wall-clock start of the current tick. `world.tick_usage` is elapsed time
     /// from here, as in dd.exe; it is not the backlog gate used by `sleep(-1)`.
     pub(crate) tick_started: Cell<Instant>,
+    /// Tick counter when `tick_started` was last stamped by the scheduler.
+    pub(crate) tick_started_tick: Cell<Option<u64>>,
     /// When the current server tick was due. dd.exe's `TimeLib::Backlogged` is a
     /// fresh timer-lateness probe: ordinary timers more than 500 ms overdue make
     /// `sleep(-1)` park. Rustyond has no global timer list, so the tick deadline
@@ -343,6 +345,7 @@ pub(crate) struct WorldState {
     /// `boundary_air` scans cannot skip mutated neighbor levels.
     pub(crate) native_adj: PhaseCell<super::id_pages::IdBits>,
     pub(crate) native_adj_tainted_z: PhaseCell<super::id_pages::IdBits>,
+    pub(crate) native_adj_tainted_tiles: PhaseCell<HashMap<u16, std::collections::HashSet<u32>>>,
     pub(crate) native_adj_all_tainted: Cell<bool>,
     /// Lazy multiplicity index for large non-`assoc_only` lists so associative writes
     /// and membership queries stay O(1) even after mixed writes or hard-delete scrubs.
@@ -4073,6 +4076,7 @@ pub(super) mod multi_vm_tests {
                 animation_clock_gap: Cell::new(0.0),
                 tick_lag: Cell::new(1.0),
                 tick_started: Cell::new(Instant::now()),
+                tick_started_tick: Cell::new(None),
                 tick_deadline: Cell::new(Instant::now() + Duration::from_millis(100)),
                 log: Cell::new(CONSOLE_LOG),
                 initial_fields: HashMap::new(),
@@ -4113,6 +4117,7 @@ pub(super) mod multi_vm_tests {
                 assoc_only: Default::default(),
                 native_adj: Default::default(),
                 native_adj_tainted_z: Default::default(),
+                native_adj_tainted_tiles: Default::default(),
                 native_adj_all_tainted: Cell::new(false),
                 pos_index: Default::default(),
                 args_lists: Default::default(),

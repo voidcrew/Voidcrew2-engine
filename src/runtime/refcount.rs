@@ -503,6 +503,24 @@ impl RefCounts {
         if collector_mode() == CollectorMode::Guard { table.borrow_mut().edges.dirty(object, id); }
     }
 
+    /// Like `guard_dirty` for a list, but skips queueing the cleanup journal
+    /// because the caller updates `cleanup::Index` in place immediately after.
+    pub(crate) fn guard_dirty_skip_cleanup(table: &RefCell<Self>, id: u32) {
+        {
+            let counts = table.borrow();
+            if let Some((lists, watch)) = &counts.band_lists && watch.active()
+                && let Some(owners) = lists.get(&id)
+            {
+                for &(_, owner) in owners {
+                    watch.write(owner);
+                }
+            }
+        }
+        if collector_mode() == CollectorMode::Guard {
+            table.borrow_mut().edges.dirty(false, id);
+        }
+    }
+
     pub(crate) fn guard_dirty_global(table: &RefCell<Self>, slot: usize) {
         if collector_mode() == CollectorMode::Guard { table.borrow_mut().edges.dirty_global(slot); }
     }

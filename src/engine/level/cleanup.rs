@@ -54,6 +54,7 @@ const SAFE_DETACH_ELEMENTS: &[&str] = &[
     "/datum/element/soft_landing",
     "/datum/element/elevation_core",
     "/datum/element/rust",
+    "/datum/element/contextual_screentip_tools",
 ];
 
 fn names(vm: &Vm, name: &str) -> Vec<u32> {
@@ -101,6 +102,7 @@ struct EvalCx<'a> {
     items: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Positions>>,
     assoc: std::cell::Ref<'a, crate::runtime::ListRows<crate::runtime::Assoc>>,
     alists: std::cell::Ref<'a, HashSet<u32>>,
+    native_adj: std::cell::Ref<'a, crate::IdBits>,
     counts: std::cell::Ref<'a, crate::runtime::refcount::RefCounts>,
     scratch: Vec<(u32, Val)>,
     suppressed_holders: Vec<u32>,
@@ -112,6 +114,7 @@ impl<'a> EvalCx<'a> {
             items: vm.world.dmlists.borrow(),
             assoc: vm.world.assoc.borrow(),
             alists: vm.world.alist_ids.borrow(),
+            native_adj: vm.world.native_adj.borrow(),
             counts: vm.world.ref_counts.borrow(),
             scratch: Vec::new(),
             suppressed_holders: Vec::new(),
@@ -197,6 +200,18 @@ impl Schema {
                 s.metadata.insert(f, name);
             }
         }
+        if !crate::engine::rustdream_disabled("cleanup_turf_metadata") {
+            for name in [
+                "managed_overlays",
+                "fixed_underlay",
+                "atmos_overlay_types",
+                "managed_vis_overlays",
+            ] {
+                for f in names(vm, name) {
+                    s.metadata.insert(f, name);
+                }
+            }
+        }
         for name in [
             "_listen_lookup",
             "_signal_procs",
@@ -236,6 +251,11 @@ impl Schema {
         s.element_detach_ids = vm.string_ids("element_detach");
         s.decal_detached_ids = vm.string_ids("turf_decal_detached");
         for &path in SAFE_DETACH_ELEMENTS {
+            if path == "/datum/element/contextual_screentip_tools"
+                && crate::engine::rustdream_disabled("cleanup_turf_metadata")
+            {
+                continue;
+            }
             if let Some(c) = vm.class_paths.iter().position(|p| p == path)
                 && vm.destructor(c).is_none()
             {
@@ -486,7 +506,18 @@ impl Schema {
                         || (tile_class().is_some_and(|c| self.turf_destroy_safe(vm, c))
                             && self.is_plain_matrix(vm, cx, v.data)))
             }
-            Some("vis_contents" | "vis_locs") => v.tag == 0x28 && cx.list_len(v.data) == 0,
+            Some("vis_contents" | "vis_locs" | "managed_vis_overlays") => {
+                v.tag == 0x28 && cx.list_len(v.data) == 0
+            }
+            Some("atmos_adjacent_turfs")
+                if v.tag == 0x28
+                    && !crate::engine::rustdream_disabled("cleanup_fast_cert")
+                    && cx.native_adj.contains(v.data) =>
+            {
+                true
+            }
+            Some("managed_overlays") if v.tag == 0x29 => class_path(vm, v)
+                .is_some_and(|p| matches!(p, "/image" | "/mutable_appearance" | "/appearance")),
             Some("air") if v.tag == 0x29 => {
                 let Some(air_class) = vm.heap().class_of(v.data) else {
                     return UNKNOWN;
@@ -507,10 +538,11 @@ impl Schema {
                 let safe_value = |v: Val| match v.tag {
                     0x28 => false,
                     0x29 if name == "atmos_adjacent_turfs" => is_tile(v.data),
-                    0x29 if matches!(name, "overlays" | "underlays") => class_path(vm, v)
-                        .is_some_and(|p| {
+                    0x29 if matches!(name, "overlays" | "underlays" | "managed_overlays") => {
+                        class_path(vm, v).is_some_and(|p| {
                             matches!(p, "/image" | "/mutable_appearance" | "/appearance")
-                        }),
+                        })
+                    }
                     0x29 => false,
                     _ => true,
                 };
@@ -809,37 +841,6 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     let is_sig_field = |f: u32| listen_fields.contains(&f) || sigproc_fields.contains(&f);
     let sig_in_bound = map.bindings.any_tile_column_has_field(is_sig_field);
     let mut seen = HashSet::new();
-    if sig_in_bound {
-        map.bindings.visit_tile_rect_obligations(
-            r,
-            is_sig_field,
-            |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
-            |id| map.class_of(id),
-            |id, f, v| {
-                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-                    let (_, y, _) = tile_xyz(id);
-                    by_row.entry(y).or_default().push(id);
-                }
-            },
-        );
-    }
-    map.visit_unbound_fields(r, |id, _, f, v| {
-        if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
-            let (_, y, _) = tile_xyz(id);
-            by_row.entry(y).or_default().push(id);
-        }
-    });
-    if by_row.is_empty() {
-        return Ok(BridgeOut::Value(api::make_assoc(
-            cx,
-            &[
-                ("scrubbed", Val::num(0.)),
-                ("skipped", Val::num(0.)),
-                ("done", Val::num(1.)),
-                ("next_y", Val::num((r.y + r.h) as f32)),
-            ],
-        )));
-    }
     struct TileClear {
         tile: u32,
         listen_field: Option<u32>,
@@ -847,7 +848,7 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         fast_unbound: bool,
     }
     let mut accepted = Vec::new();
-    let mut remove_from_sigprocs: HashMap<u32, Vec<Val>> = HashMap::new();
+    let mut remove_from_sigprocs: HashMap<(u32, u32, u32), Vec<Val>> = HashMap::new();
     let mut remove_from_lookups: HashMap<(u32, u32, u32), Vec<(Val, Val)>> = HashMap::new();
     let mut skipped = 0usize;
     let mut done = true;
@@ -884,20 +885,64 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
         let mut eval = EvalCx::new(vm);
         let contents = vm.world.contents.borrow();
         let mut fields = Vec::new();
-        let mut ext_listeners: Vec<u32> = Vec::new();
+        let mut ext_listeners: Vec<(u32, u32, u32)> = Vec::new();
         let mut ext_targets: Vec<(u32, u32, u32, Vec<Val>)> = Vec::new();
         let mut sig_keys_buf: Vec<Val> = Vec::new();
         let mut listeners_buf: Vec<u32> = Vec::new();
         let mut targets_buf: Vec<Val> = Vec::new();
         let mut rows_done = 0usize;
-        for (row_y, row_ids) in by_row {
-            if rows_done > 0 && budget.is_some_and(|lim| start.elapsed() >= lim) {
+        let mut chunks_done = 0usize;
+        let chunk_rows: u16 = if crate::engine::rustdream_disabled("movable_bulk_fast") {
+            r.h.max(1)
+        } else {
+            16
+        };
+        let mut chunk_y = r.y;
+        let end_y = r.y + r.h;
+        'chunks: while chunk_y < end_y {
+            if (rows_done > 0 || chunks_done > 0) && budget.is_some_and(|lim| start.elapsed() >= lim) {
                 done = false;
-                next_y = row_y;
+                next_y = chunk_y;
                 break;
             }
-            rows_done += 1;
-            for id in row_ids {
+            let chunk_h = chunk_rows.min(end_y - chunk_y);
+            let chunk = Rect {
+                y: chunk_y,
+                h: chunk_h,
+                ..r
+            };
+            seen.clear();
+            by_row.clear();
+            if sig_in_bound {
+                map.bindings.visit_tile_rect_obligations(
+                    chunk,
+                    is_sig_field,
+                    |fields, v| v.tag != 0 && fields.iter().any(|&f| is_sig_field(f)),
+                    |id| map.class_of(id),
+                    |id, f, v| {
+                        if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                            let (_, y, _) = tile_xyz(id);
+                            by_row.entry(y).or_default().push(id);
+                        }
+                    },
+                );
+            }
+            map.visit_unbound_fields(chunk, |id, _, f, v| {
+                if is_sig_field(f) && v.tag != 0 && seen.insert(id) {
+                    let (_, y, _) = tile_xyz(id);
+                    by_row.entry(y).or_default().push(id);
+                }
+            });
+            for (row_y, row_ids) in std::mem::take(&mut by_row) {
+                if rows_done > 0
+                    && budget.is_some_and(|lim| start.elapsed() >= lim || accepted.len() >= 4096)
+                {
+                    done = false;
+                    next_y = row_y;
+                    break 'chunks;
+                }
+                rows_done += 1;
+                for id in row_ids {
                 let Some(tile_class) = map.class_of(id) else {
                     skipped += 1;
                     continue;
@@ -1046,9 +1091,9 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                 }
                                 let lsp_val = sigproc_fields.iter().find_map(|&f| {
                                     let v = vm.heap().get(listener_id, f)?;
-                                    (v.tag != 0).then_some(v)
+                                    (v.tag != 0).then_some((f, v))
                                 });
-                                if let Some(spv) = lsp_val {
+                                if let Some((lsp_field, spv)) = lsp_val {
                                     if spv.tag != 0x28 || !lists.is_live(spv.data) {
                                         safe = false;
                                         break 'sigs;
@@ -1079,8 +1124,9 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                                             safe = false;
                                             break 'sigs;
                                         }
-                                        if !ext_listeners.contains(&lsp_id) {
-                                            ext_listeners.push(lsp_id);
+                                        let entry = (listener_id, lsp_field, lsp_id);
+                                        if !ext_listeners.contains(&entry) {
+                                            ext_listeners.push(entry);
                                         }
                                     }
                                 }
@@ -1154,9 +1200,9 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     skipped += 1;
                     continue;
                 }
-                for &lsp_id in &ext_listeners {
+                for &entry in &ext_listeners {
                     remove_from_sigprocs
-                        .entry(lsp_id)
+                        .entry(entry)
                         .or_default()
                         .push(Val::object(id));
                 }
@@ -1172,16 +1218,26 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
                     sigproc_field: sigproc_pair.map(|(f, _)| f),
                     fast_unbound: can_fast_unset,
                 });
+                }
             }
+            chunks_done += 1;
+            chunk_y += chunk_h;
         }
     }
 
     let lists = vm.lists();
-    for (lsp_id, tile_vals) in remove_from_sigprocs {
+    let inc_sync = !crate::engine::rustdream_disabled("cleanup_inc_sync");
+    let mut listener_updates: Vec<(u32, u32, u32, Vec<(u32, Val)>)> = Vec::new();
+    for ((listener_id, lsp_field, lsp_id), tile_vals) in remove_from_sigprocs {
         if !lists.is_live(lsp_id) {
             continue;
         }
-        if lists.is_alist(lsp_id) {
+        if inc_sync {
+            let (ok, removed) = lists.scrub_signal_procs_keys(lsp_id, &tile_vals);
+            if ok && !removed.is_empty() {
+                listener_updates.push((listener_id, lsp_field, lsp_id, removed));
+            }
+        } else if lists.is_alist(lsp_id) {
             for tv in tile_vals {
                 lists.remove_key(lsp_id, tv);
             }
@@ -1254,11 +1310,13 @@ pub(super) fn scrub_safe_signals(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
     if !fast_clears.is_empty() {
         map.scrub_unbound_fields(r.z, &fast_clears);
     }
-    vm.engine
-        .bands
-        .cleanup
-        .borrow_mut()
-        .apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
+    {
+        let mut index = vm.engine.bands.cleanup.borrow_mut();
+        for (listener_id, lsp_field, lsp_id, removed) in &listener_updates {
+            index.apply_scrubbed_listener_removals(vm, *listener_id, *lsp_field, *lsp_id, removed);
+        }
+        index.apply_scrubbed_tiles(vm, r.z, &scrubbed_ids);
+    }
     Ok(BridgeOut::Value(api::make_assoc(
         cx,
         &[
@@ -1348,7 +1406,37 @@ pub(super) fn certificate(
     let index = vm.engine.bands.cleanup.borrow();
     let height = max_rows.min(op.rect.h - census.next_row);
     let strip = Rect { y: op.rect.y + census.next_row, h: height, ..op.rect };
-    let mut flags = obligations(vm, strip, &index, false, false, false)?;
+    let proto_init_default = index.schema().init.iter().any(|&f| {
+        class_default_value(
+            &vm.world.class_defaults,
+            &vm.world.class_tags,
+            op.proto.class,
+            f,
+        )
+        .is_some_and(|v| v.as_f32() as u32 & 32 != 0)
+    });
+    let pristine_strip = !proto_init_default
+        && tiles.matches_pristine(strip, op.proto)
+        && tiles.births_match(strip, &op.births, op.rect);
+    let fast_pristine = pristine_strip
+        && !crate::engine::rustdream_disabled("cleanup_fast_cert")
+        && tiles.occupied_tiles_in(strip).is_empty()
+        && {
+            let mut eval = EvalCx::new(vm);
+            let mut cache = HashMap::new();
+            let (shaft, defaults) =
+                class_default_info(index.schema(), &mut eval, &mut cache, vm, tiles, op.proto.class);
+            !*shaft && defaults.is_empty()
+        };
+    let mut flags = if fast_pristine {
+        let mut flags = Flags::new();
+        index.visit(vm, strip, |id, _, _, flag| {
+            *flags.entry(id).or_default() |= flag;
+        });
+        flags
+    } else {
+        obligations(vm, strip, &index, false, false, false)?
+    };
     vm.world
         .light_cleanup_cells(strip, true, |id, source, receiver| {
             *flags.entry(id).or_default() |= if source {
@@ -1359,19 +1447,7 @@ pub(super) fn certificate(
                 SHAFT
             };
         });
-    let proto_init_default = index.schema().init.iter().any(|&f| {
-        class_default_value(
-            &vm.world.class_defaults,
-            &vm.world.class_tags,
-            op.proto.class,
-            f,
-        )
-        .is_some_and(|v| v.as_f32() as u32 & 32 != 0)
-    });
-    if proto_init_default
-        || !tiles.matches_pristine(strip, op.proto)
-        || !tiles.births_match(strip, &op.births, op.rect)
-    {
+    if !pristine_strip {
         let first = usize::from(census.next_row) * usize::from(op.rect.w);
         for (offset, id) in strip.ids().enumerate() {
             let i = first + offset;
@@ -1473,4 +1549,136 @@ fn registration_rows(cx: &BridgeCx, index: &Index, r: Rect, offset: usize) -> (u
         count += 1;
     });
     (count, api::make_list(cx, &registrations))
+}
+
+/// Native equivalent of `/datum/proc/_clear_signal_refs()`: detaches every
+/// incoming listener in `src._listen_lookup` and every outgoing registration
+/// in `src._signal_procs`, using incremental cleanup-journal filtering so
+/// detaching non-tile datums from singleton elements does not dirty their owners.
+pub(super) fn clear_signal_refs(cx: &BridgeCx, args: &[Val]) -> BridgeResult {
+    let target = args[0];
+    if target.tag != 0x29 || cx.vm.heap().class_of(target.data).is_none() {
+        return Ok(BridgeOut::Value(Val::num(0.)));
+    }
+    clear_signal_refs_inner(cx.vm, target.data);
+    Ok(BridgeOut::Value(Val::num(1.)))
+}
+
+fn remove_one_list_entry(vm: &Vm, list_id: u32, key: Val) {
+    let lists = vm.lists();
+    if lists.is_alist(list_id) {
+        lists.remove_key(list_id, key);
+    } else if let Some(pos) = lists.last_position(list_id, key) {
+        lists.cut(list_id, pos..pos + 1);
+    }
+}
+
+pub(super) fn clear_signal_refs_inner(vm: &Vm, src_id: u32) {
+    let listen_fields = vm.string_ids("_listen_lookup");
+    let sigproc_fields = vm.string_ids("_signal_procs");
+    let lists = vm.lists();
+    let src_val = Val::object(src_id);
+
+    let find_field = |obj: u32, fields: &[u32]| -> Option<(u32, u32)> {
+        fields.iter().find_map(|&f| {
+            let v = vm.heap().get(obj, f)?;
+            (v.tag == 0x28 && lists.is_live(v.data)).then_some((f, v.data))
+        })
+    };
+
+    // Part 1: incoming listeners (`src._listen_lookup`).
+    if let Some((src_ll_field, src_ll_id)) = find_field(src_id, &listen_fields) {
+        let entries = lists.assoc_pairs(src_ll_id);
+        let mut incoming: Vec<(Val, u32)> = Vec::new();
+        for (sig, entry) in entries {
+            if entry.tag == 0x29 {
+                incoming.push((sig, entry.data));
+            } else if entry.tag == 0x28 && lists.is_live(entry.data) {
+                for listener in lists.items(entry.data) {
+                    if listener.tag == 0x29 {
+                        incoming.push((sig, listener.data));
+                    }
+                }
+            }
+        }
+        vm.heap().set(src_id, src_ll_field, Val::null());
+        for (sig, listener_id) in incoming {
+            if listener_id == src_id || vm.heap().class_of(listener_id).is_none() {
+                continue;
+            }
+            let Some((_, lsp_id)) = find_field(listener_id, &sigproc_fields) else {
+                continue;
+            };
+            let Some(tp_val) = lists.get(lsp_id, src_val) else {
+                continue;
+            };
+            if tp_val.tag != 0x28 || !lists.is_live(tp_val.data) {
+                continue;
+            }
+            remove_one_list_entry(vm, tp_val.data, sig);
+            if lists.len(tp_val.data) == 0 {
+                remove_one_list_entry(vm, lsp_id, src_val);
+            }
+        }
+    }
+
+    // Part 2: outgoing registrations (`src._signal_procs`).
+    if let Some((src_sp_field, src_sp_id)) = find_field(src_id, &sigproc_fields) {
+        let outgoing: Vec<(u32, Vec<Val>)> = lists
+            .assoc_pairs(src_sp_id)
+            .into_iter()
+            .filter_map(|(target_val, tp_val)| {
+                if target_val.tag != 0x29 || target_val.data == src_id {
+                    return None;
+                }
+                if tp_val.tag != 0x28 || !lists.is_live(tp_val.data) {
+                    return None;
+                }
+                let sigs: Vec<Val> = if lists.is_alist(tp_val.data) {
+                    lists.assoc_pairs(tp_val.data).into_iter().map(|(k, _)| k).collect()
+                } else {
+                    lists.items(tp_val.data)
+                };
+                Some((target_val.data, sigs))
+            })
+            .collect();
+        vm.heap().set(src_id, src_sp_field, Val::null());
+        for (target_id, sigs) in outgoing {
+            if vm.heap().class_of(target_id).is_none() {
+                continue;
+            }
+            let Some((tll_field, tll_id)) = find_field(target_id, &listen_fields) else {
+                continue;
+            };
+            for sig in sigs {
+                let Some(entry) = lists.get(tll_id, sig) else {
+                    continue;
+                };
+                if entry == src_val {
+                    remove_one_list_entry(vm, tll_id, sig);
+                    if lists.len(tll_id) == 0 {
+                        vm.heap().set(target_id, tll_field, Val::null());
+                        break;
+                    }
+                } else if entry.tag == 0x28 && lists.is_live(entry.data) {
+                    let listeners_id = entry.data;
+                    remove_one_list_entry(vm, listeners_id, src_val);
+                    match lists.len(listeners_id) {
+                        0 => {
+                            remove_one_list_entry(vm, tll_id, sig);
+                            if lists.len(tll_id) == 0 {
+                                vm.heap().set(target_id, tll_field, Val::null());
+                                break;
+                            }
+                        }
+                        1 => {
+                            let sole = lists.index_get(listeners_id, Val::num(1.));
+                            lists.set(tll_id, sig, sole);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
 }

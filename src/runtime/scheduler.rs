@@ -381,6 +381,7 @@ impl<'a> Vm<'a> {
         self.world.animation_clock_gap.set(0.0);
         let started = std::time::Instant::now();
         self.world.tick_started.set(started);
+        self.world.tick_started_tick.set(Some(self.now.get()));
         self.world.set_tick_deadline(started + std::time::Duration::from_secs_f64(
             (f64::from(self.world.tick_lag.get()) / 10.0).max(0.001),
         ));

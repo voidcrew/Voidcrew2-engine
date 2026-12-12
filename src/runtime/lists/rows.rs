@@ -212,6 +212,74 @@ impl<T: Default> ListRows<T> {
             )
     }
 
+    /// Collect logical IDs of materialized rows matching `pred`, scanning
+    /// across worker threads when the table is large so overflowed hard-deletes
+    /// do not stall the game tick.
+    pub(crate) fn find_matching_ids<F>(&self, pred: F) -> Vec<u32>
+    where
+        T: Sync,
+        F: Fn(u32, &T) -> bool + Sync,
+    {
+        if self.physical_len() < 16_384 || crate::engine::rustdream_disabled("hard_delete_fast") {
+            return self
+                .entries()
+                .filter(|&(id, row)| pred(id, row))
+                .map(|(id, _)| id)
+                .collect();
+        }
+        let workers = std::thread::available_parallelism()
+            .map_or(1, |n| n.get())
+            .clamp(1, 8);
+        if workers <= 1 {
+            return self
+                .entries()
+                .filter(|&(id, row)| pred(id, row))
+                .map(|(id, _)| id)
+                .collect();
+        }
+        let direct = self.direct.as_slice();
+        let blocks = self.blocks.as_slice();
+        let pred = &pred;
+        std::thread::scope(|scope| {
+            let direct_chunk = direct.len().div_ceil(workers).max(1);
+            let block_chunk = blocks.len().div_ceil(workers).max(1);
+            let mut handles = Vec::with_capacity(workers);
+            for w in 0..workers {
+                let d_start = (w * direct_chunk).min(direct.len());
+                let d_end = ((w + 1) * direct_chunk).min(direct.len());
+                let b_start = (w * block_chunk).min(blocks.len());
+                let b_end = ((w + 1) * block_chunk).min(blocks.len());
+                if d_start == d_end && b_start == b_end {
+                    continue;
+                }
+                handles.push(scope.spawn(move || {
+                    let mut out = Vec::new();
+                    for (offset, slot) in direct[d_start..d_end].iter().enumerate() {
+                        if let Some(row) = slot {
+                            let id = (d_start + offset) as u32;
+                            if pred(id, row) {
+                                out.push(id);
+                            }
+                        }
+                    }
+                    for b in &blocks[b_start..b_end] {
+                        for (&id, row) in b.owners.iter().zip(b.values.iter()) {
+                            if pred(id, row) {
+                                out.push(id);
+                            }
+                        }
+                    }
+                    out
+                }));
+            }
+            let mut hits = Vec::new();
+            for h in handles {
+                hits.extend(h.join().expect("list scan worker panicked"));
+            }
+            hits
+        })
+    }
+
     /// Physical row count: the direct prefix slots, then the dense block rows.
     /// With `physical`, lets a scan visit stored rows without walking every
     /// issued ID through the index.
