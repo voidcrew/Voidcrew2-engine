@@ -36,6 +36,7 @@ pub(crate) fn entries() -> &'static [BridgeEntry] {
         entry("rd_region_movable_candidates", 5, movable_unload::candidates),
         BridgeEntry { max_args: 6, ..entry("rd_region_bulk_delete_movables", 5, movable_unload::bulk_delete) },
         BridgeEntry { max_args: 6, ..entry("rd_region_touched", 5, touched) },
+        entry("rd_region_turfs_with", 6, turfs_with),
         entry("rd_area_turfs", 2, area_members),
         entry("rd_area_turf_count", 2, area_count),
         entry("rd_class_vertical", 2, vertical::declare),
@@ -138,6 +139,34 @@ fn touched(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
         tiles(cx)?.touched_in(r.z, r.x, r.y, r.w, r.h, &mut out);
     }
     ids(cx, out)
+}
+/// Turfs in a rectangle where any of the listed variables is set. The last argument is
+/// `list("name" = bits)`: with bits, the variable must have one of them, and with 0 it
+/// only has to be true. Reads nothing in DM for the turfs it leaves out.
+fn turfs_with(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
+    let r = rect(cx, a)?;
+    let mut masks: Vec<(u32, i64)> = vec![];
+    for (name, bits) in api::assoc_items(cx, a[5])? {
+        let name = api::arg_text(cx, &[name], 0)?;
+        let bits = api::arg_int(cx, &[bits], 0)?;
+        let ids = cx.vm.string_ids(&name);
+        if ids.is_empty() {
+            return Err(format!("unknown turf var {name}"));
+        }
+        masks.extend(ids.into_iter().map(|id| (id, bits)));
+    }
+    let fields: Vec<u32> = masks.iter().map(|&(f, _)| f).collect();
+    let world = &cx.vm.world;
+    let found = tiles(cx)?.tiles_with_value(
+        r,
+        &fields,
+        |class, f| class_default_value(&world.class_defaults, &world.class_tags, class, f),
+        |f, v| {
+            let bits = masks.iter().find(|m| m.0 == f).map_or(0, |m| m.1);
+            if bits == 0 { cx.vm.truthy(&v) } else { v.tag == 0x2a && v.as_f32() as i64 & bits != 0 }
+        },
+    );
+    ids(cx, found)
 }
 fn area_members(cx: &BridgeCx, a: &[Val]) -> BridgeResult {
     let mut out = vec![];

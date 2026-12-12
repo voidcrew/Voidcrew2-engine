@@ -3124,6 +3124,93 @@ impl TileMap {
         }
     }
 
+    /// Tiles in `rect`, in row-major order, where `wanted` accepts the value of any of
+    /// `fields`. Reads nothing for a tile whose class, image and stored fields rule it
+    /// out, so scanning installed terrain costs one look at each cell.
+    /// `default` gives a class's declared value. Engine-computed variables are not covered.
+    pub(crate) fn tiles_with_value(
+        &self,
+        rect: Rect,
+        fields: &[u32],
+        default: impl Fn(u32, u32) -> Option<Val>,
+        wanted: impl Fn(u32, Val) -> bool,
+    ) -> Vec<u32> {
+        let levels = self.levels.borrow();
+        let level = &levels[usize::from(rect.z) - 1];
+        // A bound variable lives in a column, which only a read of the tile can see.
+        let class_may = |class: u32| {
+            class != DELETED_CLASS
+                && fields.iter().any(|&f| {
+                    self.bindings.member(class, f).is_some()
+                        || default(class, f).is_some_and(|v| wanted(f, v))
+                })
+        };
+        let image_may: Vec<bool> = std::iter::once(false)
+            .chain(self.images.borrow().iter().map(|row| {
+                fields.iter().any(|&f| row.value(f).is_some_and(|v| wanted(f, v)))
+            }))
+            .collect();
+        let mut out = Vec::new();
+        if level.classes.overflow.is_empty() {
+            let class_may: Vec<bool> = level.classes.ids.iter().map(|&c| class_may(c)).collect();
+            let may = |cell: Cell| {
+                class_may[usize::from(cell.class)] || image_may[usize::from(cell.image)]
+            };
+            let (left, bottom) = (rect.x - 1, rect.y - 1);
+            let (right, top) = (left + rect.w, bottom + rect.h);
+            for cy in bottom / 16..top.div_ceil(16) {
+                let y0 = bottom.saturating_sub(cy * 16);
+                let y1 = (top - cy * 16).min(16);
+                for cx in left / 16..right.div_ceil(16) {
+                    let x0 = left.saturating_sub(cx * 16);
+                    let x1 = (right - cx * 16).min(16);
+                    let chunk = level.chunks.get(cy * 64 + cx);
+                    if !matches!(chunk, Some(Chunk::Dense(_)))
+                        && !may(chunk.map_or(level.uniform, |c| c.read(0)))
+                    {
+                        continue;
+                    }
+                    for y in y0..y1 {
+                        for x in x0..x1 {
+                            let i = usize::from(y) * 16 + usize::from(x);
+                            if may(chunk.map_or(level.uniform, |c| c.read(i))) {
+                                out.push(tile_id(cx * 16 + x + 1, cy * 16 + y + 1, rect.z));
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            out.extend(rect.ids().filter(|&id| {
+                class_may(level.class(id)) || image_may[usize::from(level.cell(id).image)]
+            }));
+        }
+        let stored = |row: &Fields| {
+            fields.iter().any(|f| row.get(f).is_some_and(|&v| wanted(*f, v)))
+        };
+        if usize::from(rect.w) * usize::from(rect.h) <= level.fields.len() {
+            out.extend(rect.ids().filter(|id| level.fields.get(id).is_some_and(stored)));
+        } else {
+            out.extend(
+                level.fields.iter().filter(|&(&id, row)| rect.contains(id) && stored(row)).map(|(&id, _)| id),
+            );
+        }
+        out.sort_unstable();
+        out.dedup();
+        // A stored value hides the image's, and the image's hides the class's.
+        out.retain(|&id| {
+            let cell = level.cell(id);
+            let class = level.classes.decode(id, cell.class);
+            class != DELETED_CLASS
+                && fields.iter().any(|&f| {
+                    self.own_in_cell(level, id, cell, class, f)
+                        .or_else(|| default(class, f))
+                        .is_some_and(|v| wanted(f, v))
+                })
+        });
+        out
+    }
+
     /// Visit unbound sparse field entries on tiles inside `rect`.
     pub(crate) fn visit_unbound_fields(
         &self,
@@ -3311,6 +3398,76 @@ mod tests {
         assert_eq!(members, all.into_iter().filter(|&id| id != inside).collect::<Vec<_>>());
         map.install(inside, proto);
         assert!(map.matches_pristine(rect, proto));
+    }
+    #[test]
+    fn tiles_with_a_value_are_the_ones_a_read_of_every_tile_finds() {
+        let map = map();
+        let default = |class: u32, field: u32| match (class, field) {
+            (2, 21) => Some(Val::num(1.)),
+            (_, 23) => Some(Val::num(5.)),
+            _ => None,
+        };
+        // 21 and 22 count when set, 23 when its 8 bit is on.
+        let wanted = |field: u32, v: Val| {
+            if field == 23 { v.as_f32() as i64 & 8 != 0 } else { v.truthy() }
+        };
+        let fields = [21, 22, 23];
+        let check = |rect: Rect| {
+            let found = map.tiles_with_value(rect, &fields, default, wanted);
+            let read: Vec<u32> = rect
+                .ids()
+                .filter(|&id| {
+                    let class = map.class_of(id);
+                    class.is_some_and(|class| {
+                        fields.iter().any(|&f| {
+                            map.own(id, f).or_else(|| default(class, f)).is_some_and(|v| wanted(f, v))
+                        })
+                    })
+                })
+                .collect();
+            assert_eq!(found, read, "{rect:?}");
+            found.len()
+        };
+        let whole = Rect { z: 1, x: 1, y: 1, w: 33, h: 20 };
+        let inner = Rect { z: 1, x: 3, y: 2, w: 20, h: 17 };
+        assert_eq!(check(whole), 0);
+        // A class that has it, in one tile and over a whole chunk.
+        map.install(tile_id(33, 20, 1), Proto { class: 2, area: 7 });
+        for y in 1..=16 {
+            for x in 1..=16 {
+                map.install(tile_id(x, y, 1), Proto { class: 2, area: 7 });
+            }
+        }
+        assert_eq!(check(whole), 257);
+        assert_eq!(check(inner), 14 * 15);
+        // A stored value turns it off there, and on elsewhere. Another variable does neither.
+        map.set_own(tile_id(5, 5, 1), 21, Val::null());
+        map.set_own(tile_id(20, 5, 1), 22, Val::num(3.));
+        map.set_own(tile_id(21, 5, 1), 24, Val::num(3.));
+        map.set_own(tile_id(22, 5, 1), 23, Val::num(12.));
+        map.set_own(tile_id(23, 5, 1), 23, Val::num(7.));
+        assert_eq!(check(whole), 258);
+        assert_eq!(check(inner), 14 * 15 + 1);
+        // An image that has it, a tile that hides it, and an erased tile.
+        let image = map.define_image(1, vec![(22, Val::num(7.))], HashMap::new()).unwrap();
+        let cells = vec![Cell { image, ..Default::default() }; 12];
+        let key = LookKey { class: 1, image, junction: 0, variant: 0 };
+        map.replace_rect(
+            Rect { z: 1, x: 18, y: 10, w: 4, h: 3 },
+            Proto { class: 1, area: 7 },
+            Some((&cells, &[1], &[7], &[key])),
+        );
+        map.set_own(tile_id(19, 11, 1), 22, Val::num(0.));
+        assert_eq!(check(whole), 258 + 11);
+        map.erase(tile_id(33, 20, 1));
+        assert_eq!(check(whole), 257 + 11);
+        // More rows than tiles in the rectangle takes the other lookup.
+        for x in 1..=33 {
+            map.set_own(tile_id(x, 19, 1), 24, Val::num(1.));
+        }
+        map.set_own(tile_id(30, 19, 1), 21, Val::num(1.));
+        assert_eq!(check(Rect { z: 1, x: 25, y: 18, w: 9, h: 2 }), 1);
+        assert_eq!(check(Rect { z: 2, ..whole }), 0);
     }
     #[test]
     fn rectangle_releases_only_its_own_edges_and_compacts_the_plane() {
