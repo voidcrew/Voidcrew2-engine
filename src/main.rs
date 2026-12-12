@@ -5542,6 +5542,7 @@ fn run(door: Option<net::door::Settings>, restart: &mut RoundRestart) -> (i32, &
                         dispatch_stat_tabs(&mut server, &vm);
                         flush_outbound(&mut server, &vm);
                     }
+                    vm.value_scan_in_spare_time(tick_interval.saturating_sub(last_tick.elapsed()));
                     busy += work_started.elapsed();
                 };
                 if let Some(capture) = capture {

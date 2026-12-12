@@ -12,8 +12,12 @@
 
 /// True unless `name` or `all` is in the comma-separated `RUSTDREAM_DISABLE`,
 /// the list the game reads through `world.GetConfig`.
-fn feature_enabled(list: &str, name: &str) -> bool {
-    !list.split(',').map(str::trim).any(|part| {
+pub(crate) fn feature_enabled(name: &str) -> bool {
+    !listed(&std::env::var("RUSTDREAM_DISABLE").unwrap_or_default(), name)
+}
+
+fn listed(list: &str, name: &str) -> bool {
+    list.split(',').map(str::trim).any(|part| {
         part.eq_ignore_ascii_case(name) || part.eq_ignore_ascii_case("all")
     })
 }
@@ -26,10 +30,7 @@ pub(crate) struct TickGate {
 
 impl TickGate {
     pub(crate) fn from_env() -> Self {
-        Self::new(feature_enabled(
-            &std::env::var("RUSTDREAM_DISABLE").unwrap_or_default(),
-            "serve_between_ticks",
-        ))
+        Self::new(feature_enabled("serve_between_ticks"))
     }
 
     fn new(enabled: bool) -> Self { Self { enabled, ticked: false } }
@@ -67,9 +68,9 @@ mod tests {
 
     #[test]
     fn the_switch_list_names_one_feature_or_all() {
-        assert!(feature_enabled("", "serve_between_ticks"));
-        assert!(feature_enabled("planet_populate_native, serve", "serve_between_ticks"));
-        assert!(!feature_enabled("planet_populate_native, Serve_Between_Ticks", "serve_between_ticks"));
-        assert!(!feature_enabled("all", "serve_between_ticks"));
+        assert!(!listed("", "serve_between_ticks"));
+        assert!(!listed("planet_populate_native, serve", "serve_between_ticks"));
+        assert!(listed("planet_populate_native, Serve_Between_Ticks", "serve_between_ticks"));
+        assert!(listed("all", "serve_between_ticks"));
     }
 }
