@@ -775,6 +775,8 @@ impl<'a> Vm<'a> {
             None
         };
         let target_kind = f.heap().kind_of(target);
+        // A turf or area has no glide_size or animate_movement var of its own, but its
+        // look keeps the source's (dd.exe, tests/probes_diff/imagetypes T39, T40).
         let target_has_movable_vars = matches!(target_kind, 0x08 | 0x09) || target_is_image_family;
         let extra_screen_loc = target_is_image && !with_mutable_extras;
         let names = ids.base.iter()
@@ -790,7 +792,10 @@ impl<'a> Vm<'a> {
                 names.map(|&id| (id, entry.and_then(|e| e.get(&id).copied()))).collect()
             };
             for (id, raw) in stored {
-                if !target_has_movable_vars && (id == ids.glide_size || id == ids.animate_movement) {
+                if !target_has_movable_vars && raw.is_none()
+                    && (id == ids.glide_size || id == ids.animate_movement)
+                    && f.heap().own(target, id).is_none()
+                {
                     continue;
                 }
                 if id == ids.overlays || id == ids.underlays {
@@ -862,9 +867,6 @@ impl<'a> Vm<'a> {
         } else {
             // Non-appearance object source (e.g. `new /mutable_appearance(icon)`).
             for &id in names {
-                if !target_has_movable_vars && (id == ids.glide_size || id == ids.animate_movement) {
-                    continue;
-                }
                 if let Some(v) = self.appearance_source_var(f, source, id) {
                     let v = if (id == ids.overlays || id == ids.underlays) && v.tag == 0x28 {
                         let items = self.lists().items(v.data);
@@ -2521,6 +2523,30 @@ mod image_type_tests {
             assert_eq!(get_var(&frame, &Var::Initial(Box::new(field("plane")))), Val::num(40000.0));
             frame.set_cache(Val::object(create(vm, TYPED)));
             assert_eq!(get_var(&frame, &Var::Initial(Box::new(field("plane")))), Val::num(28.0));
+        });
+    }
+
+    #[test]
+    fn a_turf_look_keeps_glide_size_and_animate_movement() {
+        with_test_vm(|vm| {
+            let frame = vm.standalone_frame(WORLD, 0);
+            let [glide, movement, alpha] = ["glide_size", "animate_movement", "alpha"].map(|n| vm.alloc_name(n));
+            let source = create(vm, "/mutable_appearance");
+            let turf = vm.heap().alloc(class(vm, "/turf"), &[]);
+            vm.heap().set(source, alpha, Val::num(9.0));
+            vm.write_appearance(&frame, turf, Val::object(source));
+            assert_eq!((vm.heap().own(turf, glide), vm.heap().own(turf, movement)), (None, None), "defaults are not stored");
+            vm.heap().set(source, glide, Val::num(6.0));
+            vm.heap().set(source, movement, Val::num(3.0));
+            vm.write_appearance(&frame, turf, Val::object(source));
+            let look = vm.read_appearance(&frame, Val::object(turf));
+            assert_eq!(vm.appearance_field(look, glide), Val::num(6.0));
+            assert_eq!(vm.appearance_field(look, movement), Val::num(3.0));
+            // And gives them up again for a look without them.
+            let blank = create(vm, "/mutable_appearance");
+            vm.write_appearance(&frame, turf, Val::object(blank));
+            let look = vm.read_appearance(&frame, Val::object(turf));
+            assert_eq!((vm.appearance_field(look, glide), vm.appearance_field(look, movement)), (Val::num(0.0), Val::num(1.0)));
         });
     }
 
