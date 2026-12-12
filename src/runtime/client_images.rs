@@ -344,8 +344,7 @@ impl<'a> Vm<'a> {
     fn client_images_remove_one(&self, f: &Frame, list: u32, item: Val) -> bool {
         let Some(client) = self.client_image_list_owner(list) else { return false };
         let lists = f.lists();
-        let items = lists.items(list);
-        let Some(at) = items.iter().position(|v| *v == item) else { return false };
+        let Some(at) = lists.with_positions(list, |items| items.iter().position(|v| *v == item)) else { return false };
         lists.cut(list, at..at + 1);
         if let Some(times) = self.client_images.borrow_mut().initial_add_times.get_mut(&client) {
             times.remove(&item.data);
