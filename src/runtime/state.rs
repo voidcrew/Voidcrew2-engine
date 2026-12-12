@@ -380,8 +380,6 @@ pub(crate) struct TickerWorld {
     /// last tick period.
     pub(crate) cpu: Cell<f32>,
     pub(crate) map_cpu: Cell<f32>,
-    /// Work the serve loop did in that period. Zero until it has run a tick.
-    pub(crate) busy: Cell<std::time::Duration>,
     pub(crate) cpu_id: u32,
     pub(crate) map_cpu_id: u32,
 }
@@ -392,7 +390,6 @@ impl Default for TickerWorld {
             loop_budget: LOOP_BUDGET,
             cpu: Cell::new(0.0),
             map_cpu: Cell::new(0.0),
-            busy: Cell::new(std::time::Duration::ZERO),
             cpu_id: u32::MAX,
             map_cpu_id: u32::MAX,
         }
