@@ -6681,10 +6681,12 @@ impl Server {
         let config = Arc::clone(&self.config);
         let plain = vm.take_plain_image_events();
         let animate_images = vm.take_animate_image_events();
-        let dirty = self.image_dirty_connections(&plain, &animate_images);
+        let mut dirty = self.image_dirty_connections(&plain, &animate_images);
         let refresh_span = crate::slow_tick::span("images_refresh");
         self.refresh_client_images_events(vm, &config.resources, plain);
         drop(refresh_span);
+        // The HUD pass has already turned most of the tick's changes into frames.
+        dirty.extend(self.pending_image_frames.iter().map(|frame| frame.conn));
         let update_span = crate::slow_tick::span("images_animate_updates");
         let update_frames = self.record_animate_image_updates(vm, &config.resources, animate_images);
         drop(update_span);
@@ -20174,6 +20176,7 @@ mod tests {
             };
             let conn = server.clients[0].conn_id;
             assert!(server.bind_target(conn, target, None));
+            server.clients[0].sent_refresh = true;
             server.clients[0].out.clear();
             server.flush_images_then_animations(vm);
             let post_burst = plain_frames(&server.clients[0]);
@@ -20181,6 +20184,26 @@ mod tests {
                 !post_burst.iter().any(|(t, b)| (*t == S2C_INVIEW || *t == S2C_WORLDSTATE) && b == &EMPTY_TABLE_BODY),
                 "post-burst flush must not emit spurious empty 0x0008/0x0007 after login images: {post_burst:?}"
             );
+
+            // A later image change is recorded by the tick's HUD pass and sent by the flush,
+            // with the empty pair after it: without that a client draws the image only at its
+            // next redraw.
+            let later = vm.heap().alloc(img_class, &[(vm.type_field, Val { tag: 0x3f, data: img_class })]);
+            for (frame_type, add) in [(S2C_IMAGE_CREATE, true), (super::super::images::S2C_IMAGE_DELETE, false)] {
+                server.clients[0].out.clear();
+                if add {
+                    vm.client_images_add(&frame, list_id, Val::object(later)).unwrap();
+                } else {
+                    assert!(vm.client_images_remove(&frame, list_id, Val::object(later)));
+                }
+                server.refresh_client_images(vm, &[]);
+                server.flush_images_then_animations(vm);
+                let sent: Vec<u16> = plain_frames(&server.clients[0]).iter().map(|(t, _)| *t).collect();
+                assert!(sent.ends_with(&[frame_type, S2C_INVIEW, S2C_WORLDSTATE]), "{sent:?}");
+                server.clients[0].out.clear();
+                server.flush_images_then_animations(vm);
+                assert!(plain_frames(&server.clients[0]).is_empty(), "the pair goes out once");
+            }
         });
     }
 
