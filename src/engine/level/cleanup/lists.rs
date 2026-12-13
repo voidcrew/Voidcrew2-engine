@@ -9,7 +9,7 @@
 //!
 //! Answers are the ones `registrations::Index` gives. Nothing here owns a VM
 //! reference or calls into DM.
-use super::registrations::{held_values, Classes, Edge, Owner, TileCensus};
+use super::registrations::{held_values, Classes, Edge, Owner, Swept, TileCensus};
 use super::*;
 use crate::runtime::IdBits;
 use smallvec::SmallVec;
@@ -481,9 +481,14 @@ impl Index {
                     continue;
                 }
             }
-            let item = match next.or_else(|| self.cells.next_in_sync(vm, tiles, &self.roots)) {
-                Some(id) => Item::Owner(Some(id)),
-                None => match self.changes.borrow_mut().pop() {
+            let swept = next.map_or_else(|| self.cells.step(vm, tiles, &self.roots), Swept::Tile);
+            let item = match swept {
+                Swept::Tile(id) => Item::Owner(Some(id)),
+                Swept::Band => {
+                    spent = 256;
+                    continue;
+                }
+                Swept::Done => match self.changes.borrow_mut().pop() {
                     Some(item) => item,
                     None => return Ok(true),
                 },

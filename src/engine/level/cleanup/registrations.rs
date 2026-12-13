@@ -251,47 +251,58 @@ impl TileCensus {
         Some(id)
     }
 
-    pub(super) fn next_in_sync(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Option<u32> {
+    /// The next tile to read, or what the look for one came to. A band without
+    /// any takes most of a millisecond, so the caller gets to check its clock.
+    pub(super) fn step(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Swept {
         if let Some(id) = self.sparse.pop() {
-            return Some(id);
+            return Swept::Tile(id);
         }
-        while let Some(&rect) = self.pending.front() {
-            if self.offset == 0 {
-                let bindings_or_images = tiles
-                    .bindings
-                    .any_tile_column_has_field(|f| roots.contains_key(&f))
-                    || tiles.any_image_has_field(|f| roots.contains_key(&f));
-                if !bindings_or_images {
-                    let has_default = tiles.level_may_have(rect.z, |c| {
-                        vm.world
-                            .class_defaults
-                            .get(c as usize)
-                            .is_some_and(|d| {
-                                d.iter().any(|&(f, v)| roots.contains_key(&f) && v.truthy())
-                            })
-                    });
-                    if !has_default {
-                        self.pending.pop_front();
-                        if !crate::engine::rustdream_disabled("cleanup_inc_sync") {
-                            tiles.unbound_fields_matching(
-                                rect,
-                                |f, v| roots.contains_key(&f) && v.truthy(),
-                                &mut self.sparse,
-                            );
-                        } else {
-                            tiles.unbound_fields_in(rect, &mut self.sparse);
-                        }
-                        if let Some(id) = self.sparse.pop() {
-                            return Some(id);
-                        }
-                        continue;
+        let Some(&rect) = self.pending.front() else { return Swept::Done };
+        if self.offset == 0 {
+            let bindings_or_images = tiles
+                .bindings
+                .any_tile_column_has_field(|f| roots.contains_key(&f))
+                || tiles.any_image_has_field(|f| roots.contains_key(&f));
+            if !bindings_or_images {
+                let has_default = tiles.level_may_have(rect.z, |c| {
+                    vm.world
+                        .class_defaults
+                        .get(c as usize)
+                        .is_some_and(|d| d.iter().any(|&(f, v)| roots.contains_key(&f) && v.truthy()))
+                });
+                if !has_default {
+                    self.pending.pop_front();
+                    if !crate::engine::rustdream_disabled("cleanup_inc_sync") {
+                        tiles.unbound_fields_matching(
+                            rect,
+                            |f, v| roots.contains_key(&f) && v.truthy(),
+                            &mut self.sparse,
+                        );
+                    } else {
+                        tiles.unbound_fields_in(rect, &mut self.sparse);
                     }
+                    return Swept::Band;
                 }
             }
-            return self.next();
         }
-        None
+        self.next().map_or(Swept::Done, Swept::Tile)
     }
+
+    fn next_in_sync(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Option<u32> {
+        loop {
+            match self.step(vm, tiles, roots) {
+                Swept::Tile(id) => return Some(id),
+                Swept::Band => (),
+                Swept::Done => return None,
+            }
+        }
+    }
+}
+
+pub(super) enum Swept {
+    Tile(u32),
+    Band,
+    Done,
 }
 
 #[derive(Default)]
