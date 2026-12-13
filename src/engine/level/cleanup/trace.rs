@@ -1,14 +1,46 @@
-//! `RUSTYOND_INDEX_TRACE=1`: where the cleanup index spends its slices, one JSON
-//! line on stderr per long wait and one per minute of game time.
+//! `RUSTYOND_INDEX_TRACE=1`: what the cleanup index works on, one JSON line on
+//! stderr per long wait and one per minute of game time. `=2` also times every
+//! kind of work, which by itself can double what the index costs.
 use super::*;
+
+/// What was read: an owner by class, or one of its lists by field as well.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) enum Kind {
+    Named(&'static str),
+    Owner(u32, Option<u32>), // class, field
+}
+impl Kind {
+    pub(super) fn of(vm: &Vm, owner: Option<u32>, field: Option<u32>) -> Self {
+        match owner {
+            None => Self::Named("starlight"),
+            Some(id) if is_tile(id) && field.is_none() => Self::Named("tile"),
+            Some(id) if is_tile(id) => Self::Named("tile list"),
+            Some(id) => vm.heap().class_of(id).map_or(Self::Named("gone"), |class| Self::Owner(class, field)),
+        }
+    }
+
+    fn name(self, vm: &Vm) -> String {
+        match self {
+            Self::Named(name) => name.to_string(),
+            Self::Owner(class, field) => {
+                let mut name = vm.class_paths.get(class as usize).cloned().unwrap_or_default();
+                if let Some(field) = field {
+                    name.push(' ');
+                    name.push_str(&vm.string_of(field));
+                }
+                name
+            }
+        }
+    }
+}
 
 #[derive(Default)]
 struct Span {
     calls: u64,
     us: u64,
     max_us: u64,
-    /// Per kind of owner: re-reads, microseconds, work units.
-    kinds: HashMap<String, [u64; 3]>,
+    /// Per kind: reads, nanoseconds, work units.
+    kinds: HashMap<Kind, [u64; 3]>,
 }
 impl Span {
     fn call(&mut self, us: u64) {
@@ -16,13 +48,13 @@ impl Span {
         self.us += us;
         self.max_us = self.max_us.max(us);
     }
-    fn top(&self) -> Vec<serde_json::Value> {
-        let mut rows: Vec<_> = self.kinds.iter().map(|(k, v)| (v[1], v[0], v[2], k)).collect();
-        rows.sort_unstable_by(|a, b| b.cmp(a));
+    fn top(&self, vm: &Vm) -> Vec<serde_json::Value> {
+        let mut rows: Vec<_> = self.kinds.iter().map(|(&k, v)| (v[1], v[2], v[0], k)).collect();
+        rows.sort_unstable_by_key(|&(ns, units, reads, _)| std::cmp::Reverse((ns, units, reads)));
         rows.into_iter()
             .take(8)
-            .map(|(us, reads, units, kind)| {
-                serde_json::json!({"kind": kind, "reads": reads, "ms": us as f64 / 1000., "units": units})
+            .map(|(ns, units, reads, kind)| {
+                serde_json::json!({"kind": kind.name(vm), "reads": reads, "ms": ns as f64 / 1e6, "units": units})
             })
             .collect()
     }
@@ -30,6 +62,7 @@ impl Span {
 
 pub(super) struct Trace {
     on: bool,
+    timed: bool,
     /// Every call since the index last had nothing left to do.
     wait: Span,
     wait_from: f64,
@@ -41,8 +74,10 @@ pub(super) struct Trace {
 }
 impl Default for Trace {
     fn default() -> Self {
+        let mode = std::env::var("RUSTYOND_INDEX_TRACE").unwrap_or_default();
         Self {
-            on: std::env::var("RUSTYOND_INDEX_TRACE").as_deref() == Ok("1"),
+            on: matches!(mode.as_str(), "1" | "2"),
+            timed: mode == "2",
             wait: Span::default(),
             wait_from: 0.,
             wait_wall: Instant::now(),
@@ -55,7 +90,7 @@ impl Default for Trace {
 }
 impl Trace {
     pub(super) fn off() -> Self {
-        Self { on: false, ..Self::default() }
+        Self { on: false, timed: false, ..Self::default() }
     }
 
     #[inline]
@@ -63,15 +98,16 @@ impl Trace {
         self.on
     }
 
-    pub(super) fn work(&mut self, kind: &str, reads: u64, since: Option<Instant>, units: u64) {
-        let us = since.map_or(0, |t| t.elapsed().as_nanos() as u64 / 1000);
+    pub(super) fn clock(&self) -> Option<Instant> {
+        self.timed.then(Instant::now)
+    }
+
+    pub(super) fn work(&mut self, kind: Kind, reads: u64, since: Option<Instant>, units: u64) {
+        let ns = since.map_or(0, |t| t.elapsed().as_nanos() as u64);
         for span in [&mut self.wait, &mut self.minute] {
-            let row = match span.kinds.get_mut(kind) {
-                Some(row) => row,
-                None => span.kinds.entry(kind.to_string()).or_default(),
-            };
+            let row = span.kinds.entry(kind).or_default();
             row[0] += reads;
-            row[1] += us;
+            row[1] += ns;
             row[2] += units;
         }
     }
@@ -99,7 +135,7 @@ impl Trace {
                     "from": self.wait_from, "to": now, "wall_ms": self.wait_wall.elapsed().as_millis() as u64,
                     "calls": self.wait.calls, "ms": self.wait.us as f64 / 1000., "max_us": self.wait.max_us,
                     "objects_left": left.0, "queued": left.1, "lists": left.2,
-                    "kinds": self.wait.kinds.len(), "top": self.wait.top(),
+                    "kinds": self.wait.kinds.len(), "top": self.wait.top(vm),
                 })
             );
         }
@@ -113,7 +149,7 @@ impl Trace {
                 serde_json::json!({
                     "event": "minute", "from": self.minute_from, "to": now, "calls": self.minute.calls,
                     "ready": self.ready, "ms": self.minute.us as f64 / 1000., "max_us": self.minute.max_us,
-                    "objects_left": left.0, "queued": left.1, "lists": left.2, "top": self.minute.top(),
+                    "objects_left": left.0, "queued": left.1, "lists": left.2, "top": self.minute.top(vm),
                 })
             );
             self.minute = Span::default();

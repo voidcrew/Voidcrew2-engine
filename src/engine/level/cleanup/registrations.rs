@@ -418,11 +418,10 @@ impl Index {
                 return Ok(false);
             }
             if let Some(mut scan) = self.scan.take() {
-                let since = self.trace.on().then(Instant::now);
+                let since = self.trace.clock();
                 let (done, touched_edges) = self.step(vm, &mut scan);
-                if since.is_some() {
-                    let kind = kind(vm, scan.owner);
-                    self.trace.work(kind, u64::from(done), since, 1);
+                if self.trace.on() {
+                    self.trace.work(trace::Kind::of(vm, scan.owner, None), u64::from(done), since, 1);
                 }
                 if !done {
                     self.scan = Some(scan);

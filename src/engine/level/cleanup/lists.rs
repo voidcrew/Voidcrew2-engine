@@ -174,11 +174,15 @@ impl Parents {
         }
     }
 
-    fn is_empty(&self) -> bool {
+    fn any(&self) -> Option<Parent> {
         match self {
-            Self::Few(few) => few.is_empty(),
-            Self::Many(many) => many.is_empty(),
+            Self::Few(few) => few.first().map(|row| row.0),
+            Self::Many(many) => many.keys().next().copied(),
         }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.any().is_none()
     }
 
     fn each(&self, mut visit: impl FnMut(Parent)) {
@@ -425,14 +429,14 @@ impl Index {
                 }
             }
             if let Some(mut edit) = self.edits.pop_front() {
-                let since = self.trace.on().then(Instant::now);
+                let since = self.trace.clock();
                 let end = (edit.at + 256).min(edit.values.len());
                 for &v in &edit.values[edit.at..end] {
                     self.apply(vm, tiles, edit.list, v, edit.adding);
                 }
                 spent += end - edit.at;
-                if since.is_some() {
-                    self.trace.work("edits", 0, since, (end - edit.at) as u64);
+                if self.trace.on() {
+                    self.trace.work(trace::Kind::Named("edits"), 0, since, (end - edit.at) as u64);
                 }
                 edit.at = end;
                 if end < edit.values.len() {
@@ -443,51 +447,38 @@ impl Index {
             let arena_len = vm.heap().arena_len();
             let mut next = None;
             if self.objects < arena_len {
-                let since = self.trace.on().then(Instant::now);
+                let since = self.trace.clock();
                 let from = self.objects;
                 next = self.sweep(vm, arena_len.min(from + 256 - spent as u32));
                 spent += (self.objects - from) as usize;
-                if since.is_some() {
-                    self.trace.work("sweep", 0, since, u64::from(self.objects - from));
+                if self.trace.on() {
+                    self.trace.work(trace::Kind::Named("sweep"), 0, since, u64::from(self.objects - from));
                 }
                 if next.is_none() && self.objects < arena_len {
                     continue;
                 }
             }
-            let since = self.trace.on().then(Instant::now);
-            next = next.or_else(|| self.cells.next_in_sync(vm, tiles, &self.roots));
-            if since.is_some() {
-                self.trace.work("tile sweep", 0, since, 1);
-            }
-            let item = match next {
+            let item = match next.or_else(|| self.cells.next_in_sync(vm, tiles, &self.roots)) {
                 Some(id) => Item::Owner(Some(id)),
                 None => match self.changes.borrow_mut().pop() {
                     Some(item) => item,
                     None => return Ok(true),
                 },
             };
-            let since = self.trace.on().then(Instant::now);
+            let since = self.trace.clock();
             spent += match item {
                 Item::Owner(owner) => self.read_owner(vm, tiles, owner),
                 Item::List(list) => self.read_list(vm, tiles, list),
             };
-            if since.is_some() {
-                match item {
-                    Item::Owner(owner) => {
-                        self.trace.work(registrations::kind(vm, owner), 1, since, 1)
-                    }
-                    Item::List(list) => {
-                        let kind = match self.first_root(list) {
-                            Some((owner, field, _)) => format!(
-                                "{} {}",
-                                registrations::kind(vm, owner),
-                                vm.string_of(field)
-                            ),
-                            None => "dropped list".to_string(),
-                        };
-                        self.trace.work(&kind, 1, since, 1);
-                    }
-                }
+            if self.trace.on() {
+                let kind = match item {
+                    Item::Owner(owner) => trace::Kind::of(vm, owner, None),
+                    Item::List(list) => match self.first_root(list) {
+                        Some((owner, field, _)) => trace::Kind::of(vm, owner, Some(field)),
+                        None => trace::Kind::Named("dropped list"),
+                    },
+                };
+                self.trace.work(kind, 1, since, 1);
             }
         }
     }
@@ -642,8 +633,10 @@ impl Index {
         if node.filled != filled {
             node.filled = filled;
             node.parents.each(|parent| {
-                if let Parent::Owner(owner, ..) = parent {
-                    changes.owner(owner);
+                if let Parent::Owner(Some(id), ..) = parent
+                    && is_tile(id)
+                {
+                    changes.owner(Some(id));
                 }
             });
         }
@@ -780,11 +773,15 @@ impl Index {
         }
     }
 
-    /// One owner, for diagnostics.
-    fn first_root(&self, list: u32) -> Option<Edge> {
-        let mut root = None;
-        self.owners_of(list, |edge| root = root.or(Some(edge)));
-        root
+    /// One owner if a short climb finds it, for diagnostics.
+    fn first_root(&self, mut list: u32) -> Option<Edge> {
+        for _ in 0..8 {
+            match self.nodes.part(list).get(&list)?.parents.any()? {
+                Parent::Owner(owner, field, reason) => return Some((owner, field, reason)),
+                Parent::List(up) => list = up,
+            }
+        }
+        None
     }
 
     /// The signal fields of these tiles were just cleared natively. Let go of their
