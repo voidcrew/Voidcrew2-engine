@@ -688,6 +688,18 @@ impl<'a> Vm<'a> {
         true
     }
 
+    /// Whether a client's own screen list is already what storing it again would
+    /// give: no object is on it twice.
+    ///
+    /// `RUSTDREAM_DISABLE=screen_edit_in_place` stores a checked copy every time.
+    pub(super) fn screen_edit_stands(&self, list: Val) -> bool {
+        if list.tag != 0x28 || crate::engine::rustdream_disabled("screen_edit_in_place") { return false; }
+        let mut ids: Vec<u32> = self.lists().with_positions(list.data, |items|
+            items.iter().filter(|v| v.tag == 0x29).map(|v| v.data).collect());
+        ids.sort_unstable();
+        ids.windows(2).all(|pair| pair[0] != pair[1])
+    }
+
     /// Direct `client.screen = list(...)` is just as keyed as the add paths:
     /// a second reference to the same movable collapses to one entry (dd.exe).
     pub(crate) fn client_screen_assign(&self, f: &Frame, value: Val) -> Val {

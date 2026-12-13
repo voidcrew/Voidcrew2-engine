@@ -550,6 +550,9 @@ impl<'a> Vm<'a> {
                 return Ok(true);
             }
             if self.string_of(field) == "screen" {
+                // `screen += x` and the other compound operators have edited the
+                // client's own list by now, so there is nothing left to store.
+                if self.heap().own(owner, field) == Some(value) && self.screen_edit_stands(value) { return Ok(true); }
                 let value = self.client_screen_assign(f, value);
                 set_var(f, Var::Field(field), value);
                 return Ok(true);
@@ -1010,6 +1013,46 @@ impl<'a> Vm<'a> {
 mod tag_default_tests {
     use super::*;
     use std::collections::HashMap;
+
+    #[test]
+    fn storing_a_clients_own_screen_list_keeps_it_unless_an_item_is_there_twice() {
+        crate::runtime::with_test_vm(|vm| {
+            let mut frame = vm.standalone_frame(Val::null(), 0);
+            let client = Val::object(vm.heap().alloc(crate::runtime::BUILTIN_CLIENT_CLASS, &[]));
+            vm.vm_clients.borrow_mut().push(client.data);
+            frame.set_cache(client);
+            let screen = Val { tag: 0x28, data: vm.lists().create(Vec::new(), false) };
+            vm.set_field_by_name(client, "screen", screen);
+            let field = vm.alloc_name("screen");
+            let items: Vec<Val> = (0..3).map(|_| Val::object(vm.heap().alloc(0, &[]))).collect();
+            vm.lists().append(screen.data, &items, &[]);
+            let store = |frame: &mut Frame, value| assert!(vm.assign_player_field(frame, client.data, field, value, 0).unwrap());
+            let now = || vm.field_by_name(client, "screen").unwrap();
+
+            assert_eq!(vm.client_screen_owner(screen.data), Some(client.data));
+            store(&mut frame, screen);
+            assert_eq!(now(), screen);
+            assert!(vm.world.screen_owners.borrow().is_some(), "the owner table was thrown away");
+
+            // Another list, or the same one switched off, is stored as a copy.
+            let other = Val { tag: 0x28, data: vm.lists().create(vec![items[2], items[0]], false) };
+            store(&mut frame, other);
+            let copy = now();
+            assert!(copy != other && copy != screen);
+            assert_eq!(vm.lists().items(copy.data), [items[2], items[0]]);
+            crate::engine::with_feature_disabled("screen_edit_in_place", || store(&mut frame, copy));
+            assert_ne!(now(), copy);
+
+            // An index write can leave an object on the list twice. The next store still drops it.
+            let twice = now();
+            vm.lists().append(twice.data, &[items[0]], &[]);
+            assert!(!vm.screen_edit_stands(twice));
+            store(&mut frame, twice);
+            let kept = now();
+            assert_eq!(vm.lists().items(kept.data).iter().filter(|v| **v == items[0]).count(),
+                if matches!(vm.heap().kind_of(items[0].data), 0x08 | 0x09) { 1 } else { 2 });
+        });
+    }
 
     #[test]
     fn screen_owner_tracks_replacement_shared_defaults_and_disconnect() {
