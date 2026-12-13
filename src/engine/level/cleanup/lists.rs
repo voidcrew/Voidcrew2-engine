@@ -282,6 +282,15 @@ fn kept(v: Val) -> bool {
     v.tag == 0x28 || (v.tag == 0x29 && is_tile(v.data))
 }
 
+fn names_any(vm: &Vm, list: u32) -> bool {
+    let lists = vm.lists();
+    let mut any = lists.with_positions(list, |items| items.iter().any(|&v| kept(v)));
+    if !any {
+        lists.for_each_assoc(list, |k, v| any |= kept(k) || kept(v));
+    }
+    any
+}
+
 /// The entries which turn `old` into `new`, as (missing, extra), with entries
 /// that only moved left out. Follows the order both reads share; gives up on that
 /// and compares by value when the orders have little in common.
@@ -593,11 +602,15 @@ impl Index {
     }
 
     fn link(&mut self, vm: &Vm, tiles: &TileMap, list: u32, parent: Parent) {
-        let filled = vm.lists().len(list) != 0;
+        let length = vm.lists().len(list);
+        let filled = length != 0;
         let mut changes = self.changes.borrow_mut();
         let node = self.nodes.part_mut(list).entry(list).or_insert_with(|| {
             changes.watched.insert(list);
-            changes.list(list);
+            // Most tables are short and name neither a tile nor another table.
+            if length > 16 || names_any(vm, list) {
+                changes.list(list);
+            }
             Node { seen: Vec::new(), filled, parents: Parents::Few(SmallVec::new()) }
         });
         Self::tell(&mut changes, node, filled);

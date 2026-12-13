@@ -371,3 +371,63 @@ fn a_table_many_owners_share_is_read_once() {
         assert!(rows(vm, &index).is_empty() && index.nodes.len() == 0);
     });
 }
+
+/// How long a cold index takes over a world of ordinary registrations.
+/// `cargo test --release cold_index_cost -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn cold_index_cost() {
+    world(|vm, world| {
+        let lists = vm.lists();
+        let [lookup, signals] = ["_listen_lookup", "_signal_procs"].map(|name| vm.alloc_name(name));
+        let names = ["moved", "entered", "exited"].map(|s| Val { tag: 6, data: vm.alloc_string(s.into()) });
+        let table = |owner: u32, target: Val| {
+            let (heard, outer, inner) = (list(vm, vec![]), list(vm, vec![]), list(vm, vec![]));
+            lists.set(heard.data, names[0], target);
+            lists.set(heard.data, names[1], target);
+            for name in names {
+                lists.set(inner.data, name, name);
+            }
+            lists.set(outer.data, target, inner);
+            vm.heap().set(owner, lookup, heard);
+            vm.heap().set(owner, signals, outer);
+        };
+        let tiles = u32::from(W) * u32::from(H);
+        let objects: Vec<u32> = (0..300_000).map(|_| vm.heap().alloc(world.plain, &[])).collect();
+        for (i, &object) in objects.iter().enumerate() {
+            let target = match i % 4 {
+                0 => tile_id((i as u32 % u32::from(W)) as u16 + 1, (i as u32 % tiles / u32::from(W)) as u16 + 1, 2),
+                _ => objects[(i * 7919) % objects.len()],
+            };
+            table(object, Val::object(target));
+        }
+        for i in 0..tiles {
+            let tile = tile_id((i % u32::from(W)) as u16 + 1, (i / u32::from(W)) as u16 + 1, 1);
+            table(tile, Val::object(objects[i as usize]));
+        }
+        for round in 0..3 {
+            let mut index = Index::default();
+            index.init(vm);
+            let start = Instant::now();
+            let mut slices = 0;
+            while !index.sync(vm).unwrap() {
+                slices += 1;
+            }
+            let built = start.elapsed();
+            let start = Instant::now();
+            for (i, &object) in objects.iter().enumerate().filter(|(i, _)| i % 2 == 0) {
+                table(object, Val::object(objects[(i * 31) % objects.len()]));
+            }
+            let written = start.elapsed();
+            let start = Instant::now();
+            while !index.sync(vm).unwrap() {}
+            println!(
+                "INDEX-COST round {round}: cold {built:?} in {slices} slices, {} lists, {} rows; \
+                 150000 owners rewritten {written:?}, followed {:?}",
+                index.nodes.len(),
+                index.within.len() + index.direct.len(),
+                start.elapsed()
+            );
+        }
+    });
+}
