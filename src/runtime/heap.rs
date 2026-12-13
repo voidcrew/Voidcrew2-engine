@@ -166,6 +166,21 @@ impl Heap<'_> {
         self.objects.borrow().len() as u32
     }
 
+    /// The first live object among these ids whose class and own fields pass.
+    pub(crate) fn find_object(
+        &self,
+        ids: std::ops::Range<u32>,
+        mut wanted: impl FnMut(u32, &dyn Fn(u32) -> Option<Val>) -> bool,
+    ) -> Option<u32> {
+        let arena = self.objects.borrow();
+        ids.into_iter().find(|&id| {
+            arena
+                .get(id as usize)
+                .filter(|slot| slot.class_id != DELETED_CLASS)
+                .is_some_and(|slot| wanted(slot.class_id, &|field| self.read_slot(id, slot, field, false)))
+        })
+    }
+
     pub(crate) fn try_arena_len(&self) -> Option<u32> {
         self.objects.try_borrow().ok().map(|arena| arena.len() as u32)
     }

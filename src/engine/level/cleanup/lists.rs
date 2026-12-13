@@ -21,6 +21,14 @@ use std::time::Duration;
 /// What one call may spend before it yields.
 const LIMIT: Duration = Duration::from_millis(2);
 
+#[derive(Clone, Copy, PartialEq)]
+enum Sweep {
+    Unknown,
+    /// Registered only by what an instance stores in a registration field.
+    OwnFields,
+    Always,
+}
+
 #[derive(Clone, Copy)]
 enum Item {
     Owner(Owner),
@@ -36,6 +44,9 @@ pub(super) struct Changes {
     lists: IdBits,
     watched: IdBits,
     special: IdBits,
+    /// Objects below this id have been read once. The sweep reads the rest as
+    /// they then stand, so a write to one of those needs no second read.
+    swept: u32,
 }
 impl Default for Changes {
     fn default() -> Self {
@@ -45,6 +56,7 @@ impl Default for Changes {
             lists: IdBits::for_heap(),
             watched: IdBits::for_heap(),
             special: IdBits::for_heap(),
+            swept: 0,
         }
     }
 }
@@ -67,6 +79,9 @@ impl Changes {
         self.special.contains(id)
     }
     pub(super) fn owner(&mut self, owner: Owner) {
+        if owner.is_some_and(|id| id >= self.swept && !is_tile(id)) {
+            return;
+        }
         if self.owners.insert(owner) {
             self.queue.push_back(Item::Owner(owner));
         }
@@ -237,6 +252,8 @@ pub(crate) struct Index {
     changes: Rc<RefCell<Changes>>,
     roots: BTreeMap<u32, u32>,
     classes: Classes,
+    /// Per class, what the sweep has to look at.
+    sweeps: Vec<Sweep>,
     owners: Parts<Owner, Held>,
     nodes: Parts<u32, Node>,
     /// (tile, list) -> times the list names the tile.
@@ -424,23 +441,25 @@ impl Index {
                 continue;
             }
             let arena_len = vm.heap().arena_len();
-            let mut swept = None;
-            while self.objects < arena_len && spent < 256 {
-                let id = self.objects;
-                self.objects += 1;
-                spent += 1;
-                if let Some(class) = vm.heap().class_of(id)
-                    && (self.classes.flag(vm, class) != 0
-                        || self.roots.keys().any(|&f| vm.heap().get(id, f).is_some_and(kept)))
-                {
-                    swept = Some(id);
-                    break;
+            let mut next = None;
+            if self.objects < arena_len {
+                let since = self.trace.on().then(Instant::now);
+                let from = self.objects;
+                next = self.sweep(vm, arena_len.min(from + 256 - spent as u32));
+                spent += (self.objects - from) as usize;
+                if since.is_some() {
+                    self.trace.work("sweep", 0, since, u64::from(self.objects - from));
+                }
+                if next.is_none() && self.objects < arena_len {
+                    continue;
                 }
             }
-            if swept.is_none() && self.objects < arena_len {
-                continue;
+            let since = self.trace.on().then(Instant::now);
+            next = next.or_else(|| self.cells.next_in_sync(vm, tiles, &self.roots));
+            if since.is_some() {
+                self.trace.work("tile sweep", 0, since, 1);
             }
-            let item = match swept.or_else(|| self.cells.next_in_sync(vm, tiles, &self.roots)) {
+            let item = match next {
                 Some(id) => Item::Owner(Some(id)),
                 None => match self.changes.borrow_mut().pop() {
                     Some(item) => item,
@@ -471,6 +490,30 @@ impl Index {
                 }
             }
         }
+    }
+
+    /// Go through new objects for the next one to read. Most register nothing.
+    fn sweep(&mut self, vm: &Vm, to: u32) -> Option<u32> {
+        let Self { classes, sweeps, roots, .. } = self;
+        let world = &vm.world;
+        let found = vm.heap().find_object(self.objects..to, |class, own| {
+            let at = class as usize;
+            if sweeps.len() <= at {
+                sweeps.resize(at + 1, Sweep::Unknown);
+            }
+            if sweeps[at] == Sweep::Unknown {
+                let always = classes.flag(vm, class) != 0
+                    || roots.keys().any(|&f| {
+                        class_default_value(&world.class_defaults, &world.class_tags, class, f)
+                            .is_some_and(kept)
+                    });
+                sweeps[at] = if always { Sweep::Always } else { Sweep::OwnFields };
+            }
+            sweeps[at] == Sweep::Always || roots.keys().any(|&f| own(f).is_some_and(kept))
+        });
+        self.objects = found.map_or(to, |id| id + 1);
+        self.changes.borrow_mut().swept = self.objects;
+        found
     }
 
     /// Read an owner's registration fields again. Its tables are read on their own.
