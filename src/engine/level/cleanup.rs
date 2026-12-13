@@ -3,9 +3,91 @@
 use super::*;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
+#[path = "cleanup/check.rs"]
+mod check;
+#[path = "cleanup/journal.rs"]
+mod journal;
+#[path = "cleanup/lists.rs"]
+mod lists;
 #[path = "cleanup/registrations.rs"]
 mod registrations;
-pub(crate) use registrations::{Index, Journal};
+#[path = "cleanup/trace.rs"]
+mod trace;
+pub(crate) use journal::Journal;
+
+/// Which coordinates DM tables name, and who owns the table. Read only after
+/// `sync` returns true. `RUSTDREAM_DISABLE=cleanup_list_index` goes back to
+/// reading every table of a changed owner again.
+#[derive(Default)]
+pub(crate) enum Index {
+    #[default]
+    Unused,
+    ByOwner(Box<registrations::Index>),
+    ByList(Box<lists::Index>, check::Check),
+}
+
+impl Index {
+    fn choose(&mut self) {
+        if matches!(self, Self::Unused) {
+            *self = if crate::engine::rustdream_disabled("cleanup_list_index") {
+                Self::ByOwner(Box::default())
+            } else {
+                Self::ByList(Box::default(), check::Check::default())
+            };
+        }
+    }
+
+    fn schema(&self) -> &Schema {
+        match self {
+            Self::Unused => unreachable!("cleanup index read before its first sync"),
+            Self::ByOwner(index) => index.schema(),
+            Self::ByList(index, _) => index.schema(),
+        }
+    }
+
+    fn ensure_init(&mut self, vm: &Vm) {
+        self.choose();
+        match self {
+            Self::Unused => (),
+            Self::ByOwner(index) => index.ensure_init(vm),
+            Self::ByList(index, _) => index.ensure_init(vm),
+        }
+    }
+
+    /// One bounded slice of catching up with DM writes. True when nothing is left.
+    pub(super) fn sync(&mut self, vm: &Vm) -> Result<bool, String> {
+        self.choose();
+        match self {
+            Self::Unused => Ok(false),
+            Self::ByOwner(index) => index.sync(vm),
+            Self::ByList(index, check) => {
+                let ready = index.sync(vm)?;
+                if ready {
+                    check.run(vm, index);
+                }
+                Ok(ready)
+            }
+        }
+    }
+
+    /// The signal fields of these tiles were just cleared natively.
+    fn apply_scrubbed_tiles(&mut self, vm: &Vm, z: u16, tile_ids: &[u32]) {
+        match self {
+            Self::Unused => (),
+            Self::ByOwner(index) => index.apply_scrubbed_tiles(vm, z, tile_ids),
+            Self::ByList(index, _) => index.apply_scrubbed_tiles(vm, z, tile_ids),
+        }
+    }
+
+    /// Every (tile, owner, field, reason) in `rect`, in that order.
+    fn visit(&self, vm: &Vm, rect: Rect, f: impl FnMut(u32, Option<u32>, u32, u32)) {
+        match self {
+            Self::Unused => (),
+            Self::ByOwner(index) => index.visit(vm, rect, f),
+            Self::ByList(index, _) => index.visit(vm, rect, f),
+        }
+    }
+}
 
 const HOLDER: u32 = 1;
 const CORNER: u32 = 2;

@@ -7,55 +7,161 @@ use std::collections::VecDeque;
 use std::rc::Rc;
 use std::time::Duration;
 
-type Owner = Option<u32>; // None is the global starlight table.
-type Edge = (Owner, u32, u32); // owner, field, reason
+pub(super) type Owner = Option<u32>; // None is the global starlight table.
+pub(super) type Edge = (Owner, u32, u32); // owner, field, reason
 
 #[derive(Default)]
-struct Changes {
+pub(super) struct Changes {
     pending: BTreeSet<Owner>,
     lists: HashMap<u32, BTreeSet<Owner>>,
     special: BTreeSet<u32>,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct Journal {
-    changes: Rc<RefCell<Changes>>,
-    tile_fields: Rc<BTreeSet<u32>>,
-}
-impl Journal {
-    pub(crate) fn list_write(&self, id: u32) {
-        let mut c = self.changes.borrow_mut();
-        let Changes { pending, lists, .. } = &mut *c;
-        if let Some(owners) = lists.get(&id) {
-            pending.extend(owners);
+impl Changes {
+    pub(super) fn list_write(&mut self, id: u32) {
+        if let Some(owners) = self.lists.get(&id) {
+            self.pending.extend(owners);
         }
     }
-    pub(crate) fn list_writes(&self, ids: &[u32]) {
-        let mut c = self.changes.borrow_mut();
-        let Changes { pending, lists, .. } = &mut *c;
-        if lists.is_empty() {
+    pub(super) fn list_writes(&mut self, ids: &[u32]) {
+        if self.lists.is_empty() {
             return;
         }
         for &id in ids {
-            if let Some(owners) = lists.get(&id) {
-                pending.extend(owners);
+            self.list_write(id);
+        }
+    }
+    pub(super) fn is_special(&self, id: u32) -> bool {
+        self.special.contains(&id)
+    }
+    pub(super) fn owner(&mut self, owner: Owner) {
+        self.pending.insert(owner);
+    }
+}
+
+/// Fields whose tables can name a coordinate, with the reason each one gives.
+pub(super) fn root_fields(vm: &Vm) -> BTreeMap<u32, u32> {
+    let mut roots = BTreeMap::new();
+    for (name, flag) in [
+        ("_listen_lookup", LISTENER),
+        ("_signal_procs", LISTENER),
+        ("_datum_components", COMPONENT),
+        ("active_turfs", ATMOS),
+        ("starlight", STAR),
+    ] {
+        for f in names(vm, name) {
+            roots.insert(f, flag);
+        }
+    }
+    roots
+}
+
+/// Classes registered through every field they have, not only the root fields.
+#[derive(Default)]
+pub(super) struct Classes(HashMap<u32, u32>);
+impl Classes {
+    pub(super) fn flag(&mut self, vm: &Vm, class: u32) -> u32 {
+        *self.0.entry(class).or_insert_with(|| {
+            let mut c = class as usize;
+            while let Some(path) = vm.class_paths.get(c) {
+                match path.as_str() {
+                    "/datum/component" | "/datum/element" => return COMPONENT,
+                    "/datum/excited_group" => return ATMOS,
+                    _ => (),
+                }
+                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
+                if parent == c {
+                    break;
+                }
+                c = parent;
+            }
+            0
+        })
+    }
+}
+
+/// Every value through which a live owner registers: (value, field, reason).
+pub(super) fn held_values(
+    vm: &Vm,
+    roots: &BTreeMap<u32, u32>,
+    id: u32,
+    class: u32,
+    special: u32,
+    mut held: impl FnMut(Val, u32, u32),
+) {
+    if special != 0 {
+        let mut fields = Vec::new();
+        vm.heap().own_fields(id, &mut fields);
+        for (f, v) in fields {
+            held(v, f, roots.get(&f).copied().unwrap_or(special));
+        }
+        for &(f, v) in vm
+            .world
+            .class_defaults
+            .get(class as usize)
+            .into_iter()
+            .flatten()
+        {
+            if matches!(v.tag, 0x28 | 0x29) && vm.heap().own(id, f).is_none() {
+                held(v, f, roots.get(&f).copied().unwrap_or(special));
+            }
+        }
+    } else {
+        for (&f, &flag) in roots {
+            if let Some(v) = vm.heap().get(id, f) {
+                if is_tile(id) && v.truthy() && (v.tag != 0x28 || vm.lists().len(v.data) != 0) {
+                    held(Val::object(id), f, flag);
+                }
+                held(v, f, flag);
             }
         }
     }
-    pub(crate) fn object_write(&self, id: u32, field: Option<u32>) {
-        let mut c = self.changes.borrow_mut();
-        if field.is_none_or(|f| self.tile_fields.contains(&f)) || c.special.contains(&id) {
-            c.pending.insert(Some(id));
-        }
-    }
-    pub(crate) fn tile_field(&self, id: u32, field: u32) {
-        if self.tile_fields.contains(&field) {
-            self.changes.borrow_mut().pending.insert(Some(id));
-        }
-    }
+}
 
-    pub(crate) fn watches_field(&self, field: u32) -> bool {
-        self.tile_fields.contains(&field)
+/// Whether a tile whose signal fields were cleared natively is registered through
+/// another field.
+pub(super) fn still_registered<'a>(
+    vm: &'a Vm,
+    tiles: &'a TileMap,
+    roots: &'a BTreeMap<u32, u32>,
+    z: u16,
+) -> impl FnMut(u32) -> bool + 'a {
+    let fast_unbound_only = !tiles.bindings.any_tile_column_has_field(|f| roots.contains_key(&f))
+        && !tiles.any_image_has_field(|f| roots.contains_key(&f))
+        && !tiles.level_may_have(z, |c| {
+            vm.world
+                .class_defaults
+                .get(c as usize)
+                .is_some_and(|d| d.iter().any(|&(f, v)| roots.contains_key(&f) && v.truthy()))
+        });
+    let lists = vm.lists();
+    let mut scratch = Vec::new();
+    move |id| {
+        if fast_unbound_only {
+            tiles.unbound_fields_of(id, &mut scratch);
+            scratch.iter().any(|&(f, v)| {
+                roots.contains_key(&f) && v.truthy() && (v.tag != 0x28 || lists.len(v.data) != 0)
+            })
+        } else {
+            roots.keys().any(|&f| {
+                vm.heap()
+                    .get(id, f)
+                    .is_some_and(|v| v.truthy() && (v.tag != 0x28 || lists.len(v.data) != 0))
+            })
+        }
+    }
+}
+
+/// Name an owner for diagnostics.
+pub(super) fn kind<'a>(vm: &'a Vm, owner: Owner) -> &'a str {
+    match owner {
+        None => "starlight",
+        Some(id) if is_tile(id) => "tile",
+        Some(id) => vm
+            .heap()
+            .class_of(id)
+            .and_then(|c| vm.class_paths.get(c as usize))
+            .map_or("gone", String::as_str),
     }
 }
 
@@ -84,7 +190,7 @@ impl Scan {
 }
 
 #[derive(Default)]
-struct TileCensus {
+pub(super) struct TileCensus {
     dims: (u16, u16, u16),
     pending: VecDeque<Rect>,
     offset: usize,
@@ -92,7 +198,7 @@ struct TileCensus {
 }
 
 impl TileCensus {
-    fn resize(&mut self, dims: (u16, u16, u16)) {
+    pub(super) fn resize(&mut self, dims: (u16, u16, u16)) {
         let (w, h, d) = dims;
         let (mut old_w, mut old_h, mut old_d) = self.dims;
         if dims == self.dims {
@@ -130,6 +236,10 @@ impl TileCensus {
         }
     }
 
+    pub(super) fn left(&self) -> bool {
+        !self.pending.is_empty() || !self.sparse.is_empty()
+    }
+
     fn next(&mut self) -> Option<u32> {
         let rect = *self.pending.front()?;
         let id = rect.id(self.offset);
@@ -141,7 +251,7 @@ impl TileCensus {
         Some(id)
     }
 
-    fn next_in_sync(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Option<u32> {
+    pub(super) fn next_in_sync(&mut self, vm: &Vm, tiles: &TileMap, roots: &BTreeMap<u32, u32>) -> Option<u32> {
         if let Some(id) = self.sparse.pop() {
             return Some(id);
         }
@@ -188,15 +298,16 @@ impl TileCensus {
 pub(crate) struct Index {
     scan: Option<Scan>,
     schema: Option<Schema>,
-    journal: Journal,
+    pub(super) changes: Rc<RefCell<Changes>>,
     roots: BTreeMap<u32, u32>,
-    special_classes: HashMap<u32, u32>,
+    classes: Classes,
     by_owner: HashMap<Owner, References>,
     by_tile: BTreeMap<u32, BTreeSet<Edge>>,
     objects: u32,
     cells: TileCensus,
     star: Option<Val>,
     star_field: u32,
+    trace: trace::Trace,
 }
 
 impl Index {
@@ -219,38 +330,12 @@ impl Index {
         }
         let Some(tiles) = vm.world.tiles.as_deref() else { return };
         let scan_owner = self.scan.as_ref().and_then(|s| s.owner);
-        let fast_unbound_only = !tiles.bindings.any_tile_column_has_field(|f| self.roots.contains_key(&f))
-            && !tiles.any_image_has_field(|f| self.roots.contains_key(&f))
-            && !tiles.level_may_have(z, |c| {
-                vm.world
-                    .class_defaults
-                    .get(c as usize)
-                    .is_some_and(|d| d.iter().any(|&(f, v)| self.roots.contains_key(&f) && v.truthy()))
-            });
-        let lists = vm.lists();
-        let mut scratch = Vec::new();
-        let mut journal = self.journal.changes.borrow_mut();
+        let mut registered = still_registered(vm, tiles, &self.roots, z);
+        let mut journal = self.changes.borrow_mut();
         let watch = &tiles.band_watch;
         let watch_checked = watch.checked();
         for &id in tile_ids {
-            if scan_owner == Some(id) {
-                continue;
-            }
-            let has_other_root = if fast_unbound_only {
-                tiles.unbound_fields_of(id, &mut scratch);
-                scratch.iter().any(|&(f, v)| {
-                    self.roots.contains_key(&f)
-                        && v.truthy()
-                        && (v.tag != 0x28 || lists.len(v.data) != 0)
-                })
-            } else {
-                self.roots.keys().any(|&f| {
-                    vm.heap()
-                        .get(id, f)
-                        .is_some_and(|v| v.truthy() && (v.tag != 0x28 || lists.len(v.data) != 0))
-                })
-            };
-            if has_other_root {
+            if scan_owner == Some(id) || registered(id) {
                 continue;
             }
             let owner = Some(id);
@@ -280,25 +365,38 @@ impl Index {
     }
 
     fn init(&mut self, vm: &Vm) {
-        *self = Self::default();
-        self.schema = Some(Schema::new(vm));
-        self.star_field = names(vm, "starlight")[0];
-        for (name, flag) in [
-            ("_listen_lookup", LISTENER),
-            ("_signal_procs", LISTENER),
-            ("_datum_components", COMPONENT),
-            ("active_turfs", ATMOS),
-            ("starlight", STAR),
-        ] {
-            for f in names(vm, name) {
-                self.roots.insert(f, flag);
-            }
-        }
-        self.journal.tile_fields = Rc::new(self.roots.keys().copied().collect());
-        vm.world.ref_counts.borrow_mut().cleanup = Some(self.journal.clone());
+        *self = Self { trace: trace::Trace::default(), ..Self::unwatched(vm) };
+        let fields = Rc::new(self.roots.keys().copied().collect());
+        vm.world.ref_counts.borrow_mut().cleanup =
+            Some(Journal { by_owner: Some(self.changes.clone()), by_list: None, tile_fields: fields });
     }
 
-    pub(in super::super) fn sync(&mut self, vm: &Vm) -> Result<bool, String> {
+    /// An index over the world as it is, which no later write reaches.
+    pub(super) fn unwatched(vm: &Vm) -> Self {
+        Self {
+            schema: Some(Schema::new(vm)),
+            star_field: names(vm, "starlight")[0],
+            roots: root_fields(vm),
+            trace: trace::Trace::off(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn sync(&mut self, vm: &Vm) -> Result<bool, String> {
+        let start = Instant::now();
+        let ready = self.slice(vm)?;
+        if self.trace.on() {
+            let (queued, lists) = {
+                let c = self.changes.borrow();
+                (c.pending.len(), c.lists.len())
+            };
+            let left = vm.heap().arena_len().saturating_sub(self.objects) as usize;
+            self.trace.call(vm, start, ready, (left, queued, lists));
+        }
+        Ok(ready)
+    }
+
+    fn slice(&mut self, vm: &Vm) -> Result<bool, String> {
         if vm.world.ref_counts.borrow().cleanup.is_none() {
             self.init(vm);
         }
@@ -311,7 +409,7 @@ impl Index {
         let star = global(vm, "starlight");
         if self.star != star {
             self.star = star;
-            self.journal.changes.borrow_mut().pending.insert(None);
+            self.changes.borrow_mut().pending.insert(None);
         }
         let start = Instant::now();
         let fast_skip_arena = !crate::engine::rustdream_disabled("cleanup_inc_sync");
@@ -320,7 +418,12 @@ impl Index {
                 return Ok(false);
             }
             if let Some(mut scan) = self.scan.take() {
+                let since = self.trace.on().then(Instant::now);
                 let (done, touched_edges) = self.step(vm, &mut scan);
+                if since.is_some() {
+                    let kind = kind(vm, scan.owner);
+                    self.trace.work(kind, u64::from(done), since, 1);
+                }
                 if !done {
                     self.scan = Some(scan);
                 } else if !scan.refs.targets.is_empty() || !scan.refs.lists.is_empty() {
@@ -339,7 +442,7 @@ impl Index {
                     let id = self.objects;
                     self.objects += 1;
                     if let Some(class) = vm.heap().class_of(id) {
-                        let special = self.special_class_flag(vm, class);
+                        let special = self.classes.flag(vm, class);
                         let has_root = special != 0
                             || self.roots.keys().any(|&f| {
                                 vm.heap()
@@ -366,7 +469,7 @@ impl Index {
                 Some(self.objects - 1)
             } else if let Some(id) = self.cells.next_in_sync(vm, tiles, &self.roots) {
                 Some(id)
-            } else if let Some(owner) = self.journal.changes.borrow_mut().pending.pop_first() {
+            } else if let Some(owner) = self.changes.borrow_mut().pending.pop_first() {
                 owner
             } else {
                 return Ok(true);
@@ -374,25 +477,6 @@ impl Index {
             self.scan = Some(self.start_owner(vm, owner));
         }
         Ok(false)
-    }
-
-    fn special_class_flag(&mut self, vm: &Vm, class: u32) -> u32 {
-        *self.special_classes.entry(class).or_insert_with(|| {
-            let mut c = class as usize;
-            while let Some(path) = vm.class_paths.get(c) {
-                match path.as_str() {
-                    "/datum/component" | "/datum/element" => return COMPONENT,
-                    "/datum/excited_group" => return ATMOS,
-                    _ => (),
-                }
-                let parent = vm.world.class_parents.get(c).copied().unwrap_or(u32::MAX) as usize;
-                if parent == c {
-                    break;
-                }
-                c = parent;
-            }
-            0
-        })
     }
 
     fn start_owner(&mut self, vm: &Vm, owner: Owner) -> Scan {
@@ -408,40 +492,17 @@ impl Index {
             return scan;
         };
         let Some(class) = vm.heap().class_of(id) else {
-            self.journal.changes.borrow_mut().special.remove(&id);
+            self.changes.borrow_mut().special.remove(&id);
             return scan;
         };
         scan.refs.birth = vm.heap().created_seq(id);
-        let special = self.special_class_flag(vm, class);
+        let special = self.classes.flag(vm, class);
         if special != 0 {
-            self.journal.changes.borrow_mut().special.insert(id);
-            let mut roots = Vec::new();
-            vm.heap().own_fields(id, &mut roots);
-            for (f, v) in roots {
-                scan.push(v, f, self.roots.get(&f).copied().unwrap_or(special));
-            }
-            for &(f, v) in vm
-                .world
-                .class_defaults
-                .get(class as usize)
-                .into_iter()
-                .flatten()
-            {
-                if matches!(v.tag, 0x28 | 0x29) && vm.heap().own(id, f).is_none() {
-                    scan.push(v, f, self.roots.get(&f).copied().unwrap_or(special));
-                }
-            }
+            self.changes.borrow_mut().special.insert(id);
         } else {
-            self.journal.changes.borrow_mut().special.remove(&id);
-            for (&f, &flag) in &self.roots {
-                if let Some(v) = vm.heap().get(id, f) {
-                    if is_tile(id) && v.truthy() && (v.tag != 0x28 || vm.lists().len(v.data) != 0) {
-                        scan.push(Val::object(id), f, flag);
-                    }
-                    scan.push(v, f, flag);
-                }
-            }
+            self.changes.borrow_mut().special.remove(&id);
         }
+        held_values(vm, &self.roots, id, class, special, |v, f, flag| scan.push(v, f, flag));
         scan
     }
 
@@ -452,7 +513,7 @@ impl Index {
     // the outer clock check, while large list/edge scans check every batch.
     fn step(&mut self, vm: &Vm, scan: &mut Scan) -> (bool, bool) {
         let owner = scan.owner;
-        let mut journal = self.journal.changes.borrow_mut();
+        let mut journal = self.changes.borrow_mut();
         let watch = &vm.world.tiles.as_ref().unwrap().band_watch;
         for edge in 0..256 {
             if let Some(list) = scan.old.lists.pop_first() {
@@ -503,7 +564,7 @@ impl Index {
         (false, true)
     }
 
-    pub(in super::super) fn visit(
+    pub(super) fn visit(
         &self,
         vm: &Vm,
         rect: Rect,
@@ -562,9 +623,9 @@ mod tests {
             index.cells.next().unwrap();
         }
         let owner = Some(tile_id(5, 4, 1));
-        index.journal.changes.borrow_mut().pending.insert(owner);
+        index.changes.borrow_mut().pending.insert(owner);
         index.cells.resize((10, 12, 6));
-        assert!(index.journal.changes.borrow().pending.contains(&owner));
+        assert!(index.changes.borrow().pending.contains(&owner));
         assert_eq!(std::iter::from_fn(|| index.cells.next()).count(), 720 - 205);
         index.cells.resize((10, 12, 7));
         assert_eq!(std::iter::from_fn(|| index.cells.next()).count(), 120);

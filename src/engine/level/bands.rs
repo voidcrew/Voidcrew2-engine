@@ -554,6 +554,15 @@ impl Watch {
             BTreeSet::new()
         }
     }
+    /// Watch a rectangle as a checked release does, without one.
+    #[cfg(test)]
+    pub(crate) fn open_checked(&self, id: u32, rect: Rect) {
+        self.register(id, rect, true).unwrap();
+    }
+    #[cfg(test)]
+    pub(crate) fn written(&self, id: u32) -> BTreeSet<u32> {
+        self.take_dirty(id)
+    }
     #[track_caller]
     pub(crate) fn checked_region(&self, z: i32, x: i32, y: i32, w: i32, h: i32) {
         if !self.checked() {
