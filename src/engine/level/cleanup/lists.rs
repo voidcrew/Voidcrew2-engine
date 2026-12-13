@@ -38,10 +38,13 @@ enum Item {
 /// Written by the VM's write barriers, drained by `Index::sync`.
 pub(super) struct Changes {
     queue: VecDeque<Item>,
-    owners: HashSet<Owner>,
-    /// Lists in `queue`, lists with a node, and owners registered through every
-    /// field. Every list and object write in the world asks one of these.
+    /// What `queue` holds. Bits, since a hash table of half a million entries
+    /// stops the writer for milliseconds whenever it grows.
+    owners: IdBits,
+    starlight: bool,
     lists: IdBits,
+    /// Lists with a node, and owners registered through every field. Every list
+    /// and object write in the world asks one of these.
     watched: IdBits,
     special: IdBits,
     /// Objects below this id have been read once. The sweep reads the rest as
@@ -52,7 +55,8 @@ impl Default for Changes {
     fn default() -> Self {
         Self {
             queue: VecDeque::new(),
-            owners: HashSet::new(),
+            owners: IdBits::for_heap(),
+            starlight: false,
             lists: IdBits::for_heap(),
             watched: IdBits::for_heap(),
             special: IdBits::for_heap(),
@@ -79,12 +83,22 @@ impl Changes {
         self.special.contains(id)
     }
     pub(super) fn owner(&mut self, owner: Owner) {
-        if owner.is_some_and(|id| id >= self.swept && !is_tile(id)) {
-            return;
+        match owner {
+            None if self.starlight => return,
+            None => self.starlight = true,
+            Some(id) if (id >= self.swept && !is_tile(id)) || self.owners.contains(id) => return,
+            Some(id) => self.owners.insert(id),
         }
-        if self.owners.insert(owner) {
-            self.queue.push_back(Item::Owner(owner));
+        self.queue.push_back(Item::Owner(owner));
+    }
+    /// Withdraw an owner. False when it was not waiting.
+    fn take_owner(&mut self, owner: Owner) -> bool {
+        let Some(id) = owner else { return std::mem::take(&mut self.starlight) };
+        let waiting = self.owners.contains(id);
+        if waiting {
+            self.owners.remove(id);
         }
+        waiting
     }
     fn list(&mut self, id: u32) {
         if !self.lists.contains(id) {
@@ -97,7 +111,7 @@ impl Changes {
         loop {
             let item = self.queue.pop_front()?;
             match item {
-                Item::Owner(owner) if self.owners.remove(&owner) => return Some(item),
+                Item::Owner(owner) if self.take_owner(owner) => return Some(item),
                 Item::List(id) if self.lists.contains(id) => {
                     self.lists.remove(id);
                     return Some(item);
@@ -107,7 +121,7 @@ impl Changes {
         }
     }
     pub(super) fn queued(&self) -> usize {
-        self.owners.len() + self.lists.len()
+        self.owners.len() + self.lists.len() + usize::from(self.starlight)
     }
 }
 
@@ -811,7 +825,7 @@ impl Index {
                 continue;
             }
             let owner = Some(id);
-            self.changes.borrow_mut().owners.remove(&owner);
+            self.changes.borrow_mut().take_owner(owner);
             if let Some(held) = self.owners.part_mut(owner).remove(&owner) {
                 for row in held.values {
                     self.part(tiles, owner, row);

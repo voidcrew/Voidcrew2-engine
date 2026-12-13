@@ -39,6 +39,8 @@ struct Span {
     calls: u64,
     us: u64,
     max_us: u64,
+    /// The longest single piece of work, in nanoseconds.
+    longest: Option<(u64, Kind)>,
     /// Per kind: reads, nanoseconds, work units.
     kinds: HashMap<Kind, [u64; 3]>,
 }
@@ -47,6 +49,12 @@ impl Span {
         self.calls += 1;
         self.us += us;
         self.max_us = self.max_us.max(us);
+    }
+    fn longest(&self, vm: &Vm) -> serde_json::Value {
+        match self.longest.filter(|&(ns, _)| ns > 0) {
+            Some((ns, kind)) => serde_json::json!({"kind": kind.name(vm), "ms": ns as f64 / 1e6}),
+            None => serde_json::Value::Null,
+        }
     }
     fn top(&self, vm: &Vm) -> Vec<serde_json::Value> {
         let mut rows: Vec<_> = self.kinds.iter().map(|(&k, v)| (v[1], v[2], v[0], k)).collect();
@@ -109,6 +117,9 @@ impl Trace {
             row[0] += reads;
             row[1] += ns;
             row[2] += units;
+            if span.longest.is_none_or(|(most, _)| ns > most) {
+                span.longest = Some((ns, kind));
+            }
         }
     }
 
@@ -135,7 +146,7 @@ impl Trace {
                     "from": self.wait_from, "to": now, "wall_ms": self.wait_wall.elapsed().as_millis() as u64,
                     "calls": self.wait.calls, "ms": self.wait.us as f64 / 1000., "max_us": self.wait.max_us,
                     "objects_left": left.0, "queued": left.1, "lists": left.2,
-                    "kinds": self.wait.kinds.len(), "top": self.wait.top(vm),
+                    "kinds": self.wait.kinds.len(), "longest": self.wait.longest(vm), "top": self.wait.top(vm),
                 })
             );
         }
