@@ -1402,4 +1402,8 @@ fn unload_rollback_paths_match_the_live_contracts() {
     with_feature_disabled("movable_bulk_fast", movable_unload_certification_and_bulk_delete_enforce_contract_and_fallbacks);
     with_feature_disabled("movable_bulk_fast", scrub_safe_signals_detaches_self_and_safe_elements_but_skips_unsafe);
     with_feature_disabled("cleanup_inc_sync", scrub_safe_signals_preserves_other_registration_paths_to_the_same_tile);
+    with_feature_disabled("cleanup_list_index", checked_release_pages_large_incoming_tables_and_bounds_exception_samples);
+    with_feature_disabled("cleanup_list_index", release_certifies_incoming_tables_and_final_writes_before_reuse);
+    with_feature_disabled("cleanup_list_index", scrub_safe_signals_preserves_other_registration_paths_to_the_same_tile);
+    with_feature_disabled("cleanup_list_index", overlay_watchers_are_per_z_and_signal_scrub_updates_index_in_place);
 }
