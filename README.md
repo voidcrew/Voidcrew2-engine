@@ -1,153 +1,156 @@
-# RustDream
+# Voidcrew 2 engine
 
-RustDream is an experimental BYOND-compatible server runtime written in Rust. It loads
-compiled DM worlds (`.dmb`) and their `.rsc` resources, executes DM bytecode, and speaks
-the network protocol used by stock DreamSeeker clients. The goal is faithful
-DreamDaemon behavior, with the native engine as the reference.
+A server for BYOND games written in Rust. It loads a compiled DM world (`.dmb` and `.rsc`),
+runs its code, and talks to the normal BYOND client, so players connect with DreamSeeker
+as usual. It replaces Dream Daemon; the DM compiler and the client are still BYOND's.
 
-The current runtime is on [`main`](https://github.com/RandomDudeFromTheRim/RustDream/tree/main).
-Compatibility and long-round reliability are still works in progress.
+It was built to run [Voidcrew 2](https://github.com/voidcrew/Voidcrew2), a
+Space Station 13 game where crews fly ships and land on generated planets. The aim was a
+server without Dream Daemon's limits: 64-bit memory, and heavy work such as building a
+planet done on other threads while the round keeps ticking.
 
-## Current capabilities
+This is a fork of [RustDream](https://github.com/RandomDudeFromTheRim/RustDream), taken at
+commit `16ff6a5c` on 1 December 2026, with about 1,150 commits on top. Its original README is
+kept as [docs/UPSTREAM-README.md](docs/UPSTREAM-README.md).
 
-- DM objects, type paths, lists and associative lists, initializers, proc dispatch,
-  runtime-error containment, and sleeping/spawned proc continuations.
-- Map loading, spatial indexing and queries, dynamic areas and turf updates.
-- Icons and DMI resources, appearances, overlays, filters and animation publication.
-- Regexes, matrices, savefiles, JSON, SQLite and native-extension integration.
-- DreamSeeker connections, map/HUD updates, input, verbs and argument pickers,
-  sound and browser/UI delivery.
-- Headless boot/round drivers, differential probes, live-client regressions,
-  profiling and memory diagnostics.
+**Development stopped in December 2026.** The repository is an archive. Fork it and do what
+you like with it; nobody is answering issues.
 
-These are implemented areas, not a claim that every engine behavior is covered.
-[Runtime status](docs/RUNTIME-STATUS.md), [parity gaps](docs/PARITY-GAPS.md) and
-[network coverage](docs/NETWORK-TODO.md) record the limits.
+## Quick start with Voidcrew 2
 
-## Recent work
+The game repository has a script that fetches this engine at the commit it was tested with,
+builds both, and starts a server. You don't need to clone this repository yourself.
 
-The latest branch includes read-only DMB/RSC mappings and reuse of the boot DMB
-mapping during server setup. It also includes mapped-instance initializer work,
-explicit list-deletion handling and additional re-sleep regression coverage.
-
-Memory work reclaims private icon-mutation results, bounds retained resource
-decodes with a byte-budgeted LRU, reuses decoded bases still owned by live values,
-and clears filter metadata when its IDs die. Animation pruning reuses its buffer,
-and memory reports now distinguish live payloads, reserved tables and reclamation
-settings. The default decoded-cache budget is 64 MiB (`RUSTYOND_ICON_CACHE_MIB`).
-See [performance and memory notes](docs/PERFORMANCE.md).
-
-Root-aware lifetime reclamation and hours-long memory stability remain open work.
-Large-world zero-count reclamation is still opt-in (`RUSTYOND_REFCOUNT_COLLAPSE`)
-while native-root coverage is under review.
-
-## Recorded validation
-
-Release validation on 2026-12-01 through `ef3856b` includes JSON comment flags,
-335 unit passes, 2,511 differential passes and 476 OpenDream passes. Earlier
-validation at `bf5ec24` covered the
-archive-mapping and list-deletion changes. The boot validator was corrected afterward
-in `8e07141`; runtime code was unchanged. Validation found an existing live animation
-mismatch and full-station errors. The follow-up below fixes animation timing and
-identifies the missing native dependency. These changes have been promoted to `main`.
-
-Follow-up at `2e2c884`: all seven live animation checks now match DreamDaemon.
-Installing TG's declared rust-g 7.0.0 x64 library reduced the station's runtime
-headers from 260 to 3. Two expose the still-unimplemented `world.Profile()` API;
-the third is an expected shell rejection in safe mode (the native comparison used
-trusted mode). Full initialization still completes. These remaining limitations
-are recorded in [runtime status](docs/RUNTIME-STATUS.md).
-
-| Check | Last recorded result | Coverage / limits |
-|---|---|---|
-| Release build and full unit suite | Build passed; 335 tests passed; 4 benchmarks ignored | Includes all socket/server tests; none filtered out |
-| Differential suite, through `ef3856b` | 2,511 passed; 0 failed; 62 N/A | 2,573 total; cached native oracles, fresh JSON-comment cases |
-| OpenDream corpus | 476 passed; no compared mismatches | Cached native oracles; 1 oracle exclusion, 47 compile skips, 169 flag skips |
-| Hidden-client layers and area transfer | Six 160,000-pixel scenes matched | Includes nested-filter and area-binding wire checks |
-| Hidden-client input timing | Four complete command timelines | Instrumentation smoke check, not a gameplay-speed measurement |
-| Hidden-client animation sequences, follow-up at `2e2c884` | RustDream 7/7; DreamDaemon 7/7 | Between-tick image-animation timing mismatch fixed |
-| Full-station build and boot | Compile: 0 errors/warnings; initialization-complete marker at about 163 s | 260 DM runtime headers; sampled peak RSS 3,183 MiB, private bytes 3,492 MiB; not an error-free or controlled performance result |
-| Boot-validator regression tests | 6 passed | Selected completion milestone, process failure and DM error counting |
-
-N/A and skipped rows are not successful behavior checks. Native comparisons,
-unit tests and live-client checks cover different parts of the runtime.
-The station run used an explicit 4 GiB RSS guard and 600-second deadline. It was
-stopped at the completion marker; no validation server was left running. See
-[runtime status](docs/RUNTIME-STATUS.md) for the exact command and remaining work.
-
-## Build
-
-Use a Rust toolchain and the native build tools required by its target.
-The development and oracle tooling is primarily Windows-oriented.
-
-```powershell
-git clone https://github.com/RandomDudeFromTheRim/RustDream.git
-cd RustDream
-.\tools\cargo.ps1 build --release
+```
+git clone https://github.com/voidcrew/Voidcrew2.git
+cd Voidcrew2
+python tools/voidcrew2/vc2.py setup
+python tools/voidcrew2/vc2.py start
 ```
 
-The executable is `target\release\byond-dmb.exe`. Use release builds for gameplay
-and performance measurements. From a shell without the Windows PowerShell stderr
-quirk, `cargo build --release` works directly.
+Then open `byond://127.0.0.1:25567` in the BYOND client. The game's README has the details.
 
-## Run a compiled world
+## Build and run it by hand
 
-The managed launcher uses the world's directory for its working files and keeps
-a pidfile and logs:
+You need Windows, a Rust toolchain and, for compiling worlds, BYOND 516.
 
-```powershell
-python tools/scripts/serve.py start --engine ours --dmb C:\games\example\world.dmb --port 25567 --build release --max-sec 0
+```
+cargo build --release
+```
+
+The server is `target\release\byond-dmb.exe`. Start a compiled world with the launcher, which
+runs it without a window, keeps a pid file and writes logs to `%TEMP%\rustyond-serve\<port>.out`
+and `.err`:
+
+```
+python tools/scripts/serve.py start --engine ours --dmb C:\path\to\world.dmb --port 25567 --max-sec 0 -- -trusted
+python tools/scripts/serve.py status
 python tools/scripts/serve.py stop --port 25567
 ```
 
-Connect DreamSeeker to `byond://127.0.0.1:25567`. `--max-sec 0` leaves the server
-running until stopped; the launcher otherwise has a watchdog. Native libraries
-must match the runtime's architecture.
+- `--max-sec 0` keeps it up until you stop it. Without it the launcher stops the server after 15 minutes.
+- The server listens on `127.0.0.1` unless you pass `--bind-address`.
+- Native libraries a world calls must be 64-bit. For /tg/ code that means `rust_g64.dll` from the
+  [rust-g releases](https://github.com/tgstation/rust-g/releases) beside the `.dmb`.
+- Voidcrew 2 needs the environment variable `RUSTYOND_BRIDGE=1`, which lets the game hand planet
+  work to the engine. The game's script sets it.
 
-## Test
+## What it does
 
-```powershell
-.\tools\cargo.ps1 test --release
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1 -Build release
-python tests/opendream/run_od.py -j 8
-```
+- Runs DM bytecode: objects, lists, procs, sleeping and spawned procs, runtime errors, savefiles,
+  regexes, JSON, icons and DMI files, appearances, overlays, filters and animations.
+- Loads maps, and adds and removes whole map levels while the round runs.
+- Serves stock DreamSeeker clients: map and HUD updates, input, verbs, sounds, browser windows
+  and resource download.
+- Builds and removes Voidcrew 2's planets off the main thread: terrain, plants, animals, ruins,
+  lighting and air.
+- Carries its own test tools: a differential suite that compares single behaviours with real
+  Dream Daemon, a headless load client that plays many players at once, and profilers.
 
-The differential harness uses BYOND 516.1667 at
-`C:\Program Files (x86)\BYOND\bin`, or the directory set in `BYOND_BIN`.
-The byondapi oracle library also needs the `i686-pc-windows-msvc` Rust target
-because native DreamDaemon is 32-bit on Windows.
+## How far it got
 
-For checks that do not start server tests or generate DreamDaemon oracles:
+Measured in December 2026 on a 32-core server with 60 simulated players walking around, using
+Voidcrew 2's `main`:
 
-```powershell
-.\tools\cargo.ps1 test --release -- --test-threads=1 --skip net::server
-powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1 -OfflineOracle -Build release -Quiet
-```
-
-`-OfflineOracle` fails on missing or stale native caches. `-ReuseOracle` reuses
-valid caches but starts DreamDaemon when they need refreshing. Generated outputs,
-wire captures and oracle files stay out of git.
-
-## Project map
-
-| Path | Purpose |
+| | |
 |---|---|
-| `src/format/` | DMB/RSC parsing and archive mappings |
-| `src/runtime/` | VM, values, objects, lists, scheduling and intrinsics |
-| `src/net/` | DreamSeeker protocol and client-state publication |
-| `tests/probes_diff/` | Native DreamDaemon differential regressions |
-| `tests/opendream/` | Additional language/runtime corpus |
-| `tests/live/` | Stock-client regression tooling |
-| `tools/scripts/` | Build, server, boot-watching, analysis and profiling tools |
-| `docs/` | [Current status](docs/RUNTIME-STATUS.md), [debugging](docs/DEBUGGING.md), [testing](docs/TESTING.md), [profiler](docs/PROFILER.md), and [reference materials](docs/MATERIALS.md) |
+| A 510x510x3 planet ready to land on | 9.6 s |
+| Two such planets requested together | 16.7 s |
+| Three together | 26.0 s |
+| Removing one again | about 35 s, spread over ticks |
+| Longest tick while loading or unloading | under 100 ms |
+| Rust tests | 1,130 pass |
+| Differential suite against Dream Daemon 516 | 3,282 cases: 3,189 match, 26 known differences, the rest have no usable Dream Daemon result |
 
-## Behavior and provenance
+The game's own checks at that point: 116 selected unit tests pass, and a 20-minute round with 20
+connected clients completes.
 
-Engine source analysis establishes behavior; DM documentation and native probes
-support and test it. OpenDream is an additional implementation and test corpus,
-while DreamDaemon remains the oracle. See [faithfulness rules](docs/FAITHFULNESS.md).
+## What is not done
 
-The project grew out of `runtime-modular/` in the earlier `byond500` tree; the
-network implementation joined the split repository in November 2026.
-Native binaries and reverse-engineering material remain in the separate local
-`byond-re` workspace.
+Read this before planning anything on top of it.
+
+- **Sign-in.** Players arrive as guests. The engine does not talk to BYOND's hub, so it cannot tell
+  who a client is. `src/net/door.rs` and `tools/door` hold a front door used in the project's own
+  playtests; it is not packaged or documented.
+- **No real crowd has played on it.** The 60 players were simulated. Real clients were one or two
+  people at a time.
+- **No long round.** The longest runs were 20 to 60 minutes, so memory growth over hours is unknown.
+- **Most of the game is unproven.** Only 116 of the game's unit tests are run here, and the
+  differential suite covers single behaviours, not whole features.
+- **Not hardened.** Nobody has reviewed the network code against a client that sends bad data on
+  purpose. Don't put it on the open internet as it is.
+- **No hosting tools.** It has never run under tgstation-server, and it was not tested against a
+  real SQL database.
+- **Windows only** in practice. The tools assume it.
+- [docs/PARITY-GAPS.md](docs/PARITY-GAPS.md), [docs/RUNTIME-STATUS.md](docs/RUNTIME-STATUS.md) and
+  [docs/NETWORK-TODO.md](docs/NETWORK-TODO.md) list known differences from Dream Daemon. Parts of
+  them date from before the fork.
+
+## Turning parts off
+
+Newer fast paths can be switched off one by one, which is the quickest way to find out whether
+one of them causes a problem. Set `RUSTDREAM_DISABLE` to a comma-separated list before starting.
+Engine-side names include `serve_between_ticks`, `value_gc_spare_time`, `icon_recolor_cache`,
+`split_handle_index`, `signals`, `screen_edit_in_place` and `cleanup_list_index` (on `staging`).
+The game reads the same variable for its own switches; search both repositories for
+`RUSTDREAM_DISABLE` to find them all.
+
+Other settings are environment variables that start with `RUSTYOND_`. Search `src/` for the name
+you need; [docs/PERFORMANCE.md](docs/PERFORMANCE.md), [docs/PROFILER.md](docs/PROFILER.md) and
+[docs/DEBUGGING.md](docs/DEBUGGING.md) describe the common ones.
+
+## Tests
+
+```
+cargo test --release
+powershell -NoProfile -ExecutionPolicy Bypass -File tests\probes_diff\run_diff.ps1 -Build release
+```
+
+The first needs nothing else. The second compares with real Dream Daemon and needs BYOND 516
+installed in `C:\Program Files (x86)\BYOND\bin` or in the folder named by `BYOND_BIN`.
+[docs/TESTING.md](docs/TESTING.md) has the rest. Some scripts under `tools/vc/` mention tools
+that were private to the project and are not included.
+
+## Branches
+
+- `main`: the last version that passed every check, together with Voidcrew 2's `main`.
+- `staging`: `main` plus a rewrite of the index used when map levels are removed. It was measured
+  (planet removal about 4 s faster) but did not go through the full checks. It pairs with
+  Voidcrew 2's `staging`.
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `src/runtime/` | The DM virtual machine: values, lists, procs, built-in procs, garbage collection |
+| `src/engine/` | Maps and levels, planet building and removal, lighting, signals |
+| `src/net/` | The client protocol and the server loop |
+| `tests/probes_diff/` | Differential cases, each a small DM world |
+| `tools/scripts/` | Launcher, profilers and report scripts |
+| `tools/load_client/` | The headless load client |
+| `docs/` | Formats, protocol notes, status and testing |
+
+## Licence and credit
+
+RustDream is the work of its authors and was published without a licence. The changes made for
+Voidcrew 2 are under the MIT licence. [LICENSE.md](LICENSE.md) says exactly what that covers.
