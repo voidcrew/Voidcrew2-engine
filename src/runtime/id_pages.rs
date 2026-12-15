@@ -194,7 +194,7 @@ impl IdBits {
         }
     }
 
-    pub(super) fn remove(&mut self, id: u32) {
+    pub(crate) fn remove(&mut self, id: u32) {
         let index = id as usize / 64;
         if index < self.direct_words {
             if let Some(word) = self.direct.get_mut(index) {
